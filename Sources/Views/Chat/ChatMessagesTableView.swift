@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -280,17 +281,25 @@ private struct ChatRowHostedView: View {
 
 private final class SizingHostingController<Content: View>: UIHostingController<Content> {
     var onIdealHeightChanged: ((CGFloat) -> Void)?
+    var shouldMeasureInLayoutSubviews: Bool = true
     private var lastReportedIdealHeight: CGFloat = 0
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let width = view.bounds.width
         guard width > 24 else { return }
+        if !shouldMeasureInLayoutSubviews && lastReportedIdealHeight > 0 && abs(view.bounds.height - lastReportedIdealHeight) <= 1.0 {
+            return
+        }
         let idealHeight = ceil(sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height)
         if abs(idealHeight - lastReportedIdealHeight) > 0.5 {
             lastReportedIdealHeight = idealHeight
             onIdealHeightChanged?(idealHeight)
         }
+    }
+
+    func syncMeasuredHeight(_ height: CGFloat) {
+        lastReportedIdealHeight = height
     }
 
     func resetMeasuredHeight() {
@@ -306,7 +315,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     private(set) var currentStateKey: String = ""
     private(set) var isActiveGeneratingRow: Bool = false
     private var cachedRowAvailableWidth: CGFloat = max(260, UIScreen.main.bounds.width - 20)
-    private var cachedMeasuredHeight: CGFloat? = nil
+    private(set) var cachedMeasuredHeight: CGFloat? = nil
     private var cachedMeasuredKey: String = ""
     var onCellIdealHeightChanged: ((ChatHostingTableViewCell, CGFloat) -> Void)?
 
@@ -353,6 +362,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         let h = max(28, ceil(fitted.height) + 12)
         cachedMeasuredHeight = h
         cachedMeasuredKey = key
+        hc.syncMeasuredHeight(max(0, h - 12))
         return CGSize(width: effectiveCellWidth, height: h)
     }
 
@@ -362,7 +372,13 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         let h = max(28, ceil(fitted.height) + 12)
         cachedMeasuredHeight = h
         cachedMeasuredKey = "\(currentRowId)|\(currentStateKey)|\(Int(round(availableWidth)))"
+        hc.syncMeasuredHeight(max(0, h - 12))
         return h
+    }
+
+    func invalidateActiveMeasurement() {
+        cachedMeasuredHeight = nil
+        cachedMeasuredKey = ""
     }
 
     func updateCachedIdealHeight(_ cellHeight: CGFloat, availableWidth: CGFloat) {
@@ -386,6 +402,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         rowId: String,
         stateKey: String,
         isActiveGeneratingRow: Bool,
+        premeasuredHeight: CGFloat?,
         rowAvailableWidth: CGFloat,
         parentController: UIViewController
     ) {
@@ -395,7 +412,12 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         currentStateKey = stateKey
         self.isActiveGeneratingRow = isActiveGeneratingRow
         cachedRowAvailableWidth = rowAvailableWidth
-        if rowChanged || stateChanged || isActiveGeneratingRow {
+
+        let key = "\(rowId)|\(stateKey)|\(Int(round(rowAvailableWidth)))"
+        if !isActiveGeneratingRow, let premeasuredHeight {
+            cachedMeasuredHeight = premeasuredHeight
+            cachedMeasuredKey = key
+        } else if rowChanged || stateChanged || isActiveGeneratingRow {
             cachedMeasuredHeight = nil
             cachedMeasuredKey = ""
         }
@@ -405,7 +427,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
                 parentController.addChild(hc)
                 hc.didMove(toParent: parentController)
             }
-            if rowChanged {
+            hc.shouldMeasureInLayoutSubviews = isActiveGeneratingRow || (premeasuredHeight == nil)
+            if !isActiveGeneratingRow, let premeasuredHeight {
+                hc.syncMeasuredHeight(max(0, premeasuredHeight - 12))
+            } else if rowChanged {
                 hc.resetMeasuredHeight()
             }
             hc.rootView = rootView
@@ -414,6 +439,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         } else {
             let hc = SizingHostingController(rootView: rootView)
             hc.sizingOptions = [.intrinsicContentSize]
+            hc.shouldMeasureInLayoutSubviews = isActiveGeneratingRow || (premeasuredHeight == nil)
+            if !isActiveGeneratingRow, let premeasuredHeight {
+                hc.syncMeasuredHeight(max(0, premeasuredHeight - 12))
+            }
             hc.view.backgroundColor = .clear
             hc.view.clipsToBounds = false
             hc.view.translatesAutoresizingMaskIntoConstraints = false
@@ -514,10 +543,13 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var hasScheduledHeightPass: Bool = false
     private var hasPendingDeferredHeightRefresh: Bool = false
     private var keyboardObservers: [NSObjectProtocol] = []
+    private var streamingCancellables: Set<AnyCancellable> = []
+    private weak var observedStreamingState: StreamingTurnState?
     private var lastReportedUserScrolling: Bool = false
     private var dragStartOffsetY: CGFloat = 0
     private var pendingPropsUpdate: ChatMessagesTableView?
     private var hasScheduledPropsUpdate: Bool = false
+    private var hasScheduledStreamingFollow: Bool = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -566,6 +598,52 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         for obs in keyboardObservers {
             NotificationCenter.default.removeObserver(obs)
         }
+    }
+
+    private func bindStreamingStateIfNeeded(_ streaming: StreamingTurnState) {
+        guard observedStreamingState !== streaming else { return }
+        observedStreamingState = streaming
+        streamingCancellables.removeAll()
+
+        Publishers.Merge(
+            streaming.$displayedText.dropFirst().map { _ in () },
+            streaming.$displayedReasoning.dropFirst().map { _ in () }
+        )
+        .sink { [weak self] in
+            self?.scheduleStreamingAutoFollowPass()
+        }
+        .store(in: &streamingCancellables)
+    }
+
+    private func scheduleStreamingAutoFollowPass() {
+        guard isGenerating, autoFollowOutput, !isUserInteracting else { return }
+        guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
+        guard !hasScheduledStreamingFollow else { return }
+        hasScheduledStreamingFollow = true
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hasScheduledStreamingFollow = false
+            guard self.isGenerating, self.autoFollowOutput, !self.isUserInteracting, !self.rows.isEmpty else { return }
+            self.performStreamingFollowSync()
+        }
+    }
+
+    private func performStreamingFollowSync() {
+        guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
+        let lastIp = IndexPath(row: rows.count - 1, section: 0)
+
+        if let cell = tableView.cellForRow(at: lastIp) as? ChatHostingTableViewCell {
+            cell.invalidateActiveMeasurement()
+            let targetHeight = cell.measuredCellHeight(availableWidth: rowAvailableWidth)
+            if abs(cell.bounds.height - targetHeight) > 0.5 {
+                performSeamlessCellHeightBatchUpdate(forceRevealLastRow: false)
+                return
+            }
+        }
+
+        isAnimatingToBottom = false
+        scrollToBottomImmediate()
     }
 
     private func foldState(for turnId: String) -> TurnFoldState {
@@ -714,6 +792,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.selectedTurnId = props.selectedTurnId
         self.lastScrollToBottomTrigger = props.scrollToBottomTrigger
         self.streamingState = props.streamingState
+        bindStreamingStateIfNeeded(props.streamingState)
 
         self.onAutoFollowChanged = props.onAutoFollowChanged
         self.onUserScrollingChanged = props.onUserScrollingChanged
@@ -1084,8 +1163,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 width: self.rowAvailableWidth,
                 stateKey: targetCell.currentStateKey
             )
-            guard !self.isApplyingBatchLayout else { return }
-            if abs(targetCell.bounds.height - idealCellHeight) > 1.0 {
+            let diff = abs(targetCell.bounds.height - idealCellHeight)
+            if self.isApplyingBatchLayout && diff <= 1.5 {
+                return
+            }
+            if diff > 1.0 {
                 self.scheduleCellHeightPass(forceImmediate: false)
             }
         }
@@ -1097,11 +1179,19 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return false
         }()
 
+        let premeasured = isActiveRow ? nil : ChatRowHeightCache.shared.height(
+            conversationId: conversationId,
+            rowId: item.id,
+            width: width,
+            stateKey: itemStateKey
+        )
+
         cell.configure(
             rootView: rootView,
             rowId: item.id,
             stateKey: itemStateKey,
             isActiveGeneratingRow: isActiveRow,
+            premeasuredHeight: premeasured,
             rowAvailableWidth: width,
             parentController: self
         )
@@ -1140,14 +1230,16 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
         guard let chatCell = cell as? ChatHostingTableViewCell, indexPath.row < rows.count else { return }
-        let measured = chatCell.measuredCellHeight(availableWidth: rowAvailableWidth)
-        ChatRowHeightCache.shared.store(
-            measured,
-            conversationId: conversationId,
-            rowId: chatCell.currentRowId,
-            width: rowAvailableWidth,
-            stateKey: chatCell.currentStateKey
-        )
+        let heightToStore = chatCell.cachedMeasuredHeight ?? chatCell.bounds.height
+        if heightToStore > 16 {
+            ChatRowHeightCache.shared.store(
+                heightToStore,
+                conversationId: conversationId,
+                rowId: chatCell.currentRowId,
+                width: rowAvailableWidth,
+                stateKey: chatCell.currentStateKey
+            )
+        }
     }
 
     // MARK: - UIScrollViewDelegate
