@@ -30,11 +30,10 @@ struct ThinkingStatusView: View {
 
             HStack(spacing: 4) {
                 ForEach(0..<3, id: \.self) { index in
-                    let wave = (sin(elapsed * 2.5 - Double(index) * 0.9) + 1.0) * 0.5
+                    let wave = (sin(elapsed * 2.0 - Double(index) * 0.8) + 1.0) * 0.5
                     Circle()
-                        .fill(theme.accent.opacity(0.28 + 0.72 * wave))
+                        .fill(theme.accent.opacity(0.42 + 0.43 * wave))
                         .frame(width: 5, height: 5)
-                        .scaleEffect(0.84 + 0.30 * wave)
                 }
             }
 
