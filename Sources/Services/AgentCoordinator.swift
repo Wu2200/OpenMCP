@@ -19,7 +19,7 @@ final class StreamingTurnState: ObservableObject {
     private var isUserScrolling: Bool = false
     private var flushTimer: Timer? = nil
 
-    private static let chunkFlushInterval: TimeInterval = 0.095
+    private static let chunkFlushInterval: TimeInterval = 0.05
 
     func begin(messageId: String) {
         stopFlushTimer()
