@@ -381,7 +381,7 @@ private final class ChatRowHeightCache {
         case .streamingAssistantTurn(let turn, _, _):
             var total: CGFloat = 20
             if !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                total += 56
+                total += 30
             }
             let text = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
@@ -390,22 +390,22 @@ private final class ChatRowHeightCache {
                 let approxLines = max(1, (text.count + charsPerLine - 1) / charsPerLine + newlineCount / 2)
                 total += min(4_000, CGFloat(approxLines) * 21.0 + 12)
             }
-            return max(48, total)
+            return max(44, total)
 
         case .editingAssistantTurn:
             return 180
 
         case .assistantProcess(_, let toolCalls, let reasoningContent, _):
             if !foldState.isProcessExpanded {
-                return 56
+                return 34
             }
-            var total: CGFloat = 56
+            var total: CGFloat = 38
             if !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 total += 195
             }
             if !toolCalls.isEmpty {
                 let displayedCount = foldState.isShowingAllToolCalls ? toolCalls.count : min(4, toolCalls.count)
-                total += 28 + CGFloat(displayedCount) * 32
+                total += 22 + CGFloat(displayedCount) * 32
                 if toolCalls.count > 4 {
                     total += 22
                 }
@@ -437,7 +437,7 @@ private final class ChatRowHeightCache {
             return 5 + topInset + bottomInset
 
         case .assistantActions:
-            return 34
+            return 32
         }
     }
 }
@@ -1356,7 +1356,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func verticalInsets(for item: ChatListRowItem) -> (top: CGFloat, bottom: CGFloat) {
         switch item {
         case .assistantProcess:
-            return (6, 4)
+            return (4, 2)
         case .assistantProse(_, _, _, let top, let bottom),
              .assistantBlockquote(_, _, _, let top, let bottom),
              .assistantCode(_, _, _, _, let top, let bottom),
@@ -1899,7 +1899,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .assistantDivider(_, _, let topInset, let bottomInset):
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
-            return 34
+            return 32
         case .assistantProcess(let turnId, _, _, _):
             let width = rowAvailableWidth
             let key = stateKey(for: item)
@@ -2059,7 +2059,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
-            if case .assistantActions = item { return 34 }
+            if case .assistantActions = item { return 32 }
             return ChatRowHeightCache.shared.height(
                 conversationId: conversationId,
                 rowId: item.id,
