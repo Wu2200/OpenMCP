@@ -329,11 +329,10 @@ struct MessageBubbleView: View {
     var onToggleToolCall: ((Int) -> Void)? = nil
 
     @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
+    @Environment(\.chatAttachmentPreviewer) private var previewAttachment
     @State private var isCopied: Bool = false
     @State private var isEditing: Bool = false
     @State private var draftText: String = ""
-    @State private var previewingFileAttachment: ChatAttachment? = nil
-    @State private var previewingImageAttachment: ChatAttachment? = nil
     @FocusState private var isEditFieldFocused: Bool
 
     private var bubbleColumnWidth: CGFloat {
@@ -360,11 +359,11 @@ struct MessageBubbleView: View {
             }
         }
         .frame(width: availableWidth)
-        .sheet(item: $previewingFileAttachment) { fileAtt in
-            AttachmentFilePreviewSheet(attachment: fileAtt, theme: theme)
-        }
-        .sheet(item: $previewingImageAttachment) { imgAtt in
-            AttachmentImagePreviewSheet(attachment: imgAtt, theme: theme)
+        .onChange(of: turn.id) { _ in
+            isCopied = false
+            isEditing = false
+            draftText = ""
+            isEditFieldFocused = false
         }
     }
 
@@ -398,7 +397,7 @@ struct MessageBubbleView: View {
                                 onSelectToggle?()
                             },
                             onSelectImage: { img in
-                                previewingImageAttachment = img
+                                previewAttachment(img)
                             }
                         )
                     }
@@ -412,7 +411,7 @@ struct MessageBubbleView: View {
                                 onSelectToggle?()
                             },
                             onPreviewTap: {
-                                previewingFileAttachment = fileAtt
+                                previewAttachment(fileAtt)
                             }
                         )
                     }
@@ -426,7 +425,7 @@ struct MessageBubbleView: View {
                                 onSelectToggle?()
                             },
                             onPreviewTap: {
-                                previewingFileAttachment = packaged
+                                previewAttachment(packaged)
                             }
                         )
                     } else if !trimmed.isEmpty {
@@ -803,8 +802,8 @@ struct CodeBlockCard: View {
     let theme: AppThemePalette
     var cardWidth: CGFloat? = nil
     var isStreaming: Bool = false
+    @Environment(\.chatAttachmentPreviewer) private var previewAttachment
     @State private var copied: Bool = false
-    @State private var showingFullViewer: Bool = false
 
     private let previewLineThreshold = 8
 
@@ -919,7 +918,15 @@ struct CodeBlockCard: View {
                 HStack(spacing: 4) {
                     if isCollapsible {
                         Button {
-                            showingFullViewer = true
+                            previewAttachment(
+                                ChatAttachment(
+                                    kind: .file,
+                                    fileName: "code.\(language.isEmpty ? "txt" : language.lowercased())",
+                                    mimeType: "text/plain",
+                                    fileSize: code.utf8.count,
+                                    textContent: code
+                                )
+                            )
                         } label: {
                             HStack(spacing: 2.5) {
                                 Image(systemName: "doc.text.magnifyingglass")
@@ -1015,7 +1022,15 @@ struct CodeBlockCard: View {
                     .frame(height: 1)
 
                 Button {
-                    showingFullViewer = true
+                    previewAttachment(
+                        ChatAttachment(
+                            kind: .file,
+                            fileName: "code.\(language.isEmpty ? "txt" : language.lowercased())",
+                            mimeType: "text/plain",
+                            fileSize: code.utf8.count,
+                            textContent: code
+                        )
+                    )
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -1040,17 +1055,5 @@ struct CodeBlockCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
-        .sheet(isPresented: $showingFullViewer) {
-            AttachmentFilePreviewSheet(
-                attachment: ChatAttachment(
-                    kind: .file,
-                    fileName: "code.\(language.isEmpty ? "txt" : language.lowercased())",
-                    mimeType: "text/plain",
-                    fileSize: code.utf8.count,
-                    textContent: code
-                ),
-                theme: theme
-            )
-        }
     }
 }
