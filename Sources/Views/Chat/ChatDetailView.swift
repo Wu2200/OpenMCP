@@ -181,6 +181,8 @@ struct ChatDetailView: View {
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var scrollToSelectedMenuTrigger: Int = 0
+    @State private var lastSelectToggleTurnId: String? = nil
+    @State private var lastSelectToggleTime: CFTimeInterval = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
     @FocusState private var isInputFocused: Bool
 
@@ -330,6 +332,12 @@ struct ChatDetailView: View {
                                     coordinator.streamingState.setUserScrolling(scrolling)
                                 },
                                 onSelectToggle: { turn in
+                                    let now = CACurrentMediaTime()
+                                    if lastSelectToggleTurnId == turn.id && (now - lastSelectToggleTime) < 0.08 {
+                                        return
+                                    }
+                                    lastSelectToggleTurnId = turn.id
+                                    lastSelectToggleTime = now
                                     if isInputFocused {
                                         dismissKeyboard()
                                     }
