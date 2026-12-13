@@ -580,7 +580,7 @@ struct MessageBubbleView: View {
     private var floatingActionPill: some View {
         let copyTarget = editableRawText
 
-        return HStack(spacing: 4) {
+        return HStack(spacing: 2) {
             Button {
                 guard !isGenerating else { return }
                 onRetry?()
@@ -590,7 +590,9 @@ struct MessageBubbleView: View {
                         .font(.system(size: 11, weight: .semibold))
                     Text("重试")
                         .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(isGenerating ? theme.mutedText : theme.secondaryText)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -619,7 +621,9 @@ struct MessageBubbleView: View {
                         .font(.system(size: 11, weight: .semibold))
                     Text("编辑")
                         .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(isGenerating ? theme.mutedText : theme.secondaryText)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -645,7 +649,9 @@ struct MessageBubbleView: View {
                             .font(.system(size: 11, weight: .semibold))
                         Text(isCopied ? "已复制" : "复制")
                             .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(isCopied ? theme.accent : theme.secondaryText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
@@ -667,7 +673,9 @@ struct MessageBubbleView: View {
                         .font(.system(size: 11, weight: .semibold))
                     Text("删除")
                         .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(isGenerating ? theme.mutedText : Color.red)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -678,8 +686,7 @@ struct MessageBubbleView: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
-        .frame(minHeight: 28)
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize()
         .background(theme.cardBackground)
         .clipShape(Capsule())
         .overlay(
