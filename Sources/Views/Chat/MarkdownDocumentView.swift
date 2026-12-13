@@ -104,6 +104,44 @@ final class MarkdownRenderCache {
         return parsed
     }
 
+    func prewarm(content: String, theme: AppThemePalette) {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, content.utf8.count <= 256_000 else { return }
+        let parsed = blocks(for: content, isStreaming: false)
+        for block in parsed {
+            switch block {
+            case .heading(_, let level, let text):
+                let size: CGFloat = level == 1 ? 19.0 : (level == 2 ? 17.0 : (level == 3 ? 15.8 : 15.0))
+                if MarkdownParser.mayNeedRichInlineParsing(text) {
+                    _ = richInline(for: text, fontSize: size, theme: theme)
+                }
+            case .paragraph(_, let text):
+                if MarkdownParser.mayNeedRichInlineParsing(text) {
+                    _ = richInline(for: text, fontSize: 15, theme: theme)
+                }
+            case .list(_, let items):
+                for item in items where MarkdownParser.mayNeedRichInlineParsing(item.text) {
+                    _ = richInline(for: item.text, fontSize: 15, theme: theme)
+                }
+            case .blockquote(_, let text):
+                if MarkdownParser.mayNeedRichInlineParsing(text) {
+                    _ = richInline(for: text, fontSize: 14, theme: theme)
+                }
+            case .table(_, let headers, _, let rows):
+                for h in headers where MarkdownParser.mayNeedRichInlineParsing(h) {
+                    _ = richInline(for: h, fontSize: 13, theme: theme)
+                }
+                for row in rows {
+                    for cell in row where MarkdownParser.mayNeedRichInlineParsing(cell) {
+                        _ = richInline(for: cell, fontSize: 13.5, theme: theme)
+                    }
+                }
+            case .codeBlock, .divider:
+                break
+            }
+        }
+    }
+
     private func streamingBlocks(for raw: String) -> [MarkdownBlock] {
         let normalized = raw.contains("\r") ? raw.replacingOccurrences(of: "\r\n", with: "\n") : raw
         if normalized == lastStreamingFullInput {
@@ -323,18 +361,15 @@ struct MarkdownBlockItemView: View, Equatable {
                 cardWidth: contentWidth,
                 isStreaming: isStreaming
             )
-            .modifier(StreamingBlockRevealModifier(isStreaming: isStreaming))
 
         case .table(_, let headers, let alignments, let rows):
             MarkdownTableView(headers: headers, alignments: alignments, rows: rows, theme: theme, tableMaxWidth: contentWidth)
-                .modifier(StreamingBlockRevealModifier(isStreaming: isStreaming))
 
         case .divider:
             Rectangle()
                 .fill(theme.border)
                 .frame(height: 1)
                 .padding(.vertical, 2)
-                .modifier(StreamingBlockRevealModifier(isStreaming: isStreaming))
         }
     }
 
@@ -396,214 +431,6 @@ struct MarkdownBlockItemView: View, Equatable {
     }
 }
 
-private struct StreamingBlockRevealModifier: ViewModifier {
-    let isStreaming: Bool
-    @State private var startTime: TimeInterval? = nil
-    @State private var isCompleted: Bool = false
-
-    private static let duration: TimeInterval = 0.42
-
-    func body(content: Content) -> some View {
-        Group {
-            if isStreaming && !isCompleted {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isCompleted)) { context in
-                    let t0 = startTime ?? context.date.timeIntervalSinceReferenceDate
-                    let raw = max(0.0, min(1.0, (context.date.timeIntervalSinceReferenceDate - t0) / Self.duration))
-                    let eased = raw * raw * (3.0 - 2.0 * raw)
-                    content.opacity(0.05 + 0.95 * eased)
-                }
-            } else {
-                content
-            }
-        }
-        .onAppear {
-            guard isStreaming, !isCompleted else {
-                isCompleted = true
-                return
-            }
-            if startTime == nil {
-                startTime = Date.timeIntervalSinceReferenceDate
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.duration + 0.05) {
-                    isCompleted = true
-                }
-            }
-        }
-    }
-}
-
-private struct StreamingRevealSegment: Equatable {
-    let startOffset: Int
-    let endOffset: Int
-    let startTime: TimeInterval
-    let duration: TimeInterval
-}
-
-private struct StreamingSoftRevealText: View {
-    let attributedText: AttributedString
-    let fontSize: CGFloat
-    let weight: Font.Weight
-    let baseColor: Color
-    let accentColor: Color
-
-    @State private var revealedCount: Int = 0
-    @State private var segments: [StreamingRevealSegment] = []
-    @State private var pruneWorkItem: DispatchWorkItem? = nil
-
-    private static let fadeDuration: TimeInterval = 0.54
-    private static let staggerStep: TimeInterval = 0.028
-
-    private var totalCount: Int {
-        attributedText.characters.count
-    }
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: segments.isEmpty)) { context in
-            Text(renderedAttributedString(at: context.date.timeIntervalSinceReferenceDate))
-                .font(.system(size: fontSize, weight: weight))
-                .tint(accentColor)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .onAppear {
-            let count = totalCount
-            if count > 0 && revealedCount == 0 {
-                appendSegments(from: 0, to: count)
-                revealedCount = count
-            }
-        }
-        .onChange(of: totalCount) { newCount in
-            if newCount > revealedCount {
-                appendSegments(from: revealedCount, to: newCount)
-                revealedCount = newCount
-            } else if newCount < revealedCount {
-                revealedCount = newCount
-                let now = Date.timeIntervalSinceReferenceDate
-                segments = segments.compactMap { seg in
-                    guard now < seg.startTime + seg.duration else { return nil }
-                    let s = min(seg.startOffset, newCount)
-                    let e = min(seg.endOffset, newCount)
-                    guard e > s else { return nil }
-                    return StreamingRevealSegment(startOffset: s, endOffset: e, startTime: seg.startTime, duration: seg.duration)
-                }
-            }
-        }
-        .onDisappear {
-            pruneWorkItem?.cancel()
-            pruneWorkItem = nil
-        }
-    }
-
-    private func appendSegments(from start: Int, to end: Int) {
-        let delta = end - start
-        guard delta > 0 else { return }
-        let now = Date.timeIntervalSinceReferenceDate
-
-        var active = segments.filter { now < $0.startTime + $0.duration }
-        let sliceCount: Int
-        if delta >= 24 {
-            sliceCount = 8
-        } else if delta >= 12 {
-            sliceCount = 5
-        } else if delta >= 5 {
-            sliceCount = 3
-        } else if delta >= 2 {
-            sliceCount = 2
-        } else {
-            sliceCount = 1
-        }
-
-        let baseSize = delta / sliceCount
-        let remainder = delta % sliceCount
-        var cursor = start
-        var maxEndTime = now
-
-        for idx in 0..<sliceCount {
-            let len = baseSize + (idx < remainder ? 1 : 0)
-            guard len > 0 else { continue }
-            let segStartTime = now + Double(idx) * Self.staggerStep
-            let seg = StreamingRevealSegment(
-                startOffset: cursor,
-                endOffset: cursor + len,
-                startTime: segStartTime,
-                duration: Self.fadeDuration
-            )
-            active.append(seg)
-            maxEndTime = max(maxEndTime, segStartTime + Self.fadeDuration)
-            cursor += len
-        }
-
-        if active.count > 24 {
-            active = Array(active.suffix(24))
-        }
-        segments = active
-
-        pruneWorkItem?.cancel()
-        let delay = max(0.05, maxEndTime - now + 0.04)
-        let work = DispatchWorkItem {
-            let current = Date.timeIntervalSinceReferenceDate
-            let remaining = segments.filter { current < $0.startTime + $0.duration }
-            if remaining.count != segments.count {
-                segments = remaining
-            }
-        }
-        pruneWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func preparedBaseAttributedString() -> AttributedString {
-        var result = attributedText
-        for run in result.runs {
-            let r = run.range
-            if result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] == nil {
-                if let uiFg = result[r][AttributeScopes.UIKitAttributes.ForegroundColorAttribute.self] {
-                    result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(uiColor: uiFg)
-                } else if run.link != nil {
-                    result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = accentColor
-                } else {
-                    result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor
-                }
-            }
-            if result[r][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] == nil,
-               let uiBg = result[r][AttributeScopes.UIKitAttributes.BackgroundColorAttribute.self] {
-                result[r][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color(uiColor: uiBg)
-            }
-        }
-        return result
-    }
-
-    private func renderedAttributedString(at now: TimeInterval) -> AttributedString {
-        var result = preparedBaseAttributedString()
-        guard !segments.isEmpty else { return result }
-        let count = result.characters.count
-        guard count > 0 else { return result }
-
-        for seg in segments {
-            let s = max(0, min(seg.startOffset, count))
-            let e = max(s, min(seg.endOffset, count))
-            guard e > s else { continue }
-
-            let rawProgress = max(0.0, min(1.0, (now - seg.startTime) / seg.duration))
-            guard rawProgress < 1.0 else { continue }
-
-            let eased = rawProgress * rawProgress * (3.0 - 2.0 * rawProgress)
-            let alpha = eased
-
-            let startIdx = result.characters.index(result.startIndex, offsetBy: s)
-            let endIdx = result.characters.index(startIdx, offsetBy: e - s)
-
-            for run in result[startIdx..<endIdx].runs {
-                let runRange = run.range
-                let fg = result[runRange][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] ?? baseColor
-                result[runRange][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = fg.opacity(alpha)
-                if let bg = result[runRange][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] {
-                    result[runRange][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = bg.opacity(alpha)
-                }
-            }
-        }
-
-        return result
-    }
-}
-
 struct MarkdownInlineText: View, Equatable {
     let text: String
     var fontSize: CGFloat = 15
@@ -626,43 +453,22 @@ struct MarkdownInlineText: View, Equatable {
         let baseColor: Color = isSecondary ? theme.secondaryText : theme.primaryText
 
         if !MarkdownParser.mayNeedRichInlineParsing(normalizedInput) {
-            if isStreaming {
-                StreamingSoftRevealText(
-                    attributedText: AttributedString(normalizedInput),
-                    fontSize: fontSize,
-                    weight: weight,
-                    baseColor: baseColor,
-                    accentColor: theme.accent
-                )
-            } else {
-                Text(normalizedInput)
-                    .font(.system(size: fontSize, weight: weight))
-                    .foregroundColor(baseColor)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text(normalizedInput)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundColor(baseColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             let rich = MarkdownRenderCache.shared.richInline(
                 for: normalizedInput,
                 fontSize: fontSize,
                 theme: theme
             )
-            if isStreaming {
-                StreamingSoftRevealText(
-                    attributedText: rich.attr,
-                    fontSize: fontSize,
-                    weight: weight,
-                    baseColor: baseColor,
-                    accentColor: theme.accent
-                )
+            Text(rich.attr)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundColor(baseColor)
+                .tint(theme.accent)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .modifier(MarkdownLinkCopyContextMenu(urls: rich.urls))
-            } else {
-                Text(rich.attr)
-                    .font(.system(size: fontSize, weight: weight))
-                    .foregroundColor(baseColor)
-                    .tint(theme.accent)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .modifier(MarkdownLinkCopyContextMenu(urls: rich.urls))
-            }
         }
     }
 }

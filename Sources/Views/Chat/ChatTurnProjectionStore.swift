@@ -193,6 +193,26 @@ final class ChatTurnProjectionStore: ObservableObject {
         }
     }
 
+    private static func makeDisplayToolCall(_ call: ToolCallItem) -> ToolCallItem {
+        let trimmedArgs: String
+        if let end = call.arguments.index(call.arguments.startIndex, offsetBy: 1205, limitedBy: call.arguments.endIndex),
+           end < call.arguments.endIndex {
+            trimmedArgs = String(call.arguments[..<end])
+        } else {
+            trimmedArgs = call.arguments
+        }
+        return ToolCallItem(
+            id: call.id,
+            name: call.name,
+            arguments: trimmedArgs,
+            result: nil,
+            isExecuting: call.isExecuting,
+            error: call.error,
+            extraContentJSON: nil,
+            thoughtSignature: nil
+        )
+    }
+
     static func project(_ messages: [ChatMessage]) -> [MessageDisplayTurn] {
         var turns: [MessageDisplayTurn] = []
         turns.reserveCapacity(messages.count)
@@ -220,16 +240,17 @@ final class ChatTurnProjectionStore: ObservableObject {
                 )
 
             case .assistant:
+                let displayToolCalls = (message.toolCalls ?? []).map(Self.makeDisplayToolCall)
                 let newStep = AssistantTurnStep(
                     id: message.id,
                     content: message.content,
                     reasoningContent: message.reasoningContent ?? "",
-                    toolCalls: message.toolCalls ?? []
+                    toolCalls: []
                 )
 
                 if let lastIndex = turns.indices.last, turns[lastIndex].role == .assistant {
-                    if let calls = message.toolCalls, !calls.isEmpty {
-                        turns[lastIndex].toolCalls.append(contentsOf: calls)
+                    if !displayToolCalls.isEmpty {
+                        turns[lastIndex].toolCalls.append(contentsOf: displayToolCalls)
                     }
                     let trimmedReasoning = newStep.trimmedReasoning
                     if !trimmedReasoning.isEmpty {
@@ -259,7 +280,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                             content: message.content,
                             reasoningContent: message.reasoningContent ?? "",
                             attachments: message.attachments ?? [],
-                            toolCalls: message.toolCalls ?? [],
+                            toolCalls: displayToolCalls,
                             steps: [newStep],
                             createdAt: message.createdAt,
                             underlyingMessageIds: [message.id]

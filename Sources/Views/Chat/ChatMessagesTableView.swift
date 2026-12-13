@@ -45,6 +45,29 @@ enum ChatListRowItem: Identifiable, Equatable {
     }
 }
 
+private enum ChatCellReuseKind {
+    static let userTurn = "ChatCell_User"
+    static let assistantPlain = "ChatCell_AssistantPlain"
+    static let assistantRich = "ChatCell_AssistantRich"
+    static let generatingStatus = "ChatCell_Status"
+    static let errorBanner = "ChatCell_Error"
+
+    static func identifier(for item: ChatListRowItem) -> String {
+        switch item {
+        case .turn(let turn, _, _, _, _, _, _):
+            if turn.role == .user {
+                return userTurn
+            }
+            let isRich = !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return isRich ? assistantRich : assistantPlain
+        case .generatingStatus:
+            return generatingStatus
+        case .errorBanner:
+            return errorBanner
+        }
+    }
+}
+
 @MainActor
 final class ChatTableInspectorBridge {
     weak var controller: ChatMessagesTableViewController?
@@ -218,8 +241,10 @@ private struct ChatRowHostedView: View {
                     )
                     .padding(.horizontal, 13)
                     .padding(.vertical, 9)
-                    .background(theme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .background(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .fill(theme.cardBackground)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 15, style: .continuous)
                             .stroke(theme.border, lineWidth: 1)
@@ -262,8 +287,10 @@ private struct ChatRowHostedView: View {
                     Spacer()
                 }
                 .padding(12)
-                .background(Color.red.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.red.opacity(0.08))
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .stroke(Color.red.opacity(0.25), lineWidth: 1)
@@ -286,11 +313,9 @@ private final class SizingHostingController<Content: View>: UIHostingController<
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        guard shouldMeasureInLayoutSubviews else { return }
         let width = view.bounds.width
         guard width > 24 else { return }
-        if !shouldMeasureInLayoutSubviews && lastReportedIdealHeight > 0 && abs(view.bounds.height - lastReportedIdealHeight) <= 1.0 {
-            return
-        }
         let idealHeight = ceil(sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height)
         if abs(idealHeight - lastReportedIdealHeight) > 0.5 {
             lastReportedIdealHeight = idealHeight
@@ -308,8 +333,6 @@ private final class SizingHostingController<Content: View>: UIHostingController<
 }
 
 private final class ChatHostingTableViewCell: UITableViewCell {
-    static let reuseIdentifier = "ChatHostingTableViewCell"
-
     private var hostingController: SizingHostingController<ChatRowHostedView>?
     private(set) var currentRowId: String = ""
     private(set) var currentStateKey: String = ""
@@ -318,6 +341,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     private(set) var cachedMeasuredHeight: CGFloat? = nil
     private var cachedMeasuredKey: String = ""
     var onCellIdealHeightChanged: ((ChatHostingTableViewCell, CGFloat) -> Void)?
+    var onMeasuredHeight: ((String, String, CGFloat) -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -363,6 +387,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         cachedMeasuredHeight = h
         cachedMeasuredKey = key
         hc.syncMeasuredHeight(max(0, h - 12))
+        if !isActiveGeneratingRow {
+            hc.shouldMeasureInLayoutSubviews = false
+            onMeasuredHeight?(currentRowId, currentStateKey, h)
+        }
         return CGSize(width: effectiveCellWidth, height: h)
     }
 
@@ -379,6 +407,12 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     func invalidateActiveMeasurement() {
         cachedMeasuredHeight = nil
         cachedMeasuredKey = ""
+    }
+
+    func markNeedsRemeasure() {
+        cachedMeasuredHeight = nil
+        cachedMeasuredKey = ""
+        hostingController?.shouldMeasureInLayoutSubviews = true
     }
 
     func updateCachedIdealHeight(_ cellHeight: CGFloat, availableWidth: CGFloat) {
@@ -434,8 +468,12 @@ private final class ChatHostingTableViewCell: UITableViewCell {
                 hc.resetMeasuredHeight()
             }
             hc.rootView = rootView
-            hc.view.invalidateIntrinsicContentSize()
-            hc.view.setNeedsLayout()
+            if premeasuredHeight == nil || isActiveGeneratingRow {
+                hc.view.invalidateIntrinsicContentSize()
+            }
+            if rowChanged || stateChanged || isActiveGeneratingRow || premeasuredHeight == nil {
+                hc.view.setNeedsLayout()
+            }
         } else {
             let hc = SizingHostingController(rootView: rootView)
             hc.sizingOptions = [.intrinsicContentSize]
@@ -509,7 +547,9 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
 }
 
 @MainActor
-final class ChatMessagesTableViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
+final class ChatMessagesTableViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITableViewDataSourcePrefetching, UIGestureRecognizerDelegate {
+    private static let markdownPrewarmQueue = DispatchQueue(label: "openmcp.markdown.prewarm", qos: .utility)
+
     private let tableView = UITableView(frame: .zero, style: .plain)
 
     private var conversationId: String = ""
@@ -522,6 +562,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var lastScrollToBottomTrigger: Int = 0
     private var streamingState: StreamingTurnState?
     private var foldStatesByConversation: [String: [String: TurnFoldState]] = [:]
+    private var prewarmedTurnIds: Set<String> = []
 
     private var onAutoFollowChanged: ((Bool) -> Void)?
     private var onUserScrollingChanged: ((Bool) -> Void)?
@@ -572,7 +613,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         tableView.keyboardDismissMode = .interactive
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatHostingTableViewCell.reuseIdentifier)
+        tableView.prefetchDataSource = self
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.userTurn)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantPlain)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantRich)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.generatingStatus)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.errorBanner)
 
         let emptyAreaTap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyBackgroundTap))
         emptyAreaTap.cancelsTouchesInView = false
@@ -727,6 +773,27 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         updateAutoScrollDisplayLinkState()
     }
 
+    private func prewarmMarkdownRows(_ indices: [Int]) {
+        let currentTheme = theme
+        var contents: [String] = []
+        for idx in indices where idx >= 0 && idx < rows.count {
+            if case .turn(let turn, let isActiveGenerating, _, _, _, _, _) = rows[idx],
+               !isActiveGenerating,
+               turn.role == .assistant {
+                let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, prewarmedTurnIds.insert(turn.id).inserted {
+                    contents.append(turn.content)
+                }
+            }
+        }
+        guard !contents.isEmpty else { return }
+        Self.markdownPrewarmQueue.async {
+            for content in contents {
+                MarkdownRenderCache.shared.prewarm(content: content, theme: currentTheme)
+            }
+        }
+    }
+
     private func foldState(for turnId: String) -> TurnFoldState {
         foldStatesByConversation[conversationId]?[turnId] ?? TurnFoldState()
     }
@@ -791,6 +858,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
         CATransaction.commit()
     }
+
     @objc private func handleEmptyBackgroundTap() {
         onDismissSelection?()
     }
@@ -896,6 +964,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
 
         if conversationSwitched {
+            self.prewarmedTurnIds.removeAll(keepingCapacity: true)
             self.rows = props.rows
             didPerformInitialBottomPlacement = false
             if tableView.bounds.width > 40 && tableView.bounds.height > 40 {
@@ -1011,6 +1080,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             scrollToBottomImmediate()
         }
         CATransaction.commit()
+
+        let startIdx = max(0, rows.count - 16)
+        prewarmMarkdownRows(Array(startIdx..<rows.count).reversed())
     }
 
     private var rowAvailableWidth: CGFloat {
@@ -1230,10 +1302,22 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     }
                 }
             },
-            onIntrinsicLayoutInvalidated: { [weak self] in
+            onIntrinsicLayoutInvalidated: { [weak self, weak cell] in
+                cell?.markNeedsRemeasure()
                 self?.scheduleCellHeightPass(forceImmediate: false)
             }
         )
+
+        cell.onMeasuredHeight = { [weak self] rowId, stateKey, measuredHeight in
+            guard let self else { return }
+            ChatRowHeightCache.shared.store(
+                measuredHeight,
+                conversationId: self.conversationId,
+                rowId: rowId,
+                width: self.rowAvailableWidth,
+                stateKey: stateKey
+            )
+        }
 
         cell.onCellIdealHeightChanged = { [weak self] targetCell, idealCellHeight in
             guard let self else { return }
@@ -1279,7 +1363,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         )
     }
 
-    // MARK: - UITableViewDataSource & UITableViewDelegate
+    // MARK: - UITableViewDataSource, UITableViewDelegate & Prefetching
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         rows.count
@@ -1298,15 +1382,18 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard indexPath.row < rows.count else {
+            return UITableViewCell()
+        }
+        let item = rows[indexPath.row]
+        let reuseId = ChatCellReuseKind.identifier(for: item)
         guard let cell = tableView.dequeueReusableCell(
-            withIdentifier: ChatHostingTableViewCell.reuseIdentifier,
+            withIdentifier: reuseId,
             for: indexPath
         ) as? ChatHostingTableViewCell else {
             return UITableViewCell()
         }
-        if indexPath.row < rows.count {
-            configureCell(cell, with: rows[indexPath.row])
-        }
+        configureCell(cell, with: item)
         return cell
     }
 
@@ -1322,6 +1409,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 stateKey: chatCell.currentStateKey
             )
         }
+    }
+
+    func tableView(_ tableView: UITableView, prefetchRowsAt indexPaths: [IndexPath]) {
+        prewarmMarkdownRows(indexPaths.map(\.row))
     }
 
     // MARK: - UIScrollViewDelegate

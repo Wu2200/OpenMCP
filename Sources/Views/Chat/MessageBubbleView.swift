@@ -34,10 +34,11 @@ struct ReasoningFoldCardView: View, Equatable {
     }
 
     private var previewLine: String {
-        let trimmed = reasoningText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "正在深度思考..." }
-        let suffixSlice = trimmed.suffix(220)
-        let lines = suffixSlice
+        let tail = reasoningText.suffix(400)
+        let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = trimmedTail.isEmpty ? reasoningText.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedTail
+        guard !source.isEmpty else { return "正在深度思考..." }
+        let lines = source
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -113,8 +114,10 @@ struct ReasoningFoldCardView: View, Equatable {
             }
         }
         .frame(width: width, alignment: .leading)
-        .background(theme.elevatedBackground.opacity(0.65))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(theme.elevatedBackground.opacity(0.65))
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
@@ -210,8 +213,10 @@ private struct ActiveStreamingAssistantCardView: View {
                 )
                 .padding(.horizontal, 13)
                 .padding(.vertical, 9)
-                .background(theme.cardBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .background(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(theme.cardBackground)
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .stroke(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: 1)
@@ -282,8 +287,10 @@ private struct ActiveStreamingAssistantCardView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(width: bubbleColumnWidth, alignment: .leading)
-            .background(theme.cardBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(theme.cardBackground)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .stroke(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: 1)
@@ -430,8 +437,10 @@ struct MessageBubbleView: View {
                             .multilineTextAlignment(.leading)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
-                            .background(theme.userMessageBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            .background(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .fill(theme.userMessageBackground)
+                            )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 15, style: .continuous)
                                     .stroke(isSelected ? theme.accent.opacity(0.55) : theme.accent.opacity(0.18), lineWidth: 1)
@@ -538,8 +547,10 @@ struct MessageBubbleView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .frame(width: bubbleColumnWidth, alignment: .leading)
-                        .background(theme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .background(
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                .fill(theme.cardBackground)
+                        )
                         .overlay(
                             RoundedRectangle(cornerRadius: 15, style: .continuous)
                                 .stroke(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: 1)
