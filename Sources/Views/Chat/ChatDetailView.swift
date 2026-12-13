@@ -73,6 +73,34 @@ struct ChatLayoutInspectorSheet: View {
 }
 
 @MainActor
+private final class ChatScrollFollowState: ObservableObject {
+    @Published var isAutoFollowing: Bool = false
+}
+
+private struct ScrollToBottomFloatingButton: View {
+    @ObservedObject var followState: ChatScrollFollowState
+    let theme: AppThemePalette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(followState.isAutoFollowing ? theme.primaryText : theme.accent)
+                .frame(width: 32, height: 32)
+                .background(theme.cardBackground)
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .stroke(followState.isAutoFollowing ? theme.border : theme.accent.opacity(0.45), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(theme.isDark ? 0.28 : 0.08), radius: 5, x: 0, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+@MainActor
 private final class ChatWorkspaceObserver: ObservableObject {
     @Published private(set) var settings: OpenAISettings
     @Published private(set) var servers: [MCPServer]
@@ -115,14 +143,14 @@ struct ChatDetailView: View {
     @State private var showingPhotoPicker: Bool = false
     @State private var showingCameraPicker: Bool = false
     @State private var showingDocumentPicker: Bool = false
-    @State private var previewingStagedAttachment: ChatAttachment? = nil
+    @State private var previewingAttachment: ChatAttachment? = nil
     @State private var selectedTurnId: String? = nil
     @State private var editingTurnId: String? = nil
     @State private var pendingDeleteTurn: MessageDisplayTurn? = nil
     @State private var showingClearConversationAlert: Bool = false
     @State private var showingLayoutInspector: Bool = false
     @State private var layoutInspectorReport: String = ""
-    @State private var autoFollowOutput: Bool = true
+    @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
     @FocusState private var isInputFocused: Bool
@@ -257,15 +285,15 @@ struct ChatDetailView: View {
                                 rows: tableRowItems,
                                 theme: theme,
                                 isGenerating: coordinator.isGenerating,
-                                autoFollowOutput: autoFollowOutput,
+                                autoFollowOutput: scrollFollowState.isAutoFollowing,
                                 editingTurnId: editingTurnId,
                                 selectedTurnId: selectedTurnId,
                                 scrollToBottomTrigger: scrollToBottomTrigger,
                                 streamingState: coordinator.streamingState,
                                 inspectorBridge: inspectorBridge,
                                 onAutoFollowChanged: { newFollow in
-                                    if autoFollowOutput != newFollow {
-                                        autoFollowOutput = newFollow
+                                    if scrollFollowState.isAutoFollowing != newFollow {
+                                        scrollFollowState.isAutoFollowing = newFollow
                                     }
                                 },
                                 onUserScrollingChanged: { scrolling in
@@ -334,6 +362,9 @@ struct ChatDetailView: View {
                                         settings: workspace.settings,
                                         servers: workspace.servers
                                     )
+                                },
+                                onPreviewAttachment: { att in
+                                    previewingAttachment = att
                                 }
                             )
                             .frame(width: viewportWidth)
@@ -351,22 +382,13 @@ struct ChatDetailView: View {
                         .allowsHitTesting(false)
 
                         if !turns.isEmpty {
-                            Button {
-                                requestScrollToBottom()
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(autoFollowOutput ? theme.primaryText : theme.accent)
-                                    .frame(width: 32, height: 32)
-                                    .background(theme.cardBackground)
-                                    .clipShape(Circle())
-                                    .overlay(
-                                        Circle()
-                                            .stroke(autoFollowOutput ? theme.border : theme.accent.opacity(0.45), lineWidth: 1)
-                                    )
-                                    .shadow(color: Color.black.opacity(theme.isDark ? 0.28 : 0.08), radius: 5, x: 0, y: 2)
-                            }
-                            .buttonStyle(.plain)
+                            ScrollToBottomFloatingButton(
+                                followState: scrollFollowState,
+                                theme: theme,
+                                action: {
+                                    requestScrollToBottom()
+                                }
+                            )
                             .padding(.trailing, 14)
                             .padding(.bottom, 8)
                         }
@@ -379,7 +401,6 @@ struct ChatDetailView: View {
             }
         }
         .onAppear {
-            autoFollowOutput = true
             coordinator.streamingState.setUserScrolling(false)
         }
         .onDisappear {
@@ -474,7 +495,7 @@ struct ChatDetailView: View {
                 }
             }
         }
-        .sheet(item: $previewingStagedAttachment) { att in
+        .sheet(item: $previewingAttachment) { att in
             if att.kind == .image {
                 AttachmentImagePreviewSheet(attachment: att, theme: theme)
             } else {
@@ -518,7 +539,7 @@ struct ChatDetailView: View {
     }
 
     private func requestScrollToBottom() {
-        autoFollowOutput = true
+        scrollFollowState.isAutoFollowing = true
         coordinator.streamingState.setUserScrolling(false)
         scrollToBottomTrigger &+= 1
     }
@@ -889,7 +910,7 @@ struct ChatDetailView: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onTapGesture {
-            previewingStagedAttachment = att
+            previewingAttachment = att
         }
     }
 
