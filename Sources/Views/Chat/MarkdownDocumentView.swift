@@ -84,15 +84,15 @@ final class MarkdownRenderCache {
     }
 
     private init() {
-        blockCache.countLimit = 140
-        attrCache.countLimit = 800
+        blockCache.countLimit = 240
+        attrCache.countLimit = 1500
     }
 
     func blocks(for content: String, isStreaming: Bool = false) -> [MarkdownBlock] {
         if isStreaming {
             return streamingBlocks(for: content)
         }
-        if content.utf8.count > 32_000 {
+        if content.utf8.count > 256_000 {
             return MarkdownParser.parse(content)
         }
         let key = "\(content.utf8.count)|\(content.hashValue)" as NSString
@@ -156,7 +156,7 @@ final class MarkdownRenderCache {
         theme: AppThemePalette
     ) -> (attr: AttributedString, urls: [URL]) {
         let cacheKey = "\(theme.backgroundHex)-\(theme.accentHex)-\(Int(fontSize * 10))-\(normalizedInput)" as NSString
-        if normalizedInput.utf8.count < 4000, let cached = attrCache.object(forKey: cacheKey) {
+        if normalizedInput.utf8.count < 24_000, let cached = attrCache.object(forKey: cacheKey) {
             return (cached.attr, cached.urls)
         }
 
@@ -166,7 +166,7 @@ final class MarkdownRenderCache {
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) else {
             let fallback = AttributedString(normalizedInput)
-            if normalizedInput.utf8.count < 4000 {
+            if normalizedInput.utf8.count < 24_000 {
                 attrCache.setObject(AttrBox(attr: fallback, urls: []), forKey: cacheKey)
             }
             return (fallback, [])
@@ -194,7 +194,7 @@ final class MarkdownRenderCache {
             }
         }
 
-        if normalizedInput.utf8.count < 4000 {
+        if normalizedInput.utf8.count < 24_000 {
             attrCache.setObject(AttrBox(attr: attr, urls: extractedURLs), forKey: cacheKey)
         }
         return (attr, extractedURLs)
@@ -324,15 +324,18 @@ struct MarkdownBlockItemView: View, Equatable {
                 cardWidth: contentWidth,
                 isStreaming: isStreaming
             )
+            .modifier(StreamingBlockRevealModifier(isStreaming: isStreaming))
 
         case .table(_, let headers, let alignments, let rows):
             MarkdownTableView(headers: headers, alignments: alignments, rows: rows, theme: theme, tableMaxWidth: contentWidth)
+                .modifier(StreamingBlockRevealModifier(isStreaming: isStreaming))
 
         case .divider:
             Rectangle()
                 .fill(theme.border)
                 .frame(height: 1)
                 .padding(.vertical, 2)
+                .modifier(StreamingBlockRevealModifier(isStreaming: isStreaming))
         }
     }
 
@@ -394,6 +397,183 @@ struct MarkdownBlockItemView: View, Equatable {
     }
 }
 
+private struct StreamingBlockRevealModifier: ViewModifier {
+    let isStreaming: Bool
+    @State private var opacity: Double
+
+    init(isStreaming: Bool) {
+        self.isStreaming = isStreaming
+        self._opacity = State(initialValue: isStreaming ? 0.08 : 1.0)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(opacity)
+            .onAppear {
+                guard isStreaming, opacity < 1.0 else {
+                    opacity = 1.0
+                    return
+                }
+                withAnimation(.easeOut(duration: 0.26)) {
+                    opacity = 1.0
+                }
+            }
+    }
+}
+
+private struct StreamingRevealSegment: Equatable {
+    let startOffset: Int
+    let endOffset: Int
+    let startTime: TimeInterval
+    let duration: TimeInterval
+}
+
+private struct StreamingSoftRevealText: View {
+    let attributedText: AttributedString
+    let fontSize: CGFloat
+    let weight: Font.Weight
+    let baseColor: Color
+    let accentColor: Color
+
+    @State private var revealedCount: Int = 0
+    @State private var segments: [StreamingRevealSegment] = []
+    @State private var pruneWorkItem: DispatchWorkItem? = nil
+
+    private static let fadeDuration: TimeInterval = 0.28
+    private static let staggerStep: TimeInterval = 0.042
+
+    private var totalCount: Int {
+        attributedText.characters.count
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: segments.isEmpty)) { context in
+            Text(renderedAttributedString(at: context.date.timeIntervalSinceReferenceDate))
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundColor(baseColor)
+                .tint(accentColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear {
+            let count = totalCount
+            if count > 0 && revealedCount == 0 {
+                appendSegments(from: 0, to: count)
+                revealedCount = count
+            }
+        }
+        .onChange(of: totalCount) { newCount in
+            if newCount > revealedCount {
+                appendSegments(from: revealedCount, to: newCount)
+                revealedCount = newCount
+            } else if newCount < revealedCount {
+                revealedCount = newCount
+                let now = Date.timeIntervalSinceReferenceDate
+                segments = segments.compactMap { seg in
+                    guard now < seg.startTime + seg.duration else { return nil }
+                    let s = min(seg.startOffset, newCount)
+                    let e = min(seg.endOffset, newCount)
+                    guard e > s else { return nil }
+                    return StreamingRevealSegment(startOffset: s, endOffset: e, startTime: seg.startTime, duration: seg.duration)
+                }
+            }
+        }
+        .onDisappear {
+            pruneWorkItem?.cancel()
+            pruneWorkItem = nil
+        }
+    }
+
+    private func appendSegments(from start: Int, to end: Int) {
+        let delta = end - start
+        guard delta > 0 else { return }
+        let now = Date.timeIntervalSinceReferenceDate
+
+        var active = segments.filter { now < $0.startTime + $0.duration }
+        let sliceCount: Int
+        if delta >= 12 {
+            sliceCount = 3
+        } else if delta >= 5 {
+            sliceCount = 2
+        } else {
+            sliceCount = 1
+        }
+
+        let baseSize = delta / sliceCount
+        let remainder = delta % sliceCount
+        var cursor = start
+        var maxEndTime = now
+
+        for idx in 0..<sliceCount {
+            let len = baseSize + (idx < remainder ? 1 : 0)
+            guard len > 0 else { continue }
+            let segStartTime = now + Double(idx) * Self.staggerStep
+            let seg = StreamingRevealSegment(
+                startOffset: cursor,
+                endOffset: cursor + len,
+                startTime: segStartTime,
+                duration: Self.fadeDuration
+            )
+            active.append(seg)
+            maxEndTime = max(maxEndTime, segStartTime + Self.fadeDuration)
+            cursor += len
+        }
+
+        if active.count > 16 {
+            active = Array(active.suffix(16))
+        }
+        segments = active
+
+        pruneWorkItem?.cancel()
+        let delay = max(0.05, maxEndTime - now + 0.04)
+        let work = DispatchWorkItem {
+            let current = Date.timeIntervalSinceReferenceDate
+            let remaining = segments.filter { current < $0.startTime + $0.duration }
+            if remaining.count != segments.count {
+                segments = remaining
+            }
+        }
+        pruneWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func renderedAttributedString(at now: TimeInterval) -> AttributedString {
+        guard !segments.isEmpty else { return attributedText }
+        var result = attributedText
+        let count = result.characters.count
+        guard count > 0 else { return result }
+
+        let fallbackBaseUI = UIColor(baseColor)
+        let fallbackAccentUI = UIColor(accentColor)
+
+        for seg in segments {
+            let s = max(0, min(seg.startOffset, count))
+            let e = max(s, min(seg.endOffset, count))
+            guard e > s else { continue }
+
+            let rawProgress = max(0.0, min(1.0, (now - seg.startTime) / seg.duration))
+            guard rawProgress < 1.0 else { continue }
+
+            let eased = 1.0 - pow(1.0 - rawProgress, 2.2)
+            let alpha = CGFloat(0.06 + 0.94 * eased)
+
+            let startIdx = result.characters.index(result.startIndex, offsetBy: s)
+            let endIdx = result.characters.index(startIdx, offsetBy: e - s)
+
+            for run in result[startIdx..<endIdx].runs {
+                let runRange = run.range
+                let baseUI = run[AttributeScopes.UIKitAttributes.ForegroundColorAttribute.self]
+                    ?? (run.link != nil ? fallbackAccentUI : fallbackBaseUI)
+                result[runRange][AttributeScopes.UIKitAttributes.ForegroundColorAttribute.self] = baseUI.withAlphaComponent(alpha)
+                if let bgUI = run[AttributeScopes.UIKitAttributes.BackgroundColorAttribute.self] {
+                    result[runRange][AttributeScopes.UIKitAttributes.BackgroundColorAttribute.self] = bgUI.withAlphaComponent(alpha)
+                }
+            }
+        }
+
+        return result
+    }
+}
+
 struct MarkdownInlineText: View, Equatable {
     let text: String
     var fontSize: CGFloat = 15
@@ -416,23 +596,43 @@ struct MarkdownInlineText: View, Equatable {
         let baseColor: Color = isSecondary ? theme.secondaryText : theme.primaryText
 
         if !MarkdownParser.mayNeedRichInlineParsing(normalizedInput) {
-            // 纯文本快速通道：跳过 CommonMark 解析器与 AttributedString 转换，进入长对话速度提升数倍
-            Text(normalizedInput)
-                .font(.system(size: fontSize, weight: weight))
-                .foregroundColor(baseColor)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if isStreaming {
+                StreamingSoftRevealText(
+                    attributedText: AttributedString(normalizedInput),
+                    fontSize: fontSize,
+                    weight: weight,
+                    baseColor: baseColor,
+                    accentColor: theme.accent
+                )
+            } else {
+                Text(normalizedInput)
+                    .font(.system(size: fontSize, weight: weight))
+                    .foregroundColor(baseColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         } else {
             let rich = MarkdownRenderCache.shared.richInline(
                 for: normalizedInput,
                 fontSize: fontSize,
                 theme: theme
             )
-            Text(rich.attr)
-                .font(.system(size: fontSize, weight: weight))
-                .foregroundColor(baseColor)
-                .tint(theme.accent)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if isStreaming {
+                StreamingSoftRevealText(
+                    attributedText: rich.attr,
+                    fontSize: fontSize,
+                    weight: weight,
+                    baseColor: baseColor,
+                    accentColor: theme.accent
+                )
                 .modifier(MarkdownLinkCopyContextMenu(urls: rich.urls))
+            } else {
+                Text(rich.attr)
+                    .font(.system(size: fontSize, weight: weight))
+                    .foregroundColor(baseColor)
+                    .tint(theme.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .modifier(MarkdownLinkCopyContextMenu(urls: rich.urls))
+            }
         }
     }
 }
