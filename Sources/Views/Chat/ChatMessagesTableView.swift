@@ -559,7 +559,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func performFoldUpdate(forTurnId turnId: String, mutate: (inout TurnFoldState) -> Void) {
-        mutateFoldState(forTurnId: turnId, mutate: mutate)
+        mutateFoldState(for: turnId, mutate: mutate)
 
         guard let rowIndex = rows.firstIndex(where: { $0.turnId == turnId }) else { return }
         let indexPath = IndexPath(row: rowIndex, section: 0)
