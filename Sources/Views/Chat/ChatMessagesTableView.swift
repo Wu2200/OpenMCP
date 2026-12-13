@@ -900,7 +900,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     scrollToBottomImmediate()
                 }
             }
-        } else if heightChanged && autoFollowOutput && !isUserInteracting && !isAnimatingToBottom && editingTurnId == nil {
+        } else if heightChanged && autoFollowOutput && !isUserInteracting && !isAnimatingToBottom && editingTurnId == nil && selectedTurnId == nil {
             scrollToBottomImmediate()
         }
     }
