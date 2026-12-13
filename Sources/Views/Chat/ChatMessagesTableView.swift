@@ -151,7 +151,7 @@ private final class ChatRowHeightCache {
                     let charsPerLine = max(16, Int((rowWidth - 58) / 15.0))
                     let newlineCount = text.utf8.filter { $0 == 0x0A }.count
                     let approxLines = max(1, (text.count + charsPerLine - 1) / charsPerLine + newlineCount / 2)
-                    total += min(1_800, CGFloat(approxLines) * 21.0 + 12)
+                    total += min(8_000, CGFloat(approxLines) * 21.0 + 16)
                 } else if turn.toolCalls.isEmpty && turn.reasoningContent.isEmpty {
                     total += 40
                 }
@@ -180,6 +180,7 @@ private struct ChatRowHostedView: View {
     let onToggleToolGroup: (String) -> Void
     let onToggleShowAllTools: (String) -> Void
     let onToggleToolCall: (String, Int) -> Void
+    let onPreviewAttachment: (ChatAttachment) -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
     var body: some View {
@@ -219,7 +220,6 @@ private struct ChatRowHostedView: View {
                     onToggleShowAllTools: { onToggleShowAllTools(turn.id) },
                     onToggleToolCall: { idx in onToggleToolCall(turn.id, idx) }
                 )
-                .id(turn.id)
 
             case .generatingStatus(let statusText, let startDate):
                 HStack(alignment: .top, spacing: 6) {
@@ -303,6 +303,7 @@ private struct ChatRowHostedView: View {
             transaction.animation = nil
         }
         .environment(\.chatCellLayoutInvalidator, onIntrinsicLayoutInvalidated)
+        .environment(\.chatAttachmentPreviewer, onPreviewAttachment)
     }
 }
 
@@ -532,6 +533,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onRetryTurn: (MessageDisplayTurn) -> Void
     let onDeleteTurn: (MessageDisplayTurn) -> Void
     let onRetryLastFromError: () -> Void
+    let onPreviewAttachment: (ChatAttachment) -> Void
 
     func makeUIViewController(context: Context) -> ChatMessagesTableViewController {
         let vc = ChatMessagesTableViewController()
@@ -575,8 +577,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onRetryTurn: ((MessageDisplayTurn) -> Void)?
     private var onDeleteTurn: ((MessageDisplayTurn) -> Void)?
     private var onRetryLastFromError: (() -> Void)?
+    private var onPreviewAttachment: ((ChatAttachment) -> Void)?
 
-    private var didPerformInitialBottomPlacement: Bool = false
+    private var didPerformInitialPlacement: Bool = false
+    private var initialAutoFollowRequested: Bool = false
     private var lastKnownBoundsSize: CGSize = .zero
     private var isProgrammaticOffsetChange: Bool = false
     private var isAnimatingToBottom: Bool = false
@@ -593,6 +597,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var hasScheduledStreamingFollow: Bool = false
     private var autoScrollDisplayLink: CADisplayLink? = nil
     private var lastStreamingBatchLayoutTime: CFTimeInterval = 0
+    private var premeasureHostingController: UIHostingController<ChatRowHostedView>? = nil
+    private var hasScheduledIdlePremeasure: Bool = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -667,7 +673,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func updateAutoScrollDisplayLinkState() {
-        let shouldRun = isGenerating && autoFollowOutput && !isUserInteracting && didPerformInitialBottomPlacement && tableView.window != nil && !rows.isEmpty
+        let shouldRun = isGenerating && autoFollowOutput && !isUserInteracting && didPerformInitialPlacement && tableView.window != nil && !rows.isEmpty
         if shouldRun {
             if autoScrollDisplayLink == nil {
                 let link = CADisplayLink(target: self, selector: #selector(handleAutoScrollTick))
@@ -691,12 +697,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
 
         let now = CACurrentMediaTime()
-        if now - lastStreamingBatchLayoutTime >= 0.085 {
+        if now - lastStreamingBatchLayoutTime >= 0.032 {
             let lastIp = IndexPath(row: rows.count - 1, section: 0)
             if let cell = tableView.cellForRow(at: lastIp) as? ChatHostingTableViewCell {
                 cell.invalidateActiveMeasurement()
                 let targetHeight = cell.measuredCellHeight(availableWidth: rowAvailableWidth)
-                if abs(cell.bounds.height - targetHeight) > 1.0 {
+                if abs(cell.bounds.height - targetHeight) > 0.5 {
                     lastStreamingBatchLayoutTime = now
                     isApplyingBatchLayout = true
                     CATransaction.begin()
@@ -727,7 +733,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func scheduleStreamingAutoFollowPass() {
         guard isGenerating, autoFollowOutput, !isUserInteracting else { return }
-        guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
+        guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
         updateAutoScrollDisplayLinkState()
         guard !hasScheduledStreamingFollow else { return }
         hasScheduledStreamingFollow = true
@@ -741,7 +747,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func performStreamingFollowSync() {
-        guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
+        guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
         let lastIp = IndexPath(row: rows.count - 1, section: 0)
         let now = CACurrentMediaTime()
 
@@ -749,7 +755,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             cell.invalidateActiveMeasurement()
             let targetHeight = cell.measuredCellHeight(availableWidth: rowAvailableWidth)
             if abs(cell.bounds.height - targetHeight) > 0.5,
-               now - lastStreamingBatchLayoutTime >= 0.08 {
+               now - lastStreamingBatchLayoutTime >= 0.032 {
                 lastStreamingBatchLayoutTime = now
                 isApplyingBatchLayout = true
                 CATransaction.begin()
@@ -762,7 +768,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 CATransaction.commit()
                 isApplyingBatchLayout = false
             }
-        } else if now - lastStreamingBatchLayoutTime >= 0.08 {
+        } else if now - lastStreamingBatchLayoutTime >= 0.032 {
             lastStreamingBatchLayoutTime = now
             isProgrammaticOffsetChange = true
             tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
@@ -801,7 +807,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func stateKey(for item: ChatListRowItem) -> String {
         switch item {
         case .turn(let turn, _, let isSelected, _, _, _, _):
-            return "\(isSelected ? 1 : 0)|\(foldState(for: turn.id).cacheFingerprint)"
+            let isEditingRow = (editingTurnId == turn.id)
+            return "\(isSelected ? 1 : 0)|\(isEditingRow ? 1 : 0)|\(foldState(for: turn.id).cacheFingerprint)"
         case .generatingStatus, .errorBanner:
             return "0"
         }
@@ -822,7 +829,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let indexPath = IndexPath(row: rowIndex, section: 0)
         let item = rows[rowIndex]
 
-        guard didPerformInitialBottomPlacement, tableView.window != nil else { return }
+        guard didPerformInitialPlacement, tableView.window != nil else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -887,9 +894,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let heightChanged = abs(size.height - lastKnownBoundsSize.height) > 0.5
         lastKnownBoundsSize = size
 
-        if !didPerformInitialBottomPlacement {
-            didPerformInitialBottomPlacement = true
-            performInitialBottomPlacement()
+        if !didPerformInitialPlacement {
+            didPerformInitialPlacement = true
+            performInitialPlacement()
             return
         }
 
@@ -936,7 +943,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.conversationId = props.conversationId
         self.theme = props.theme
         self.isGenerating = props.isGenerating
-        self.autoFollowOutput = props.autoFollowOutput
+        if isInitialMount || conversationSwitched {
+            self.initialAutoFollowRequested = props.autoFollowOutput
+            self.autoFollowOutput = props.autoFollowOutput
+        } else if triggerChanged {
+            self.autoFollowOutput = props.autoFollowOutput
+        }
         self.editingTurnId = props.editingTurnId
         self.selectedTurnId = props.selectedTurnId
         self.lastScrollToBottomTrigger = props.scrollToBottomTrigger
@@ -955,6 +967,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onRetryTurn = props.onRetryTurn
         self.onDeleteTurn = props.onDeleteTurn
         self.onRetryLastFromError = props.onRetryLastFromError
+        self.onPreviewAttachment = props.onPreviewAttachment
 
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
@@ -966,10 +979,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         if conversationSwitched {
             self.prewarmedTurnIds.removeAll(keepingCapacity: true)
             self.rows = props.rows
-            didPerformInitialBottomPlacement = false
+            didPerformInitialPlacement = false
             if tableView.bounds.width > 40 && tableView.bounds.height > 40 {
-                didPerformInitialBottomPlacement = true
-                performInitialBottomPlacement()
+                didPerformInitialPlacement = true
+                performInitialPlacement()
             } else {
                 tableView.reloadData()
             }
@@ -991,7 +1004,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         guard oldRows != newRows else { return }
         self.rows = newRows
 
-        guard didPerformInitialBottomPlacement, tableView.window != nil else {
+        guard didPerformInitialPlacement, tableView.window != nil else {
             tableView.reloadData()
             return
         }
@@ -1060,11 +1073,20 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         CATransaction.commit()
     }
 
-    private func performInitialBottomPlacement() {
+    private func performInitialPlacement() {
         guard !rows.isEmpty else {
             tableView.reloadData()
             return
         }
+
+        let latestUserRow = rows.lastIndex(where: { item in
+            if case .turn(let turn, _, _, _, _, _, _) = item {
+                return turn.role == .user
+            }
+            return false
+        })
+
+        let shouldPlaceAtBottom = (initialAutoFollowRequested && isGenerating) || (latestUserRow == nil)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1072,17 +1094,46 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             isApplyingBatchLayout = true
             defer { isApplyingBatchLayout = false }
             tableView.reloadData()
-            let lastIp = IndexPath(row: rows.count - 1, section: 0)
-            tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
-            tableView.layoutIfNeeded()
-            tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
-            tableView.layoutIfNeeded()
-            scrollToBottomImmediate()
+
+            if shouldPlaceAtBottom {
+                let lastIp = IndexPath(row: rows.count - 1, section: 0)
+                tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
+                tableView.layoutIfNeeded()
+                tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
+                tableView.layoutIfNeeded()
+                scrollToBottomImmediate()
+            } else if let targetRow = latestUserRow {
+                let targetIp = IndexPath(row: targetRow, section: 0)
+                tableView.scrollToRow(at: targetIp, at: .top, animated: false)
+                tableView.layoutIfNeeded()
+                tableView.scrollToRow(at: targetIp, at: .top, animated: false)
+                tableView.layoutIfNeeded()
+                let rowMinY = tableView.rectForRow(at: targetIp).minY
+                let minOffset = -tableView.adjustedContentInset.top
+                let maxOffset = exactBottomOffset()
+                let desiredY = max(minOffset, min(maxOffset, rowMinY - tableView.adjustedContentInset.top - 4))
+                setContentOffsetProgrammatically(desiredY)
+            }
         }
         CATransaction.commit()
 
-        let startIdx = max(0, rows.count - 16)
-        prewarmMarkdownRows(Array(startIdx..<rows.count).reversed())
+        let atBottom = (exactBottomOffset() - tableView.contentOffset.y) <= 24
+        let nextAutoFollow = shouldPlaceAtBottom ? true : atBottom
+        if autoFollowOutput != nextAutoFollow {
+            autoFollowOutput = nextAutoFollow
+        }
+        onAutoFollowChanged?(nextAutoFollow)
+        updateAutoScrollDisplayLinkState()
+
+        if let targetRow = latestUserRow, !shouldPlaceAtBottom {
+            let startIdx = max(0, targetRow - 6)
+            let endIdx = min(rows.count, targetRow + 12)
+            prewarmMarkdownRows(Array(startIdx..<endIdx))
+        } else {
+            let startIdx = max(0, rows.count - 16)
+            prewarmMarkdownRows(Array(startIdx..<rows.count).reversed())
+        }
+        scheduleIdlePremeasurePass()
     }
 
     private var rowAvailableWidth: CGFloat {
@@ -1185,7 +1236,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func scheduleCellHeightPass(forceImmediate: Bool = false) {
-        guard didPerformInitialBottomPlacement, tableView.window != nil else { return }
+        guard didPerformInitialPlacement, tableView.window != nil else { return }
 
         if !forceImmediate && (tableView.isDragging || tableView.isDecelerating) {
             hasPendingDeferredHeightRefresh = true
@@ -1208,7 +1259,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func performSeamlessCellHeightBatchUpdate(forceRevealLastRow: Bool) {
-        guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
+        guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
 
         if isGenerating && autoFollowOutput && !isUserInteracting {
             isAnimatingToBottom = false
@@ -1226,11 +1277,13 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
             tableView.beginUpdates()
             tableView.endUpdates()
+            tableView.layoutIfNeeded()
 
             for cell in tableView.visibleCells {
-                if let chatCell = cell as? ChatHostingTableViewCell {
+                if let chatCell = cell as? ChatHostingTableViewCell, !chatCell.isActiveGeneratingRow {
+                    let h = chatCell.cachedMeasuredHeight ?? chatCell.bounds.height
                     ChatRowHeightCache.shared.store(
-                        chatCell.bounds.height,
+                        h,
                         conversationId: conversationId,
                         rowId: chatCell.currentRowId,
                         width: rowAvailableWidth,
@@ -1238,8 +1291,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     )
                 }
             }
-
-            tableView.layoutIfNeeded()
 
             if shouldPinBottom {
                 scrollToBottomImmediate()
@@ -1254,13 +1305,14 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         CATransaction.commit()
     }
 
-    private func configureCell(_ cell: ChatHostingTableViewCell, with item: ChatListRowItem) {
-        guard let streaming = streamingState else { return }
-        let width = rowAvailableWidth
+    private func makeHostedView(
+        for item: ChatListRowItem,
+        width: CGFloat,
+        streaming: StreamingTurnState,
+        onIntrinsicInvalidated: @escaping () -> Void
+    ) -> ChatRowHostedView {
         let itemFoldState: TurnFoldState = item.turnId.map { foldState(for: $0) } ?? TurnFoldState()
-        let itemStateKey = stateKey(for: item)
-
-        let rootView = ChatRowHostedView(
+        return ChatRowHostedView(
             item: item,
             theme: theme,
             rowAvailableWidth: width,
@@ -1302,7 +1354,100 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     }
                 }
             },
-            onIntrinsicLayoutInvalidated: { [weak self, weak cell] in
+            onPreviewAttachment: { [weak self] att in self?.onPreviewAttachment?(att) },
+            onIntrinsicLayoutInvalidated: onIntrinsicInvalidated
+        )
+    }
+
+    private func scheduleIdlePremeasurePass() {
+        guard didPerformInitialPlacement,
+              !isUserInteracting,
+              !isGenerating,
+              editingTurnId == nil,
+              tableView.window != nil,
+              !rows.isEmpty,
+              !hasScheduledIdlePremeasure else { return }
+        hasScheduledIdlePremeasure = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            guard let self else { return }
+            self.hasScheduledIdlePremeasure = false
+            self.premeasureNextIdleRow()
+        }
+    }
+
+    private func premeasureNextIdleRow() {
+        guard didPerformInitialPlacement,
+              !isUserInteracting,
+              !isGenerating,
+              editingTurnId == nil,
+              tableView.window != nil,
+              !rows.isEmpty,
+              let streaming = streamingState else { return }
+
+        let visibleRows = (tableView.indexPathsForVisibleRows ?? []).map(\.row)
+        let centerRow = visibleRows.isEmpty ? max(0, rows.count - 1) : (visibleRows.min()! + visibleRows.max()!) / 2
+        let width = rowAvailableWidth
+
+        var candidateIndices: [Int] = []
+        candidateIndices.reserveCapacity(28)
+        for offset in 0...14 {
+            let up = centerRow - offset
+            if up >= 0 && up < rows.count { candidateIndices.append(up) }
+            if offset > 0 {
+                let down = centerRow + offset
+                if down >= 0 && down < rows.count { candidateIndices.append(down) }
+            }
+        }
+
+        for idx in candidateIndices {
+            let item = rows[idx]
+            if case .turn(_, let isActiveGenerating, _, _, _, _, _) = item, isActiveGenerating {
+                continue
+            }
+            if let turnId = item.turnId, turnId == editingTurnId {
+                continue
+            }
+            let key = stateKey(for: item)
+            if ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) != nil {
+                continue
+            }
+
+            let rootView = makeHostedView(for: item, width: width, streaming: streaming, onIntrinsicInvalidated: {})
+            let hc: UIHostingController<ChatRowHostedView>
+            if let existing = premeasureHostingController {
+                existing.rootView = rootView
+                hc = existing
+            } else {
+                let created = UIHostingController(rootView: rootView)
+                premeasureHostingController = created
+                hc = created
+            }
+            hc.view.bounds = CGRect(x: 0, y: 0, width: width, height: 1000)
+            let fitted = hc.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+            let measured = max(28, ceil(fitted.height) + 12)
+            ChatRowHeightCache.shared.store(
+                measured,
+                conversationId: conversationId,
+                rowId: item.id,
+                width: width,
+                stateKey: key
+            )
+            prewarmMarkdownRows([idx])
+            scheduleIdlePremeasurePass()
+            return
+        }
+    }
+
+    private func configureCell(_ cell: ChatHostingTableViewCell, with item: ChatListRowItem) {
+        guard let streaming = streamingState else { return }
+        let width = rowAvailableWidth
+        let itemStateKey = stateKey(for: item)
+
+        let rootView = makeHostedView(
+            for: item,
+            width: width,
+            streaming: streaming,
+            onIntrinsicInvalidated: { [weak self, weak cell] in
                 cell?.markNeedsRemeasure()
                 self?.scheduleCellHeightPass(forceImmediate: false)
             }
@@ -1369,6 +1514,23 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         rows.count
     }
 
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        guard indexPath.row < rows.count else { return UITableView.automaticDimension }
+        let item = rows[indexPath.row]
+        if case .turn(_, let isActiveGenerating, _, _, _, _, _) = item, isActiveGenerating {
+            return UITableView.automaticDimension
+        }
+        if let turnId = item.turnId, turnId == editingTurnId {
+            return UITableView.automaticDimension
+        }
+        let width = rowAvailableWidth
+        let key = stateKey(for: item)
+        if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
+            return cached
+        }
+        return UITableView.automaticDimension
+    }
+
     func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
         guard indexPath.row < rows.count else { return 64 }
         let item = rows[indexPath.row]
@@ -1399,6 +1561,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
         guard let chatCell = cell as? ChatHostingTableViewCell, indexPath.row < rows.count else { return }
+        let item = rows[indexPath.row]
+        if chatCell.isActiveGeneratingRow || (item.turnId != nil && item.turnId == editingTurnId) {
+            return
+        }
         let heightToStore = chatCell.cachedMeasuredHeight ?? chatCell.bounds.height
         if heightToStore > 16 {
             ChatRowHeightCache.shared.store(
@@ -1431,7 +1597,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isProgrammaticOffsetChange, !isAnimatingToBottom, didPerformInitialBottomPlacement else { return }
+        guard !isProgrammaticOffsetChange, !isAnimatingToBottom, didPerformInitialPlacement else { return }
         let distanceFromBottom = exactBottomOffset() - scrollView.contentOffset.y
 
         if scrollView.isDragging {
@@ -1470,6 +1636,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             hasPendingDeferredHeightRefresh = false
             scheduleCellHeightPass(forceImmediate: false)
         }
+        scheduleIdlePremeasurePass()
     }
 
     // MARK: - 诊断报告生成
