@@ -318,8 +318,14 @@ class AgentCoordinator: ObservableObject {
 
     private static func readableToolName(_ rawName: String) -> String {
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
-        if parts.count == 2, parts[0].count == 6, parts[0].allSatisfy({ $0.isHexDigit }) {
-            return String(parts[1])
+        if parts.count == 2 {
+            let prefix = parts[0]
+            if prefix.count == 6, prefix.allSatisfy({ $0.isHexDigit }) {
+                return String(parts[1])
+            }
+            if prefix.count == 7, prefix.first == "m", prefix.dropFirst().allSatisfy({ $0.isHexDigit }) {
+                return String(parts[1])
+            }
         }
         return rawName
     }
@@ -558,10 +564,18 @@ class AgentCoordinator: ObservableObject {
         thinkingStartTime = Date()
         statusText = "思考中"
 
-        let preparedTools = OpenAIService.shared.prepareTools(servers: servers)
-        let availableMCPTools = preparedTools.definitions
-        let toolServerMap = preparedTools.serverMap
-        var selectedMCPTools: [[String: Any]] = []
+        let prepared = OpenAIService.shared.prepareTools(servers: servers)
+        let availableMCPTools = prepared.tools
+        let toolServerMap = prepared.serverMap
+        let contextLimit = max(4_096, effectiveSettings.contextWindowTokens)
+        let outputReserve = max(512, min(contextLimit / 10, 8_192))
+        let inputBudget = max(1, contextLimit - outputReserve)
+        let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableMCPTools, inputBudgetTokens: inputBudget)
+        let toolCatalogNotice = useDiscovery ? MCPToolDiscovery.catalogNotice(for: availableMCPTools) : nil
+        var selectedMCPTools: [[String: Any]] = useDiscovery ? [] : availableMCPTools.map(\.definition)
+        var exposedToolNames = Set(selectedMCPTools.compactMap {
+            ($0["function"] as? [String: Any])?["name"] as? String
+        })
         var discoveryAttempts = 0
         var requestMessages = conversation.messages
         var stepIndex = 0
@@ -575,7 +589,7 @@ class AgentCoordinator: ObservableObject {
             let requestTools: [[String: Any]]? = {
                 guard !availableMCPTools.isEmpty else { return nil }
                 var tools = selectedMCPTools
-                if discoveryAttempts < MCPToolDiscovery.maximumSearchRounds {
+                if useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds {
                     tools.append(MCPToolDiscovery.definition)
                 }
                 return tools.isEmpty ? nil : tools
@@ -598,6 +612,7 @@ class AgentCoordinator: ObservableObject {
                     settings: effectiveSettings,
                     messages: contextMessages,
                     tools: requestTools,
+                    extraSystemNotice: toolCatalogNotice,
                     conversationId: conversationId,
                     conversationTitle: conversation.title,
                     turnId: turnId,
@@ -640,9 +655,7 @@ class AgentCoordinator: ObservableObject {
                         reasoningContent: reasoning,
                         toolCalls: calls
                     )
-                    let previouslyExposedToolNames = Set(selectedMCPTools.compactMap {
-                        ($0["function"] as? [String: Any])?["name"] as? String
-                    })
+                    let previouslyExposedToolNames = exposedToolNames
                     let discoveryCalls = calls.filter { MCPToolDiscovery.isDiscoveryCall(name: $0.name) }
                     let actualCalls = calls.filter { !MCPToolDiscovery.isDiscoveryCall(name: $0.name) }
                     var requestResultsByCallId: [String: ChatMessage] = [:]
@@ -654,16 +667,25 @@ class AgentCoordinator: ObservableObject {
                             discoveryAttempts + discoveryCalls.count
                         )
                         let query = MCPToolDiscovery.query(from: discoveryCall.arguments)
-                        selectedMCPTools = MCPToolDiscovery.selectTools(
+                        let selection = MCPToolDiscovery.selectTools(
                             query: query,
                             allTools: availableMCPTools,
-                            existingTools: selectedMCPTools,
-                            settings: effectiveSettings,
-                            messages: contextMessages
+                            existingTools: selectedMCPTools
                         )
+                        selectedMCPTools = selection.selected
+                        for tool in selectedMCPTools {
+                            if let name = (tool["function"] as? [String: Any])?["name"] as? String {
+                                exposedToolNames.insert(name)
+                            }
+                        }
                         requestResultsByCallId[discoveryCall.id] = ChatMessage(
                             role: .tool,
-                            content: MCPToolDiscovery.result(query: query, tools: selectedMCPTools),
+                            content: MCPToolDiscovery.result(
+                                query: query,
+                                newlyLoaded: selection.newlyLoaded,
+                                selectedTools: selectedMCPTools,
+                                allTools: availableMCPTools
+                            ),
                             toolCallId: discoveryCall.id
                         )
                         for extraCall in discoveryCalls.dropFirst() {
@@ -742,6 +764,30 @@ class AgentCoordinator: ObservableObject {
                                     outputPreview: error.localizedDescription
                                 )
                             }
+                        } else if let preparedTool = availableMCPTools.first(where: { $0.name == call.name }) {
+                            if exposedToolNames.insert(preparedTool.name).inserted {
+                                selectedMCPTools.append(preparedTool.definition)
+                                if selectedMCPTools.count > MCPToolDiscovery.maxSelectedTools {
+                                    selectedMCPTools = Array(selectedMCPTools.suffix(MCPToolDiscovery.maxSelectedTools))
+                                }
+                            }
+                            toolOutput = "工具 \(call.name) 的完整参数定义尚未加载，已为你自动加载到本轮可用工具列表中，请依据其参数定义重新调用。"
+                            executingCalls[i].error = "需先加载参数定义"
+                            executingCalls[i].result = toolOutput
+                            AppLogManager.shared.logToolCall(
+                                conversationId: conversationId,
+                                conversationTitle: conversation.title,
+                                turnId: turnId,
+                                turnPrompt: turnPrompt,
+                                stepIndex: stepIndex,
+                                toolName: preparedTool.originalName,
+                                serverName: preparedTool.serverName,
+                                elapsed: "0.00s",
+                                isSuccess: false,
+                                summary: "参数定义未加载，已自动注入供下一轮调用",
+                                arguments: call.arguments,
+                                outputPreview: toolOutput
+                            )
                         } else {
                             toolOutput = "Error: 未找到对应的 MCP 工具映射 (\(call.name))"
                             executingCalls[i].error = "未找到工具"
@@ -811,6 +857,7 @@ class AgentCoordinator: ObservableObject {
                             settings: effectiveSettings,
                             messages: recoveryMessages,
                             tools: nil,
+                            extraSystemNotice: nil,
                             conversationId: conversationId,
                             conversationTitle: conversation.title,
                             turnId: turnId,

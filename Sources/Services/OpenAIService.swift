@@ -3,6 +3,18 @@ import Foundation
 class OpenAIService {
     static let shared = OpenAIService()
 
+    private static let unsupportedSchemaKeywords: Set<String> = [
+        "$schema", "$id", "$anchor", "$comment", "$defs", "definitions", "$ref",
+        "$vocabulary", "$dynamicRef", "$dynamicAnchor",
+        "additionalProperties", "patternProperties", "unevaluatedProperties", "propertyNames",
+        "dependentSchemas", "dependentRequired", "dependencies",
+        "if", "then", "else", "not",
+        "examples", "default", "title", "readOnly", "writeOnly", "deprecated",
+        "contentMediaType", "contentEncoding",
+        "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+        "minContains", "maxContains", "contains", "uniqueItems", "pattern"
+    ]
+
     func fetchModels(settings: OpenAISettings) async throws -> [String] {
         var base = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if base.hasSuffix("/") {
@@ -40,7 +52,7 @@ class OpenAIService {
             throw NSError(domain: "OpenAIService", code: httpRes.statusCode, userInfo: [NSLocalizedDescriptionKey: "获取模型失败 (\(httpRes.statusCode)): \(errString.prefix(200))"])
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "OpenAIService", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法解析模型列表数据"])
         }
 
@@ -66,6 +78,7 @@ class OpenAIService {
         settings: OpenAISettings,
         messages: [ChatMessage],
         tools: [[String: Any]]? = nil,
+        extraSystemNotice: String? = nil,
         conversationId: String? = nil,
         conversationTitle: String? = nil,
         turnId: String? = nil,
@@ -85,7 +98,12 @@ class OpenAIService {
             throw URLError(.badURL)
         }
 
-        let contextPlan = ContextPruner.prepare(settings: settings, messages: messages, tools: tools)
+        let contextPlan = ContextPruner.prepare(
+            settings: settings,
+            messages: messages,
+            tools: tools,
+            extraSystemNotice: extraSystemNotice
+        )
         guard contextPlan.fitsBudget else {
             throw NSError(
                 domain: "OpenAIService",
@@ -96,6 +114,7 @@ class OpenAIService {
         let openAIMessages = buildOpenAIMessages(
             settings: settings,
             messages: contextPlan.messages,
+            extraSystemNotice: extraSystemNotice,
             contextNotice: contextPlan.didPrune ? ContextPruner.contextNotice : nil
         )
 
@@ -238,6 +257,8 @@ class OpenAIService {
             var id: String = ""
             var name: String = ""
             var arguments: String = ""
+            var extraContent: [String: Any]? = nil
+            var thoughtSignature: String? = nil
         }
         var toolCallsByIndex: [Int: PartialToolCall] = [:]
         var nonSSELines: [String] = []
@@ -346,6 +367,14 @@ class OpenAIService {
                                     entry.arguments += argPiece
                                 }
                             }
+                            if let extra = tc["extra_content"] as? [String: Any] {
+                                entry.extraContent = mergeJSONDictionaries(entry.extraContent, extra)
+                            } else if tcIndex == 0, entry.extraContent == nil, let deltaExtra = delta["extra_content"] as? [String: Any] {
+                                entry.extraContent = mergeJSONDictionaries(entry.extraContent, deltaExtra)
+                            }
+                            if let sig = tc["thought_signature"] as? String, !sig.isEmpty {
+                                entry.thoughtSignature = sig
+                            }
                             toolCallsByIndex[tcIndex] = entry
                         }
                     }
@@ -370,6 +399,12 @@ class OpenAIService {
                             if let fn = tc["function"] as? [String: Any] {
                                 entry.name = (fn["name"] as? String) ?? ""
                                 entry.arguments = (fn["arguments"] as? String) ?? "{}"
+                            }
+                            if let extra = tc["extra_content"] as? [String: Any] {
+                                entry.extraContent = mergeJSONDictionaries(entry.extraContent, extra)
+                            }
+                            if let sig = tc["thought_signature"] as? String, !sig.isEmpty {
+                                entry.thoughtSignature = sig
                             }
                             toolCallsByIndex[idx] = entry
                         }
@@ -597,7 +632,19 @@ class OpenAIService {
                 guard let item = toolCallsByIndex[idx], !item.name.isEmpty else { continue }
                 let callId = item.id.isEmpty ? "call_\(UUID().uuidString.prefix(8))" : item.id
                 let args = item.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : item.arguments
-                list.append(ToolCallItem(id: callId, name: item.name, arguments: args, result: nil, isExecuting: false, error: nil))
+                let extraJSON = item.extraContent.flatMap { jsonString(from: $0) }
+                list.append(
+                    ToolCallItem(
+                        id: callId,
+                        name: item.name,
+                        arguments: args,
+                        result: nil,
+                        isExecuting: false,
+                        error: nil,
+                        extraContentJSON: extraJSON,
+                        thoughtSignature: item.thoughtSignature
+                    )
+                )
             }
             if !list.isEmpty {
                 finalToolCalls = list
@@ -656,27 +703,498 @@ class OpenAIService {
         return (finalContent, finalReasoning, finalToolCalls)
     }
 
-    func prepareTools(servers: [MCPServer]) -> (definitions: [[String: Any]], serverMap: [String: (server: MCPServer, originalToolName: String)]) {
-        var definitions: [[String: Any]] = []
+    func prepareTools(servers: [MCPServer]) -> (tools: [PreparedMCPTool], serverMap: [String: (server: MCPServer, originalToolName: String)]) {
+        var preparedTools: [PreparedMCPTool] = []
         var serverMap: [String: (server: MCPServer, originalToolName: String)] = [:]
+        var usedNames = Set<String>()
 
         for server in servers where server.isEnabled {
+            let serverHex = String(server.id.lowercased().filter { $0.isHexDigit }.prefix(6))
+            let serverPrefix = serverHex.isEmpty ? "m000000" : "m\(serverHex)"
+
             for tool in server.tools where tool.isEnabled {
-                let safeName = "\(server.id.prefix(6))_\(tool.name)".replacingOccurrences(of: "-", with: "_")
-                serverMap[safeName] = (server, tool.rawName)
-                let schemaObj = (try? JSONSerialization.jsonObject(with: Data(tool.inputSchemaJSON.utf8))) as? [String: Any] ?? ["type": "object", "properties": [:]]
-                definitions.append([
+                let sanitizedToolPart = sanitizeIdentifier(tool.name)
+                let baseName = "\(serverPrefix)_\(sanitizedToolPart)"
+                let uniqueName = makeUniqueToolName(baseName: baseName, usedNames: &usedNames)
+
+                serverMap[uniqueName] = (server, tool.rawName)
+
+                var functionObj: [String: Any] = [
+                    "name": uniqueName,
+                    "description": "[\(server.name)] \(tool.description)"
+                ]
+                if let sanitizedParams = sanitizeToolParameters(from: tool.inputSchemaJSON) {
+                    functionObj["parameters"] = sanitizedParams
+                }
+
+                let definition: [String: Any] = [
                     "type": "function",
-                    "function": [
-                        "name": safeName,
-                        "description": "[\(server.name)] \(tool.description)",
-                        "parameters": schemaObj
-                    ]
-                ])
+                    "function": functionObj
+                ]
+                let schemaTokens = ContextPruner.toolSchemaTokens([definition])
+                preparedTools.append(
+                    PreparedMCPTool(
+                        name: uniqueName,
+                        originalName: tool.name,
+                        serverId: server.id,
+                        serverName: server.name,
+                        description: tool.description,
+                        definition: definition,
+                        estimatedSchemaTokens: schemaTokens
+                    )
+                )
             }
         }
 
-        return (definitions, serverMap)
+        return (preparedTools, serverMap)
+    }
+
+    private func sanitizeIdentifier(_ value: String) -> String {
+        let mapped = value.unicodeScalars.map { scalar -> Character in
+            let v = scalar.value
+            let isAllowed = (v >= 48 && v <= 57)
+                || (v >= 65 && v <= 90)
+                || (v >= 97 && v <= 122)
+                || v == 95
+            return isAllowed ? Character(scalar) : "_"
+        }
+        let result = String(mapped)
+        return result.isEmpty ? "tool" : result
+    }
+
+    private func makeUniqueToolName(baseName: String, usedNames: inout Set<String>) -> String {
+        let maxLen = 64
+        let candidate: String
+        if baseName.count <= maxLen {
+            candidate = baseName
+        } else {
+            let hashSuffix = shortFNV1aHex(baseName)
+            let prefixLen = maxLen - hashSuffix.count - 1
+            candidate = "\(String(baseName.prefix(prefixLen)))_\(hashSuffix)"
+        }
+
+        if usedNames.insert(candidate).inserted {
+            return candidate
+        }
+
+        var counter = 2
+        while true {
+            let suffix = "_\(counter)"
+            let allowedPrefixLen = max(1, maxLen - suffix.count)
+            let numbered = "\(String(candidate.prefix(allowedPrefixLen)))\(suffix)"
+            if usedNames.insert(numbered).inserted {
+                return numbered
+            }
+            counter += 1
+        }
+    }
+
+    private func shortFNV1aHex(_ text: String) -> String {
+        var hash: UInt32 = 2166136261
+        for byte in text.utf8 {
+            hash ^= UInt32(byte)
+            hash &*= 16777619
+        }
+        return String(format: "%04x", hash & 0xFFFF)
+    }
+
+    private func sanitizeToolParameters(from schemaJSON: String) -> [String: Any]? {
+        guard let data = schemaJSON.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        var definitions: [String: Any] = [:]
+        if let defs = raw["$defs"] as? [String: Any] {
+            for (key, value) in defs {
+                definitions[key] = value
+            }
+        }
+        if let defs = raw["definitions"] as? [String: Any] {
+            for (key, value) in defs where definitions[key] == nil {
+                definitions[key] = value
+            }
+        }
+
+        var sanitized = sanitizeSchemaNode(
+            raw,
+            root: raw,
+            definitions: definitions,
+            visitedRefs: [],
+            depth: 0,
+            isRoot: true
+        )
+        if (sanitized["type"] as? String) == nil {
+            sanitized["type"] = "object"
+        }
+        guard let properties = sanitized["properties"] as? [String: Any], !properties.isEmpty else {
+            return nil
+        }
+        return sanitized
+    }
+
+    private func sanitizeSchemaNode(
+        _ node: [String: Any],
+        root: [String: Any],
+        definitions: [String: Any],
+        visitedRefs: Set<String>,
+        depth: Int,
+        isRoot: Bool
+    ) -> [String: Any] {
+        if depth > 12 {
+            return isRoot ? ["type": "object"] : ["type": "string"]
+        }
+
+        if let ref = node["$ref"] as? String {
+            if visitedRefs.contains(ref) {
+                return isRoot ? ["type": "object"] : ["type": "string"]
+            }
+            if var resolved = resolveJSONPointer(ref, root: root, definitions: definitions) {
+                if resolved["description"] == nil, let desc = node["description"] as? String {
+                    resolved["description"] = desc
+                }
+                return sanitizeSchemaNode(
+                    resolved,
+                    root: root,
+                    definitions: definitions,
+                    visitedRefs: visitedRefs.union([ref]),
+                    depth: depth + 1,
+                    isRoot: isRoot
+                )
+            }
+            return isRoot ? ["type": "object"] : ["type": "string"]
+        }
+
+        var working = node
+
+        if let allOf = working["allOf"] as? [[String: Any]], !allOf.isEmpty {
+            var mergedProperties = (working["properties"] as? [String: Any]) ?? [:]
+            var mergedRequired = (working["required"] as? [String]) ?? []
+
+            for sub in allOf {
+                let sanitizedSub = sanitizeSchemaNode(
+                    sub,
+                    root: root,
+                    definitions: definitions,
+                    visitedRefs: visitedRefs,
+                    depth: depth + 1,
+                    isRoot: false
+                )
+                if working["type"] == nil, let subType = sanitizedSub["type"] {
+                    working["type"] = subType
+                }
+                if working["description"] == nil, let subDesc = sanitizedSub["description"] {
+                    working["description"] = subDesc
+                }
+                if let subProps = sanitizedSub["properties"] as? [String: Any] {
+                    for (key, value) in subProps where mergedProperties[key] == nil {
+                        mergedProperties[key] = value
+                    }
+                }
+                if let subReq = sanitizedSub["required"] as? [String] {
+                    for key in subReq where !mergedRequired.contains(key) {
+                        mergedRequired.append(key)
+                    }
+                }
+            }
+
+            if !mergedProperties.isEmpty {
+                working["properties"] = mergedProperties
+            }
+            if !mergedRequired.isEmpty {
+                working["required"] = mergedRequired
+            }
+            working.removeValue(forKey: "allOf")
+        }
+
+        if let variants = (working["anyOf"] as? [[String: Any]]) ?? (working["oneOf"] as? [[String: Any]]) {
+            let outerDescription = working["description"] as? String
+            let nonNullVariants = variants.filter { !isNullSchema($0) }
+
+            if let mergedEnum = extractMergedStringEnum(
+                from: nonNullVariants,
+                root: root,
+                definitions: definitions,
+                visitedRefs: visitedRefs,
+                depth: depth
+            ) {
+                working["type"] = "string"
+                working["enum"] = mergedEnum
+            } else if let primary = nonNullVariants.first {
+                let sanitizedPrimary = sanitizeSchemaNode(
+                    primary,
+                    root: root,
+                    definitions: definitions,
+                    visitedRefs: visitedRefs,
+                    depth: depth + 1,
+                    isRoot: isRoot
+                )
+                for (key, value) in sanitizedPrimary where working[key] == nil {
+                    working[key] = value
+                }
+                if working["type"] == nil {
+                    working["type"] = sanitizedPrimary["type"] ?? "string"
+                }
+            } else {
+                working["type"] = "string"
+            }
+
+            if let outerDescription, !outerDescription.isEmpty {
+                working["description"] = outerDescription
+            }
+            working.removeValue(forKey: "anyOf")
+            working.removeValue(forKey: "oneOf")
+        }
+
+        if let constVal = working["const"] {
+            if let str = constVal as? String {
+                working["type"] = "string"
+                working["enum"] = [str]
+            } else {
+                if working["type"] == nil {
+                    working["type"] = inferredPrimitiveType(for: constVal)
+                }
+                let hint = "固定值: \(constVal)"
+                if let desc = working["description"] as? String, !desc.isEmpty {
+                    working["description"] = "\(desc) (\(hint))"
+                } else {
+                    working["description"] = hint
+                }
+            }
+        }
+
+        for keyword in Self.unsupportedSchemaKeywords {
+            working.removeValue(forKey: keyword)
+        }
+        working.removeValue(forKey: "const")
+
+        if let typeArray = working["type"] as? [Any] {
+            let stringTypes = typeArray.compactMap { $0 as? String }.filter { $0 != "null" }
+            working["type"] = stringTypes.first ?? "string"
+        }
+
+        if working["type"] == nil {
+            if working["properties"] != nil {
+                working["type"] = "object"
+            } else if working["items"] != nil {
+                working["type"] = "array"
+            } else if working["enum"] != nil {
+                working["type"] = "string"
+            } else {
+                working["type"] = isRoot ? "object" : "string"
+            }
+        }
+
+        let resolvedType = (working["type"] as? String ?? (isRoot ? "object" : "string")).lowercased()
+        working["type"] = resolvedType
+
+        if let enumValues = working["enum"] as? [Any] {
+            if resolvedType == "string" {
+                var seen = Set<String>()
+                var stringEnum: [String] = []
+                for item in enumValues {
+                    let s = "\(item)"
+                    if seen.insert(s).inserted {
+                        stringEnum.append(s)
+                    }
+                }
+                if stringEnum.isEmpty {
+                    working.removeValue(forKey: "enum")
+                } else {
+                    working["enum"] = stringEnum
+                }
+            } else {
+                working.removeValue(forKey: "enum")
+                let preview = enumValues.map { "\($0)" }.joined(separator: ", ")
+                if !preview.isEmpty {
+                    let hint = "可选值: \(preview)"
+                    if let desc = working["description"] as? String, !desc.isEmpty {
+                        working["description"] = "\(desc) (\(hint))"
+                    } else {
+                        working["description"] = hint
+                    }
+                }
+            }
+        }
+
+        if resolvedType == "string" {
+            if let format = working["format"] as? String,
+               format != "enum" && format != "date-time" {
+                working.removeValue(forKey: "format")
+            }
+        } else {
+            working.removeValue(forKey: "format")
+        }
+
+        switch resolvedType {
+        case "array":
+            if let itemsDict = working["items"] as? [String: Any] {
+                working["items"] = sanitizeSchemaNode(
+                    itemsDict,
+                    root: root,
+                    definitions: definitions,
+                    visitedRefs: visitedRefs,
+                    depth: depth + 1,
+                    isRoot: false
+                )
+            } else {
+                working["items"] = ["type": "string"]
+            }
+
+        case "object":
+            var sanitizedProps: [String: Any] = [:]
+            if let rawProps = working["properties"] as? [String: Any] {
+                for (propKey, propVal) in rawProps {
+                    if let propDict = propVal as? [String: Any] {
+                        sanitizedProps[propKey] = sanitizeSchemaNode(
+                            propDict,
+                            root: root,
+                            definitions: definitions,
+                            visitedRefs: visitedRefs,
+                            depth: depth + 1,
+                            isRoot: false
+                        )
+                    } else {
+                        sanitizedProps[propKey] = ["type": "string"]
+                    }
+                }
+            }
+            if !isRoot && sanitizedProps.isEmpty {
+                sanitizedProps["_"] = [
+                    "type": "string",
+                    "description": "Optional field"
+                ]
+            }
+            working["properties"] = sanitizedProps
+
+            if let requiredList = working["required"] as? [String] {
+                var seen = Set<String>()
+                let filtered = requiredList.filter { key in
+                    sanitizedProps[key] != nil && seen.insert(key).inserted
+                }
+                if filtered.isEmpty {
+                    working.removeValue(forKey: "required")
+                } else {
+                    working["required"] = filtered
+                }
+            }
+
+        default:
+            break
+        }
+
+        return working
+    }
+
+    private func resolveJSONPointer(_ ref: String, root: [String: Any], definitions: [String: Any]) -> [String: Any]? {
+        guard ref.hasPrefix("#/") else { return nil }
+        let components = ref.dropFirst(2).split(separator: "/", omittingEmptySubsequences: false).map { segment in
+            String(segment)
+                .replacingOccurrences(of: "~1", with: "/")
+                .replacingOccurrences(of: "~0", with: "~")
+        }
+        guard !components.isEmpty else { return nil }
+
+        if (components[0] == "$defs" || components[0] == "definitions"), components.count >= 2 {
+            if var current: Any = definitions[components[1]] {
+                for key in components.dropFirst(2) {
+                    guard let dict = current as? [String: Any], let next = dict[key] else {
+                        current = NSNull()
+                        break
+                    }
+                    current = next
+                }
+                if let resolved = current as? [String: Any] {
+                    return resolved
+                }
+            }
+        }
+
+        var current: Any = root
+        for key in components {
+            guard let dict = current as? [String: Any], let next = dict[key] else {
+                return nil
+            }
+            current = next
+        }
+        return current as? [String: Any]
+    }
+
+    private func isNullSchema(_ schema: [String: Any]) -> Bool {
+        if let typeStr = schema["type"] as? String, typeStr.lowercased() == "null" {
+            return true
+        }
+        if let typeArr = schema["type"] as? [Any], typeArr.count == 1, (typeArr[0] as? String)?.lowercased() == "null" {
+            return true
+        }
+        return false
+    }
+
+    private func extractMergedStringEnum(
+        from variants: [[String: Any]],
+        root: [String: Any],
+        definitions: [String: Any],
+        visitedRefs: Set<String>,
+        depth: Int
+    ) -> [String]? {
+        guard !variants.isEmpty else { return nil }
+        var collected: [String] = []
+        var seen = Set<String>()
+
+        for variant in variants {
+            let sanitized = sanitizeSchemaNode(
+                variant,
+                root: root,
+                definitions: definitions,
+                visitedRefs: visitedRefs,
+                depth: depth + 1,
+                isRoot: false
+            )
+            guard (sanitized["type"] as? String) == "string",
+                  let enumList = sanitized["enum"] as? [String],
+                  !enumList.isEmpty else {
+                return nil
+            }
+            for item in enumList where seen.insert(item).inserted {
+                collected.append(item)
+            }
+        }
+        return collected.isEmpty ? nil : collected
+    }
+
+    private func inferredPrimitiveType(for value: Any) -> String {
+        if value is Bool {
+            return "boolean"
+        }
+        if value is Int {
+            return "integer"
+        }
+        if value is Double || value is Float || value is NSNumber {
+            return "number"
+        }
+        return "string"
+    }
+
+    private func mergeJSONDictionaries(_ base: [String: Any]?, _ incoming: [String: Any]) -> [String: Any] {
+        var result = base ?? [:]
+        for (key, value) in incoming {
+            if let existingDict = result[key] as? [String: Any],
+               let incomingDict = value as? [String: Any] {
+                result[key] = mergeJSONDictionaries(existingDict, incomingDict)
+            } else {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    private func jsonString(from dictionary: [String: Any]) -> String? {
+        guard !dictionary.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: dictionary, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str
     }
 
     private func contextInputTokenCount(from usage: [String: Any]) -> Int? {
@@ -695,9 +1213,17 @@ class OpenAIService {
     private func buildOpenAIMessages(
         settings: OpenAISettings,
         messages: [ChatMessage],
+        extraSystemNotice: String?,
         contextNotice: String?
     ) -> [[String: Any]] {
         var systemPrompt = settings.systemPrompt
+        if let extraSystemNotice, !extraSystemNotice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                systemPrompt = extraSystemNotice
+            } else {
+                systemPrompt += "\n\n" + extraSystemNotice
+            }
+        }
         if let contextNotice {
             if systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 systemPrompt = contextNotice
@@ -771,8 +1297,8 @@ class OpenAIService {
             }
 
             if let toolCalls = msg.toolCalls, !toolCalls.isEmpty {
-                m["tool_calls"] = toolCalls.map { tc in
-                    [
+                m["tool_calls"] = toolCalls.map { tc -> [String: Any] in
+                    var callDict: [String: Any] = [
                         "id": tc.id,
                         "type": "function",
                         "function": [
@@ -780,6 +1306,15 @@ class OpenAIService {
                             "arguments": tc.arguments
                         ]
                     ]
+                    if let extraJSON = tc.extraContentJSON,
+                       let extraData = extraJSON.data(using: .utf8),
+                       let extraObj = try? JSONSerialization.jsonObject(with: extraData) {
+                        callDict["extra_content"] = extraObj
+                    }
+                    if let sig = tc.thoughtSignature, !sig.isEmpty {
+                        callDict["thought_signature"] = sig
+                    }
+                    return callDict
                 }
             }
             if let toolCallId = msg.toolCallId {
@@ -812,7 +1347,20 @@ class OpenAIService {
                           let fn = c["function"] as? [String: Any],
                           let name = fn["name"] as? String else { continue }
                     let args = (fn["arguments"] as? String) ?? "{}"
-                    items.append(ToolCallItem(id: id, name: name, arguments: args, result: nil, isExecuting: false, error: nil))
+                    let extraJSON = (c["extra_content"] as? [String: Any]).flatMap { jsonString(from: $0) }
+                    let thoughtSig = (c["thought_signature"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    items.append(
+                        ToolCallItem(
+                            id: id,
+                            name: name,
+                            arguments: args,
+                            result: nil,
+                            isExecuting: false,
+                            error: nil,
+                            extraContentJSON: extraJSON,
+                            thoughtSignature: thoughtSig
+                        )
+                    )
                 }
                 if !items.isEmpty {
                     parsedToolCalls = items

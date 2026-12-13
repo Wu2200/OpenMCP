@@ -28,13 +28,17 @@ enum ContextPruner {
     static func prepare(
         settings: OpenAISettings,
         messages: [ChatMessage],
-        tools: [[String: Any]]?
+        tools: [[String: Any]]?,
+        extraSystemNotice: String? = nil
     ) -> ContextPruningResult {
         let schemaTokens = toolSchemaTokens(tools)
         let contextLimit = max(4_096, settings.contextWindowTokens)
         let outputReserve = max(512, min(contextLimit / 10, 8_192))
         let inputBudget = max(1, contextLimit - outputReserve)
-        let baseInstructionTokens = estimatedTokenCount(settings.systemPrompt) + schemaTokens + 4
+        let extraNoticeTokens = (extraSystemNotice?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? estimatedTokenCount(extraSystemNotice ?? "") + 2
+            : 0
+        let baseInstructionTokens = estimatedTokenCount(settings.systemPrompt) + extraNoticeTokens + schemaTokens + 4
         var prepared = messages
         var didPrune = false
 
@@ -360,4 +364,3 @@ enum ContextPruner {
         return replacement
     }
 }
-

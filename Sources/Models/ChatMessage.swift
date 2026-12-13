@@ -112,6 +112,8 @@ struct ToolCallItem: Identifiable, Codable, Equatable, Hashable {
     var result: String?
     var isExecuting: Bool = false
     var error: String?
+    var extraContentJSON: String? = nil
+    var thoughtSignature: String? = nil
 }
 
 struct ChatMessage: Identifiable, Codable, Equatable, Hashable {

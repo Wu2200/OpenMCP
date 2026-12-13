@@ -1,26 +1,79 @@
 import Foundation
 
+struct PreparedMCPTool {
+    let name: String
+    let originalName: String
+    let serverId: String
+    let serverName: String
+    let description: String
+    let definition: [String: Any]
+    let estimatedSchemaTokens: Int
+}
+
 enum MCPToolDiscovery {
     static let functionName = "openmcp_discover_mcp_tools"
     static let maximumSearchRounds = 8
+    static let directToolsThreshold = 20
+    static let directSchemaTokenBudget = 6_000
+    static let maxNewToolsPerSearch = 8
+    static let maxSelectedTools = 16
+
     static let definition: [String: Any] = [
         "type": "function",
         "function": [
             "name": functionName,
-            "description": "当用户请求需要访问或修改已启用 MCP 服务中的实时数据时，必须先调用此工具搜索相关操作。普通知识问答、闲聊和纯文本处理不要调用。使用简短英文关键词，包含服务、动作和目标对象；搜索本身不执行操作，匹配到的真实工具会在下一轮提供。",
+            "description": "当用户请求需要访问或修改已启用 MCP 服务中的实时数据时，调用此工具搜索并加载相关工具的完整参数定义。普通知识问答、闲聊和纯文本处理不要调用。使用简短英文关键词或工具目录中的工具名，包含服务、动作和目标对象。",
             "parameters": [
                 "type": "object",
                 "properties": [
                     "query": [
                         "type": "string",
-                        "description": "简短英文搜索词，例如 GitHub list open issues 或 Cloudflare list DNS records。"
+                        "description": "简短英文搜索词或工具目录中的工具名，例如 GitHub create issue 或 list_dns_records。"
                     ]
                 ],
-                "required": ["query"],
-                "additionalProperties": false
+                "required": ["query"]
             ]
         ]
     ]
+
+    static func shouldUseDiscovery(tools: [PreparedMCPTool], inputBudgetTokens: Int) -> Bool {
+        guard !tools.isEmpty else { return false }
+        if tools.count > directToolsThreshold {
+            return true
+        }
+        let totalSchemaTokens = tools.reduce(0) { $0 + $1.estimatedSchemaTokens }
+        let threshold = min(directSchemaTokenBudget, max(2_000, inputBudgetTokens / 4))
+        return totalSchemaTokens > threshold
+    }
+
+    static func catalogNotice(for tools: [PreparedMCPTool]) -> String? {
+        guard !tools.isEmpty else { return nil }
+        var serverOrder: [String] = []
+        var groupedNames: [String: [String]] = [:]
+
+        for tool in tools {
+            if groupedNames[tool.serverName] == nil {
+                serverOrder.append(tool.serverName)
+                groupedNames[tool.serverName] = []
+            }
+            groupedNames[tool.serverName]?.append(tool.name)
+        }
+
+        let lines = serverOrder.compactMap { serverName -> String? in
+            guard let names = groupedNames[serverName], !names.isEmpty else { return nil }
+            return "- \(serverName) (\(names.count)): \(names.joined(separator: ", "))"
+        }
+
+        return """
+        [已启用 MCP 服务与工具目录]
+        以下列出当前已连接的 MCP 服务及所有可用工具名（包含读取、查询、创建、修改、删除等操作），完整参数定义按需通过 \(functionName) 加载：
+        \(lines.joined(separator: "\n"))
+        工具使用准则：
+        1. 仅在需要访问或操作外部系统/实时数据时，调用 \(functionName) 传入英文关键词或目录中的工具名来加载完整参数；
+        2. 普通知识问答、闲聊或纯文本处理不要调用任何工具，直接回答；
+        3. 若目录中包含写入、修改或删除类工具，即表示你具备对应操作能力，请先搜索加载该工具再执行，切勿在未检索工具前回复“没有权限”。
+        """
+    }
 
     static func isDiscoveryCall(name: String) -> Bool {
         name == functionName
@@ -37,13 +90,13 @@ enum MCPToolDiscovery {
 
     static func selectTools(
         query: String,
-        allTools: [[String: Any]],
-        existingTools: [[String: Any]],
-        settings: OpenAISettings,
-        messages: [ChatMessage]
-    ) -> [[String: Any]] {
+        allTools: [PreparedMCPTool],
+        existingTools: [[String: Any]]
+    ) -> (selected: [[String: Any]], newlyLoaded: [PreparedMCPTool]) {
         let queryTerms = terms(in: query)
-        guard !queryTerms.isEmpty, !allTools.isEmpty else { return [] }
+        guard !queryTerms.isEmpty, !allTools.isEmpty else {
+            return (existingTools, [])
+        }
 
         var selected: [[String: Any]] = []
         var selectedNames = Set<String>()
@@ -53,8 +106,8 @@ enum MCPToolDiscovery {
             selected.append(tool)
         }
 
-        let rankedTools = allTools.enumerated().compactMap { index, tool -> (Int, Int, [String: Any])? in
-            let score = relevanceScore(queryTerms: queryTerms, tool: tool)
+        let rankedTools = allTools.enumerated().compactMap { index, tool -> (Int, Int, PreparedMCPTool)? in
+            let score = relevanceScore(query: query, queryTerms: queryTerms, tool: tool)
             guard score > 0 else { return nil }
             return (score, index, tool)
         }.sorted {
@@ -64,29 +117,57 @@ enum MCPToolDiscovery {
             return $0.0 > $1.0
         }
 
+        var newlyLoaded: [PreparedMCPTool] = []
         for (_, _, tool) in rankedTools {
-            guard let name = (tool["function"] as? [String: Any])?["name"] as? String,
-                  selectedNames.insert(name).inserted else { continue }
-            selected.append(tool)
+            if newlyLoaded.count >= maxNewToolsPerSearch {
+                break
+            }
+            guard selectedNames.insert(tool.name).inserted else { continue }
+            selected.append(tool.definition)
+            newlyLoaded.append(tool)
         }
-        return selected
+
+        if selected.count > maxSelectedTools {
+            selected = Array(selected.suffix(maxSelectedTools))
+        }
+
+        return (selected, newlyLoaded)
     }
 
-    static func result(query: String, tools: [[String: Any]]) -> String {
-        guard !tools.isEmpty else {
-            return "没有找到与该查询匹配的已启用 MCP 工具。请用更具体的英文服务名、动作和对象重新搜索；不要猜测或调用未提供的工具。"
+    static func result(
+        query: String,
+        newlyLoaded: [PreparedMCPTool],
+        selectedTools: [[String: Any]],
+        allTools: [PreparedMCPTool]
+    ) -> String {
+        if newlyLoaded.isEmpty {
+            let loadedNames = selectedTools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+            if loadedNames.isEmpty {
+                return "没有找到与「\(query)」匹配的已启用 MCP 工具。请参考系统提示词中的工具目录，使用更具体的英文工具名、服务名或动作词重新搜索；不要猜测或调用未提供的工具。"
+            }
+            return "未发现新的匹配工具。当前已加载工具可直接使用：\(loadedNames.joined(separator: ", "))。如需其他工具，请参考系统提示词中的工具目录换用更具体的英文关键词再次搜索。"
         }
-        let names = tools.compactMap { tool in
-            (tool["function"] as? [String: Any])?["name"] as? String
+
+        let newNames = newlyLoaded.map(\.name)
+        let loadedSet = Set(selectedTools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
+        let matchedServerIds = Set(newlyLoaded.map(\.serverId))
+        let siblingNames = allTools
+            .filter { matchedServerIds.contains($0.serverId) && !loadedSet.contains($0.name) }
+            .prefix(12)
+            .map(\.name)
+
+        var message = "已加载 \(newNames.count) 个相关工具的完整参数定义（已直接出现在本轮可用工具列表中，可直接调用）：\(newNames.joined(separator: ", "))。"
+        if !siblingNames.isEmpty {
+            message += "\n同服务其他未加载工具示例：\(siblingNames.joined(separator: ", "))。若需其中工具（如修改/写入/删除操作），请再用精确工具名或关键词搜索。"
         }
-        return "已按查询加载最相关的 MCP 工具。完整工具定义已出现在本轮可用工具列表中，请从中选择并执行匹配的工具。已加载：\(names.joined(separator: ", "))。"
+        return message
     }
 
-    private static func relevanceScore(queryTerms: Set<String>, tool: [String: Any]) -> Int {
-        guard let function = tool["function"] as? [String: Any] else { return 0 }
-        let name = function["name"] as? String ?? ""
-        let description = function["description"] as? String ?? ""
-        let schema = function["parameters"] as? [String: Any] ?? [:]
+    private static func relevanceScore(query: String, queryTerms: Set<String>, tool: PreparedMCPTool) -> Int {
+        let lowerQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerName = tool.name.lowercased()
+        let lowerOriginal = tool.originalName.lowercased()
+        let schema = (tool.definition["function"] as? [String: Any])?["parameters"] as? [String: Any] ?? [:]
         let schemaText: String
         if let data = try? JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys]) {
             schemaText = String(data: data, encoding: .utf8) ?? ""
@@ -94,18 +175,26 @@ enum MCPToolDiscovery {
             schemaText = ""
         }
 
-        let nameTerms = terms(in: name)
-        let descriptionTerms = terms(in: description)
+        let nameTerms = terms(in: "\(tool.serverName) \(tool.originalName) \(tool.name)")
+        let descriptionTerms = terms(in: tool.description)
         let schemaTerms = terms(in: schemaText)
+
         let nameMatches = queryTerms.intersection(nameTerms).count
         let descriptionMatches = queryTerms.intersection(descriptionTerms).count
         let schemaMatches = queryTerms.intersection(schemaTerms).count
         var score = nameMatches * 8 + descriptionMatches * 4 + schemaMatches
 
-        let normalizedQuery = queryTerms.sorted().joined(separator: " ")
-        let normalizedName = name.lowercased().replacingOccurrences(of: "_", with: " ")
-        if !normalizedQuery.isEmpty && normalizedName.contains(normalizedQuery) {
-            score += 12
+        if !lowerQuery.isEmpty {
+            if lowerName == lowerQuery || lowerOriginal == lowerQuery {
+                score += 40
+            } else if lowerName.contains(lowerQuery) || lowerOriginal.contains(lowerQuery) {
+                score += 20
+            }
+            let normalizedQuery = queryTerms.sorted().joined(separator: " ")
+            let normalizedName = lowerOriginal.replacingOccurrences(of: "_", with: " ")
+            if !normalizedQuery.isEmpty && normalizedName.contains(normalizedQuery) {
+                score += 12
+            }
         }
         return score
     }

@@ -38,9 +38,14 @@ struct ToolCallSummaryGroupView: View, Equatable {
 
     static func cleanToolDisplayName(_ rawName: String) -> String {
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
-        if parts.count == 2, parts[0].count == 6,
-           parts[0].allSatisfy({ $0.isHexDigit }) {
-            return String(parts[1])
+        if parts.count == 2 {
+            let prefix = parts[0]
+            if prefix.count == 6, prefix.allSatisfy({ $0.isHexDigit }) {
+                return String(parts[1])
+            }
+            if prefix.count == 7, prefix.first == "m", prefix.dropFirst().allSatisfy({ $0.isHexDigit }) {
+                return String(parts[1])
+            }
         }
         return rawName
     }
