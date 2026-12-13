@@ -304,7 +304,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     private var hostingController: SizingHostingController<ChatRowHostedView>?
     private(set) var currentRowId: String = ""
     private(set) var currentStateKey: String = ""
+    private(set) var isActiveGeneratingRow: Bool = false
     private var cachedRowAvailableWidth: CGFloat = max(260, UIScreen.main.bounds.width - 20)
+    private var cachedMeasuredHeight: CGFloat? = nil
+    private var cachedMeasuredKey: String = ""
     var onCellIdealHeightChanged: ((ChatHostingTableViewCell, CGFloat) -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -323,6 +326,9 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         hostingController?.resetMeasuredHeight()
+        cachedMeasuredHeight = nil
+        cachedMeasuredKey = ""
+        isActiveGeneratingRow = false
     }
 
     override func systemLayoutSizeFitting(
@@ -339,18 +345,35 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         }
         let effectiveCellWidth = targetSize.width > 40 ? targetSize.width : (cachedRowAvailableWidth + 20)
         let availableW = max(260, effectiveCellWidth - 20)
+        let key = "\(currentRowId)|\(currentStateKey)|\(Int(round(availableW)))"
+        if !isActiveGeneratingRow, let cached = cachedMeasuredHeight, cachedMeasuredKey == key {
+            return CGSize(width: effectiveCellWidth, height: cached)
+        }
         let fitted = hc.sizeThatFits(in: CGSize(width: availableW, height: CGFloat.greatestFiniteMagnitude))
-        return CGSize(width: effectiveCellWidth, height: max(28, ceil(fitted.height) + 12))
+        let h = max(28, ceil(fitted.height) + 12)
+        cachedMeasuredHeight = h
+        cachedMeasuredKey = key
+        return CGSize(width: effectiveCellWidth, height: h)
     }
 
     func measuredCellHeight(availableWidth: CGFloat) -> CGFloat {
         guard let hc = hostingController else { return bounds.height }
         let fitted = hc.sizeThatFits(in: CGSize(width: max(260, availableWidth), height: CGFloat.greatestFiniteMagnitude))
-        return max(28, ceil(fitted.height) + 12)
+        let h = max(28, ceil(fitted.height) + 12)
+        cachedMeasuredHeight = h
+        cachedMeasuredKey = "\(currentRowId)|\(currentStateKey)|\(Int(round(availableWidth)))"
+        return h
+    }
+
+    func updateCachedIdealHeight(_ cellHeight: CGFloat, availableWidth: CGFloat) {
+        cachedMeasuredHeight = cellHeight
+        cachedMeasuredKey = "\(currentRowId)|\(currentStateKey)|\(Int(round(availableWidth)))"
     }
 
     func forceSyncLayout(availableWidth: CGFloat) {
         cachedRowAvailableWidth = availableWidth
+        cachedMeasuredHeight = nil
+        cachedMeasuredKey = ""
         guard let view = hostingController?.view else { return }
         view.invalidateIntrinsicContentSize()
         view.setNeedsLayout()
@@ -362,13 +385,20 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         rootView: ChatRowHostedView,
         rowId: String,
         stateKey: String,
+        isActiveGeneratingRow: Bool,
         rowAvailableWidth: CGFloat,
         parentController: UIViewController
     ) {
         let rowChanged = (currentRowId != rowId)
+        let stateChanged = (currentStateKey != stateKey)
         currentRowId = rowId
         currentStateKey = stateKey
+        self.isActiveGeneratingRow = isActiveGeneratingRow
         cachedRowAvailableWidth = rowAvailableWidth
+        if rowChanged || stateChanged || isActiveGeneratingRow {
+            cachedMeasuredHeight = nil
+            cachedMeasuredKey = ""
+        }
 
         if let hc = hostingController {
             if hc.parent !== parentController {
@@ -485,6 +515,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var hasPendingDeferredHeightRefresh: Bool = false
     private var keyboardObservers: [NSObjectProtocol] = []
     private var lastReportedUserScrolling: Bool = false
+    private var dragStartOffsetY: CGFloat = 0
     private var pendingPropsUpdate: ChatMessagesTableView?
     private var hasScheduledPropsUpdate: Bool = false
 
@@ -500,8 +531,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         tableView.delaysContentTouches = false
         tableView.canCancelContentTouches = true
         tableView.contentInsetAdjustmentBehavior = .never
-        tableView.contentInset = UIEdgeInsets(top: 8, left: 0, bottom: 14, right: 0)
-        tableView.verticalScrollIndicatorInsets = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
+        tableView.contentInset = UIEdgeInsets(top: 8, left: 0, bottom: 56, right: 0)
+        tableView.verticalScrollIndicatorInsets = UIEdgeInsets(top: 4, left: 0, bottom: 16, right: 0)
         tableView.rowHeight = UITableView.automaticDimension
         tableView.sectionHeaderTopPadding = 0
         tableView.keyboardDismissMode = .interactive
@@ -885,6 +916,16 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let estimatedTargetY = exactBottomOffset()
 
         if abs(estimatedTargetY - currentY) <= 2 && tableView.indexPathsForVisibleRows?.contains(lastIp) == true {
+            isAnimatingToBottom = false
+            return
+        }
+
+        if abs(estimatedTargetY - currentY) <= 120 {
+            isAnimatingToBottom = false
+            UIView.performWithoutAnimation {
+                tableView.layoutIfNeeded()
+                scrollToBottomImmediate()
+            }
             return
         }
 
@@ -936,7 +977,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func performSeamlessCellHeightBatchUpdate(forceRevealLastRow: Bool) {
         guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
 
-        let shouldPinBottom = (isGenerating && autoFollowOutput && !isUserInteracting && !isAnimatingToBottom) || forceRevealLastRow
+        if isGenerating && autoFollowOutput && !isUserInteracting {
+            isAnimatingToBottom = false
+        }
+        let shouldPinBottom = (isGenerating && autoFollowOutput && !isUserInteracting) || forceRevealLastRow
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1032,6 +1076,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         cell.onCellIdealHeightChanged = { [weak self] targetCell, idealCellHeight in
             guard let self else { return }
+            targetCell.updateCachedIdealHeight(idealCellHeight, availableWidth: self.rowAvailableWidth)
             ChatRowHeightCache.shared.store(
                 idealCellHeight,
                 conversationId: self.conversationId,
@@ -1045,10 +1090,18 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             }
         }
 
+        let isActiveRow: Bool = {
+            if case .turn(_, let isActiveGenerating, _, _, _, _, _) = item {
+                return isActiveGenerating
+            }
+            return false
+        }()
+
         cell.configure(
             rootView: rootView,
             rowId: item.id,
             stateKey: itemStateKey,
+            isActiveGeneratingRow: isActiveRow,
             rowAvailableWidth: width,
             parentController: self
         )
@@ -1107,6 +1160,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         isAnimatingToBottom = false
+        dragStartOffsetY = scrollView.contentOffset.y
         reportUserScrolling(true)
     }
 
@@ -1114,14 +1168,16 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         guard !isProgrammaticOffsetChange, !isAnimatingToBottom, didPerformInitialBottomPlacement else { return }
         let distanceFromBottom = exactBottomOffset() - scrollView.contentOffset.y
 
-        if isUserInteracting {
-            if distanceFromBottom > 22 && autoFollowOutput {
+        if scrollView.isDragging {
+            let draggedUp = scrollView.contentOffset.y < dragStartOffsetY - 4
+                || scrollView.panGestureRecognizer.translation(in: scrollView).y > 6
+            if draggedUp && distanceFromBottom > 28 && autoFollowOutput {
                 autoFollowOutput = false
                 onAutoFollowChanged?(false)
-            } else if distanceFromBottom <= 10 && !autoFollowOutput && !scrollView.isDragging {
-                autoFollowOutput = true
-                onAutoFollowChanged?(true)
             }
+        } else if scrollView.isDecelerating && distanceFromBottom <= 16 && !autoFollowOutput {
+            autoFollowOutput = true
+            onAutoFollowChanged?(true)
         }
     }
 
@@ -1137,7 +1193,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func handleUserScrollDidSettle() {
         let distanceFromBottom = exactBottomOffset() - tableView.contentOffset.y
-        if distanceFromBottom <= 18 && !autoFollowOutput {
+        if distanceFromBottom <= 24 && !autoFollowOutput {
             autoFollowOutput = true
             onAutoFollowChanged?(true)
         }
