@@ -120,6 +120,7 @@ struct ToolCallSummaryGroupView: View, Equatable {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(theme.mutedText)
                 }
+                .frame(minHeight: 32)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -161,6 +162,9 @@ struct ToolCallSummaryGroupView: View, Equatable {
                 }
                 .padding(.leading, 7)
             }
+        }
+        .transaction { transaction in
+            transaction.animation = nil
         }
     }
 }
@@ -281,6 +285,9 @@ struct ToolCallCardView: View {
                 }
                 .padding(.leading, stepNumber == nil ? 0 : 15)
             }
+        }
+        .transaction { transaction in
+            transaction.animation = nil
         }
     }
 
