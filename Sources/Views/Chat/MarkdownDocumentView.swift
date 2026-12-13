@@ -657,6 +657,7 @@ struct SelectableRichTextView: UIViewRepresentable {
     let renderKey: String
     let accentColor: Color
     var wrapsLines: Bool = true
+    var maxLayoutWidth: CGFloat? = nil
     var onTapBackground: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -718,6 +719,20 @@ struct SelectableRichTextView: UIViewRepresentable {
         if !wrapsLines {
             let fitted = uiView.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
             return CGSize(width: max(1, ceil(fitted.width)), height: max(1, ceil(fitted.height)))
+        }
+        if let maxWidth = maxLayoutWidth, maxWidth > 1 {
+            let boundedProposal: CGFloat
+            if let pw = proposal.width, pw.isFinite, pw > 1 {
+                boundedProposal = min(pw, maxWidth)
+            } else {
+                boundedProposal = maxWidth
+            }
+            let natural = uiView.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+            if ceil(natural.width) <= boundedProposal {
+                return CGSize(width: max(1, ceil(natural.width)), height: max(1, ceil(natural.height)))
+            }
+            let wrapped = uiView.sizeThatFits(CGSize(width: boundedProposal, height: CGFloat.greatestFiniteMagnitude))
+            return CGSize(width: boundedProposal, height: max(1, ceil(wrapped.height)))
         }
         let targetWidth = proposal.width ?? uiView.bounds.width
         guard targetWidth > 1 && targetWidth.isFinite else { return nil }
