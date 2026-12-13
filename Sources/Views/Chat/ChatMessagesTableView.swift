@@ -129,25 +129,40 @@ private final class ChatRowHeightCache {
     }
 }
 
+@MainActor
+private final class ChatCellViewModel: ObservableObject {
+    @Published var item: ChatListRowItem
+    @Published var theme: AppThemePalette
+    @Published var rowAvailableWidth: CGFloat
+
+    var onSelectToggle: ((MessageDisplayTurn) -> Void)?
+    var onEditBegin: ((MessageDisplayTurn) -> Void)?
+    var onEditEnd: ((MessageDisplayTurn) -> Void)?
+    var onDismissSelection: (() -> Void)?
+    var onEditSave: ((MessageDisplayTurn, String) -> Void)?
+    var onEditAndResend: ((MessageDisplayTurn, String) -> Void)?
+    var onRetryTurn: ((MessageDisplayTurn) -> Void)?
+    var onDeleteTurn: ((MessageDisplayTurn) -> Void)?
+    var onRetryLastFromError: (() -> Void)?
+    var onIntrinsicLayoutInvalidated: (() -> Void)?
+
+    init(item: ChatListRowItem, theme: AppThemePalette, rowAvailableWidth: CGFloat) {
+        self.item = item
+        self.theme = theme
+        self.rowAvailableWidth = rowAvailableWidth
+    }
+}
+
 private struct ChatRowHostedView: View {
-    let item: ChatListRowItem
-    let theme: AppThemePalette
-    let rowAvailableWidth: CGFloat
+    @ObservedObject var viewModel: ChatCellViewModel
     let streamingState: StreamingTurnState
-    let onSelectToggle: (MessageDisplayTurn) -> Void
-    let onEditBegin: (MessageDisplayTurn) -> Void
-    let onEditEnd: (MessageDisplayTurn) -> Void
-    let onDismissSelection: () -> Void
-    let onEditSave: (MessageDisplayTurn, String) -> Void
-    let onEditAndResend: (MessageDisplayTurn, String) -> Void
-    let onRetryTurn: (MessageDisplayTurn) -> Void
-    let onDeleteTurn: (MessageDisplayTurn) -> Void
-    let onRetryLastFromError: () -> Void
-    let onIntrinsicLayoutInvalidated: () -> Void
 
     var body: some View {
+        let theme = viewModel.theme
+        let rowAvailableWidth = viewModel.rowAvailableWidth
+
         Group {
-            switch item {
+            switch viewModel.item {
             case .turn(
                 let turn,
                 let isActiveGenerating,
@@ -168,15 +183,16 @@ private struct ChatRowHostedView: View {
                     thinkingStartTime: thinkingStartTime,
                     streamingState: streamingState,
                     isSelected: isSelected,
-                    onSelectToggle: { onSelectToggle(turn) },
-                    onEditBegin: { onEditBegin(turn) },
-                    onEditEnd: { onEditEnd(turn) },
-                    onDismissSelection: onDismissSelection,
-                    onEditSave: { text in onEditSave(turn, text) },
-                    onEditAndResend: { text in onEditAndResend(turn, text) },
-                    onRetry: { onRetryTurn(turn) },
-                    onDelete: { onDeleteTurn(turn) }
+                    onSelectToggle: { viewModel.onSelectToggle?(turn) },
+                    onEditBegin: { viewModel.onEditBegin?(turn) },
+                    onEditEnd: { viewModel.onEditEnd?(turn) },
+                    onDismissSelection: { viewModel.onDismissSelection?() },
+                    onEditSave: { text in viewModel.onEditSave?(turn, text) },
+                    onEditAndResend: { text in viewModel.onEditAndResend?(turn, text) },
+                    onRetry: { viewModel.onRetryTurn?(turn) },
+                    onDelete: { viewModel.onDeleteTurn?(turn) }
                 )
+                .id(turn.id)
 
             case .generatingStatus(let statusText, let startDate):
                 HStack(alignment: .top, spacing: 6) {
@@ -208,7 +224,7 @@ private struct ChatRowHostedView: View {
                     Spacer(minLength: 36)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            onDismissSelection()
+                            viewModel.onDismissSelection?()
                         }
                 }
                 .frame(width: rowAvailableWidth, alignment: .leading)
@@ -224,7 +240,9 @@ private struct ChatRowHostedView: View {
                             .foregroundColor(theme.primaryText)
 
                         if canRetry {
-                            Button(action: onRetryLastFromError) {
+                            Button {
+                                viewModel.onRetryLastFromError?()
+                            } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.clockwise")
                                     Text("立即重试")
@@ -252,7 +270,12 @@ private struct ChatRowHostedView: View {
                 .frame(width: rowAvailableWidth, alignment: .leading)
             }
         }
-        .environment(\.chatCellLayoutInvalidator, onIntrinsicLayoutInvalidated)
+        .transaction { transaction in
+            transaction.animation = nil
+        }
+        .environment(\.chatCellLayoutInvalidator) {
+            viewModel.onIntrinsicLayoutInvalidated?()
+        }
     }
 }
 
@@ -286,6 +309,8 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     static let reuseIdentifier = "ChatHostingTableViewCell"
 
     private var hostingController: SizingHostingController<ChatRowHostedView>?
+    private var cellViewModel: ChatCellViewModel?
+    private var hostedStreamingState: StreamingTurnState?
     private(set) var currentRowId: String = ""
     var onCellIdealHeightChanged: ((ChatHostingTableViewCell, CGFloat) -> Void)?
 
@@ -294,6 +319,8 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         selectionStyle = .none
         backgroundColor = .clear
         contentView.backgroundColor = .clear
+        clipsToBounds = false
+        contentView.clipsToBounds = false
     }
 
     required init?(coder: NSCoder) {
@@ -305,32 +332,61 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         hostingController?.resetMeasuredHeight()
     }
 
-    func configure(
-        rootView: ChatRowHostedView,
-        rowId: String,
-        parentController: UIViewController
-    ) {
-        currentRowId = rowId
+    func forceHostingLayoutIfNeeded() {
+        guard let view = hostingController?.view else { return }
+        view.invalidateIntrinsicContentSize()
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+    }
 
-        if let hc = hostingController {
+    func configure(
+        item: ChatListRowItem,
+        theme: AppThemePalette,
+        rowAvailableWidth: CGFloat,
+        streamingState: StreamingTurnState,
+        parentController: UIViewController,
+        bindCallbacks: (ChatCellViewModel) -> Void
+    ) {
+        let rowChanged = (currentRowId != item.id)
+        currentRowId = item.id
+
+        if let hc = hostingController, let vm = cellViewModel, hostedStreamingState === streamingState {
             if hc.parent !== parentController {
                 parentController.addChild(hc)
                 hc.didMove(toParent: parentController)
             }
-            hc.rootView = rootView
+            if rowChanged {
+                hc.resetMeasuredHeight()
+            }
+            bindCallbacks(vm)
+            vm.theme = theme
+            vm.rowAvailableWidth = rowAvailableWidth
+            vm.item = item
             hc.view.invalidateIntrinsicContentSize()
             hc.view.setNeedsLayout()
         } else {
-            let hc = SizingHostingController(rootView: rootView)
+            if let oldHC = hostingController {
+                oldHC.willMove(toParent: nil)
+                oldHC.view.removeFromSuperview()
+                oldHC.removeFromParent()
+            }
+
+            let vm = ChatCellViewModel(item: item, theme: theme, rowAvailableWidth: rowAvailableWidth)
+            bindCallbacks(vm)
+            let hc = SizingHostingController(
+                rootView: ChatRowHostedView(viewModel: vm, streamingState: streamingState)
+            )
             hc.sizingOptions = [.intrinsicContentSize]
             hc.view.backgroundColor = .clear
             hc.view.translatesAutoresizingMaskIntoConstraints = false
+            hc.view.setContentHuggingPriority(.required, for: .vertical)
+            hc.view.setContentCompressionResistancePriority(.required, for: .vertical)
 
             parentController.addChild(hc)
             contentView.addSubview(hc.view)
 
             let bottomConstraint = hc.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6)
-            bottomConstraint.priority = UILayoutPriority(999)
+            bottomConstraint.priority = UILayoutPriority(750)
 
             NSLayoutConstraint.activate([
                 hc.view.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
@@ -344,6 +400,8 @@ private final class ChatHostingTableViewCell: UITableViewCell {
                 guard let self else { return }
                 self.onCellIdealHeightChanged?(self, idealHeight + 12)
             }
+            cellViewModel = vm
+            hostedStreamingState = streamingState
             hostingController = hc
         }
     }
@@ -381,7 +439,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: ChatMessagesTableViewController, context: Context) {
         inspectorBridge.controller = uiViewController
-        uiViewController.applyProps(self, isInitialMount: false)
+        uiViewController.enqueuePropsUpdate(self)
     }
 }
 
@@ -420,6 +478,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var deferredScrollingSyncItem: DispatchWorkItem?
     private var keyboardObservers: [NSObjectProtocol] = []
     private var lastReportedUserScrolling: Bool = false
+    private var pendingPropsUpdate: ChatMessagesTableView?
+    private var hasScheduledPropsUpdate: Bool = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -527,6 +587,18 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
     }
 
+    func enqueuePropsUpdate(_ props: ChatMessagesTableView) {
+        pendingPropsUpdate = props
+        guard !hasScheduledPropsUpdate else { return }
+        hasScheduledPropsUpdate = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let props = self.pendingPropsUpdate else { return }
+            self.pendingPropsUpdate = nil
+            self.hasScheduledPropsUpdate = false
+            self.applyProps(props, isInitialMount: false)
+        }
+    }
+
     func applyProps(_ props: ChatMessagesTableView, isInitialMount: Bool) {
         let conversationSwitched = (!isInitialMount && self.conversationId != props.conversationId)
         let previousRows = self.rows
@@ -596,18 +668,22 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let oldIds = oldRows.map(\.id)
         let newIds = newRows.map(\.id)
 
-        // 1. 行 ID 完全一致（例如点击选中弹出胶囊菜单、工具状态刷新、流式切换静态）：原地更新可见 Cell，保留内部展开态
         if oldIds == newIds {
-            var anyVisibleChanged = false
+            var changedVisibleCells: [ChatHostingTableViewCell] = []
             for i in newRows.indices where oldRows[i] != newRows[i] {
                 let ip = IndexPath(row: i, section: 0)
                 if let cell = tableView.cellForRow(at: ip) as? ChatHostingTableViewCell {
                     configureCell(cell, with: newRows[i])
-                    anyVisibleChanged = true
+                    changedVisibleCells.append(cell)
                 }
             }
-            if anyVisibleChanged {
+            if !changedVisibleCells.isEmpty {
                 let newlySelectedLastRow = (selectedTurnId != nil && selectedTurnId != previousSelectedTurnId && selectedTurnId == newRows.last?.turnId)
+                UIView.performWithoutAnimation {
+                    for cell in changedVisibleCells {
+                        cell.forceHostingLayoutIfNeeded()
+                    }
+                }
                 performSeamlessCellHeightBatchUpdate(forceRevealLastRow: newlySelectedLastRow)
             }
             return
@@ -781,7 +857,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func performSeamlessCellHeightBatchUpdate(forceRevealLastRow: Bool) {
         guard didPerformInitialBottomPlacement, tableView.window != nil, !rows.isEmpty else { return }
 
-        let shouldPinBottom = (autoFollowOutput && !isUserInteracting && !isAnimatingToBottom) || forceRevealLastRow
+        let shouldPinBottom = (isGenerating && autoFollowOutput && !isUserInteracting && !isAnimatingToBottom) || forceRevealLastRow
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -811,24 +887,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func configureCell(_ cell: ChatHostingTableViewCell, with item: ChatListRowItem) {
         guard let streaming = streamingState else { return }
         let width = rowAvailableWidth
-        let rootView = ChatRowHostedView(
-            item: item,
-            theme: theme,
-            rowAvailableWidth: width,
-            streamingState: streaming,
-            onSelectToggle: { [weak self] turn in self?.onSelectToggle?(turn) },
-            onEditBegin: { [weak self] turn in self?.onEditBegin?(turn) },
-            onEditEnd: { [weak self] turn in self?.onEditEnd?(turn) },
-            onDismissSelection: { [weak self] in self?.onDismissSelection?() },
-            onEditSave: { [weak self] turn, text in self?.onEditSave?(turn, text) },
-            onEditAndResend: { [weak self] turn, text in self?.onEditAndResend?(turn, text) },
-            onRetryTurn: { [weak self] turn in self?.onRetryTurn?(turn) },
-            onDeleteTurn: { [weak self] turn in self?.onDeleteTurn?(turn) },
-            onRetryLastFromError: { [weak self] in self?.onRetryLastFromError?() },
-            onIntrinsicLayoutInvalidated: { [weak self] in
-                self?.scheduleCellHeightPass(forceImmediate: true)
-            }
-        )
 
         cell.onCellIdealHeightChanged = { [weak self] targetCell, idealCellHeight in
             guard let self else { return }
@@ -839,11 +897,30 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 width: self.rowAvailableWidth
             )
             if abs(targetCell.bounds.height - idealCellHeight) > 0.5 {
-                self.scheduleCellHeightPass()
+                self.scheduleCellHeightPass(forceImmediate: true)
             }
         }
 
-        cell.configure(rootView: rootView, rowId: item.id, parentController: self)
+        cell.configure(
+            item: item,
+            theme: theme,
+            rowAvailableWidth: width,
+            streamingState: streaming,
+            parentController: self
+        ) { [weak self] vm in
+            vm.onSelectToggle = { [weak self] turn in self?.onSelectToggle?(turn) }
+            vm.onEditBegin = { [weak self] turn in self?.onEditBegin?(turn) }
+            vm.onEditEnd = { [weak self] turn in self?.onEditEnd?(turn) }
+            vm.onDismissSelection = { [weak self] in self?.onDismissSelection?() }
+            vm.onEditSave = { [weak self] turn, text in self?.onEditSave?(turn, text) }
+            vm.onEditAndResend = { [weak self] turn, text in self?.onEditAndResend?(turn, text) }
+            vm.onRetryTurn = { [weak self] turn in self?.onRetryTurn?(turn) }
+            vm.onDeleteTurn = { [weak self] turn in self?.onDeleteTurn?(turn) }
+            vm.onRetryLastFromError = { [weak self] in self?.onRetryLastFromError?() }
+            vm.onIntrinsicLayoutInvalidated = { [weak self] in
+                self?.scheduleCellHeightPass(forceImmediate: true)
+            }
+        }
     }
 
     // MARK: - UITableViewDataSource & UITableViewDelegate
