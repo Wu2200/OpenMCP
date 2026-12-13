@@ -14,22 +14,91 @@ extension EnvironmentValues {
 }
 
 enum ChatListRowItem: Identifiable, Equatable {
-    case turn(
+    case userTurn(
         turn: MessageDisplayTurn,
-        isActiveGenerating: Bool,
-        isSelected: Bool,
-        isGeneratingGlobal: Bool,
+        isEditing: Bool,
+        isGeneratingGlobal: Bool
+    )
+    case streamingAssistantTurn(
+        turn: MessageDisplayTurn,
         statusText: String,
-        thinkingStartTime: Date?,
-        modelName: String
+        thinkingStartTime: Date?
+    )
+    case editingAssistantTurn(
+        turn: MessageDisplayTurn
+    )
+    case assistantProcess(
+        turnId: String,
+        toolCalls: [ToolCallItem],
+        reasoningContent: String,
+        createdAt: Date
+    )
+    case assistantProse(
+        id: String,
+        turnId: String,
+        text: CachedNSAttributedText,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    )
+    case assistantBlockquote(
+        id: String,
+        turnId: String,
+        text: CachedNSAttributedText,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    )
+    case assistantCode(
+        id: String,
+        turnId: String,
+        language: String,
+        code: String,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    )
+    case assistantTable(
+        id: String,
+        turnId: String,
+        headers: [String],
+        alignments: [HorizontalAlignment],
+        rows: [[String]],
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    )
+    case assistantDivider(
+        id: String,
+        turnId: String,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    )
+    case assistantActions(
+        turn: MessageDisplayTurn,
+        isGeneratingGlobal: Bool
     )
     case generatingStatus(statusText: String, startDate: Date)
     case errorBanner(message: String, canRetry: Bool)
 
     var id: String {
         switch self {
-        case .turn(let turn, _, _, _, _, _, _):
+        case .userTurn(let turn, _, _):
             return "turn_\(turn.id)"
+        case .streamingAssistantTurn(let turn, _, _):
+            return "stream_\(turn.id)"
+        case .editingAssistantTurn(let turn):
+            return "edit_\(turn.id)"
+        case .assistantProcess(let turnId, _, _, _):
+            return "proc_\(turnId)"
+        case .assistantProse(let id, _, _, _, _):
+            return id
+        case .assistantBlockquote(let id, _, _, _, _):
+            return id
+        case .assistantCode(let id, _, _, _, _, _):
+            return id
+        case .assistantTable(let id, _, _, _, _, _, _):
+            return id
+        case .assistantDivider(let id, _, _, _):
+            return id
+        case .assistantActions(let turn, _):
+            return "act_\(turn.id)"
         case .generatingStatus:
             return "__generating_status__"
         case .errorBanner:
@@ -38,32 +107,211 @@ enum ChatListRowItem: Identifiable, Equatable {
     }
 
     var turnId: String? {
-        if case .turn(let turn, _, _, _, _, _, _) = self {
+        switch self {
+        case .userTurn(let turn, _, _):
             return turn.id
+        case .streamingAssistantTurn(let turn, _, _):
+            return turn.id
+        case .editingAssistantTurn(let turn):
+            return turn.id
+        case .assistantProcess(let turnId, _, _, _):
+            return turnId
+        case .assistantProse(_, let turnId, _, _, _):
+            return turnId
+        case .assistantBlockquote(_, let turnId, _, _, _):
+            return turnId
+        case .assistantCode(_, let turnId, _, _, _, _):
+            return turnId
+        case .assistantTable(_, let turnId, _, _, _, _, _):
+            return turnId
+        case .assistantDivider(_, let turnId, _, _):
+            return turnId
+        case .assistantActions(let turn, _):
+            return turn.id
+        case .generatingStatus, .errorBanner:
+            return nil
         }
-        return nil
+    }
+}
+
+enum ChatListRowBuilder {
+    static func build(
+        turns: [MessageDisplayTurn],
+        theme: AppThemePalette,
+        isGenerating: Bool,
+        editingTurnId: String?,
+        statusText: String,
+        thinkingStartTime: Date?,
+        errorMessage: String?
+    ) -> [ChatListRowItem] {
+        var items: [ChatListRowItem] = []
+        items.reserveCapacity(turns.count * 3 + 2)
+
+        for (index, turn) in turns.enumerated() {
+            if turn.role == .user {
+                items.append(
+                    .userTurn(
+                        turn: turn,
+                        isEditing: editingTurnId == turn.id,
+                        isGeneratingGlobal: isGenerating
+                    )
+                )
+                continue
+            }
+
+            if editingTurnId == turn.id {
+                items.append(.editingAssistantTurn(turn: turn))
+                continue
+            }
+
+            let isLastAssistant = (index == turns.count - 1)
+            if isGenerating && isLastAssistant {
+                items.append(
+                    .streamingAssistantTurn(
+                        turn: turn,
+                        statusText: statusText,
+                        thinkingStartTime: thinkingStartTime
+                    )
+                )
+                continue
+            }
+
+            let hasProcess = !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let trimmedText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let segments = trimmedText.isEmpty ? [] : MarkdownRenderCache.shared.segments(for: turn.content, theme: theme)
+
+            if hasProcess {
+                items.append(
+                    .assistantProcess(
+                        turnId: turn.id,
+                        toolCalls: turn.toolCalls,
+                        reasoningContent: turn.reasoningContent,
+                        createdAt: turn.createdAt
+                    )
+                )
+            }
+
+            for (segIdx, seg) in segments.enumerated() {
+                let topInset: CGFloat = (segIdx == 0 && !hasProcess) ? 6 : 4
+                let bottomInset: CGFloat = (segIdx == segments.count - 1) ? 3 : 4
+                let segRowId = "seg_\(turn.id)_\(seg.id)_\(segIdx)"
+
+                switch seg {
+                case .prose(_, let text):
+                    items.append(
+                        .assistantProse(
+                            id: segRowId,
+                            turnId: turn.id,
+                            text: text,
+                            topInset: topInset,
+                            bottomInset: bottomInset
+                        )
+                    )
+                case .blockquote(_, let text):
+                    items.append(
+                        .assistantBlockquote(
+                            id: segRowId,
+                            turnId: turn.id,
+                            text: text,
+                            topInset: topInset,
+                            bottomInset: bottomInset
+                        )
+                    )
+                case .codeBlock(_, let language, let code):
+                    items.append(
+                        .assistantCode(
+                            id: segRowId,
+                            turnId: turn.id,
+                            language: language,
+                            code: code,
+                            topInset: topInset,
+                            bottomInset: bottomInset
+                        )
+                    )
+                case .table(_, let headers, let alignments, let rows):
+                    items.append(
+                        .assistantTable(
+                            id: segRowId,
+                            turnId: turn.id,
+                            headers: headers,
+                            alignments: alignments,
+                            rows: rows,
+                            topInset: topInset,
+                            bottomInset: bottomInset
+                        )
+                    )
+                case .divider:
+                    items.append(
+                        .assistantDivider(
+                            id: segRowId,
+                            turnId: turn.id,
+                            topInset: topInset,
+                            bottomInset: bottomInset
+                        )
+                    )
+                }
+            }
+
+            if hasProcess || !segments.isEmpty {
+                items.append(
+                    .assistantActions(
+                        turn: turn,
+                        isGeneratingGlobal: isGenerating
+                    )
+                )
+            }
+        }
+
+        if isGenerating && turns.last?.role != .assistant {
+            items.append(
+                .generatingStatus(
+                    statusText: statusText,
+                    startDate: thinkingStartTime ?? Date()
+                )
+            )
+        }
+
+        if let err = errorMessage {
+            items.append(
+                .errorBanner(
+                    message: err,
+                    canRetry: !turns.isEmpty
+                )
+            )
+        }
+
+        return items
     }
 }
 
 private enum ChatCellReuseKind {
     static let userTurn = "ChatCell_User"
-    static let assistantPlain = "ChatCell_AssistantPlain"
-    static let assistantRich = "ChatCell_AssistantRich"
+    static let streamingAssistant = "ChatCell_Streaming"
+    static let editingAssistant = "ChatCell_Editing"
+    static let assistantProcess = "ChatCell_Process"
+    static let assistantProse = "ChatCell_Prose"
+    static let assistantBlockquote = "ChatCell_Blockquote"
+    static let assistantCode = "ChatCell_Code"
+    static let assistantTable = "ChatCell_Table"
+    static let assistantDivider = "ChatCell_Divider"
+    static let assistantActions = "ChatCell_Actions"
     static let generatingStatus = "ChatCell_Status"
     static let errorBanner = "ChatCell_Error"
 
     static func identifier(for item: ChatListRowItem) -> String {
         switch item {
-        case .turn(let turn, _, _, _, _, _, _):
-            if turn.role == .user {
-                return userTurn
-            }
-            let isRich = !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return isRich ? assistantRich : assistantPlain
-        case .generatingStatus:
-            return generatingStatus
-        case .errorBanner:
-            return errorBanner
+        case .userTurn: return userTurn
+        case .streamingAssistantTurn: return streamingAssistant
+        case .editingAssistantTurn: return editingAssistant
+        case .assistantProcess: return assistantProcess
+        case .assistantProse: return assistantProse
+        case .assistantBlockquote: return assistantBlockquote
+        case .assistantCode: return assistantCode
+        case .assistantTable: return assistantTable
+        case .assistantDivider: return assistantDivider
+        case .assistantActions: return assistantActions
+        case .generatingStatus: return generatingStatus
+        case .errorBanner: return errorBanner
         }
     }
 }
@@ -72,11 +320,11 @@ private enum ChatCellReuseKind {
 final class ChatTableInspectorBridge {
     weak var controller: ChatMessagesTableViewController?
 
-    func makeReport(conversationTitle: String, selectedTurnId: String?) -> String {
+    func makeReport(conversationTitle: String) -> String {
         guard let vc = controller else {
             return "OpenMCP 对话布局诊断报告\n尚未挂载对话表格控制器。"
         }
-        return vc.buildDiagnosticsReport(selectedTurnId: selectedTurnId)
+        return vc.buildDiagnosticsReport()
     }
 }
 
@@ -95,7 +343,7 @@ private final class ChatRowHeightCache {
     }
 
     func store(_ height: CGFloat, conversationId: String, rowId: String, width: CGFloat, stateKey: String) {
-        guard height > 16 else { return }
+        guard height > 4 else { return }
         if storage.count > 4_000 {
             storage.removeAll(keepingCapacity: true)
         }
@@ -109,55 +357,277 @@ private final class ChatRowHeightCache {
         case .errorBanner(let msg, _):
             let lines = max(1, (msg.count + 24) / 25)
             return CGFloat(58 + lines * 18)
-        case .turn(let turn, _, let isSelected, _, _, _, _):
-            var total: CGFloat = 12
-            if isSelected {
-                total += 40
+        case .userTurn(let turn, let isEditing, _):
+            if isEditing {
+                return 160
             }
-            if turn.role == .user {
-                for att in turn.attachments {
-                    total += (att.kind == .image) ? 176 : 82
-                }
-                let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    if ChatAttachment.shouldPackageAsLongText(trimmed) {
-                        total += 82
-                    } else {
-                        let charsPerLine = max(14, Int((rowWidth - 68) / 15.5))
-                        let explicitNewlines = trimmed.utf8.filter { $0 == 0x0A }.count
-                        let wrappedLines = max(1, (trimmed.count + charsPerLine - 1) / charsPerLine + explicitNewlines)
-                        total += CGFloat(wrappedLines) * 21.5 + 20
-                    }
-                }
-                return max(50, total)
-            } else {
-                total += 12
-                if !turn.toolCalls.isEmpty {
-                    total += 42
-                    if foldState.isToolGroupExpanded {
-                        let displayedCount = foldState.isShowingAllToolCalls ? turn.toolCalls.count : min(4, turn.toolCalls.count)
-                        total += CGFloat(displayedCount) * 32
-                        if turn.toolCalls.count > 4 {
-                            total += 22
-                        }
-                        total += CGFloat(foldState.expandedToolCallIndices.count) * 115
-                    }
-                }
-                if !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    total += foldState.isReasoningExpanded ? 260 : 38
-                }
-                let text = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty {
-                    let charsPerLine = max(18, Int((rowWidth - 16) / 15.0))
-                    let newlineCount = text.utf8.filter { $0 == 0x0A }.count
-                    let approxLines = max(1, (text.count + charsPerLine - 1) / charsPerLine + newlineCount / 2)
-                    total += min(8_000, CGFloat(approxLines) * 21.0 + 12)
-                } else if turn.toolCalls.isEmpty && turn.reasoningContent.isEmpty {
-                    total += 34
-                }
-                return max(44, total)
+            var total: CGFloat = 44
+            for att in turn.attachments {
+                total += (att.kind == .image) ? 176 : 82
             }
+            let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if ChatAttachment.shouldPackageAsLongText(trimmed) {
+                    total += 82
+                } else {
+                    let charsPerLine = max(14, Int((rowWidth - 68) / 15.5))
+                    let explicitNewlines = trimmed.utf8.filter { $0 == 0x0A }.count
+                    let wrappedLines = max(1, (trimmed.count + charsPerLine - 1) / charsPerLine + explicitNewlines)
+                    total += CGFloat(wrappedLines) * 21.5 + 20
+                }
+            }
+            return max(74, total)
+
+        case .streamingAssistantTurn(let turn, _, _):
+            var total: CGFloat = 20
+            if !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                total += 56
+            }
+            let text = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                let charsPerLine = max(18, Int((rowWidth - 16) / 15.0))
+                let newlineCount = text.utf8.filter { $0 == 0x0A }.count
+                let approxLines = max(1, (text.count + charsPerLine - 1) / charsPerLine + newlineCount / 2)
+                total += min(4_000, CGFloat(approxLines) * 21.0 + 12)
+            }
+            return max(48, total)
+
+        case .editingAssistantTurn:
+            return 180
+
+        case .assistantProcess(_, let toolCalls, let reasoningContent, _):
+            if !foldState.isProcessExpanded {
+                return 56
+            }
+            var total: CGFloat = 56
+            if !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                total += 195
+            }
+            if !toolCalls.isEmpty {
+                let displayedCount = foldState.isShowingAllToolCalls ? toolCalls.count : min(4, toolCalls.count)
+                total += 28 + CGFloat(displayedCount) * 32
+                if toolCalls.count > 4 {
+                    total += 22
+                }
+                total += CGFloat(foldState.expandedToolCallIndices.count) * 115
+            }
+            return total
+
+        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+            let proseWidth = max(40, rowWidth - 8)
+            return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: proseWidth) + topInset + bottomInset
+
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+            let bqWidth = max(40, rowWidth - 30)
+            return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: bqWidth) + 14 + topInset + bottomInset
+
+        case .assistantCode(_, _, _, let code, let topInset, let bottomInset):
+            var lineCount = 1
+            for byte in code.utf8 where byte == 0x0A {
+                lineCount += 1
+            }
+            let collapsible = lineCount > 8 || code.count > 360
+            let bodyHeight: CGFloat = collapsible ? 186 : CGFloat(lineCount) * 18.0 + 22
+            return 34 + bodyHeight + (collapsible ? 34 : 0) + topInset + bottomInset
+
+        case .assistantTable(_, _, _, _, let rows, let topInset, let bottomInset):
+            return CGFloat(rows.count + 1) * 36 + topInset + bottomInset
+
+        case .assistantDivider(_, _, let topInset, let bottomInset):
+            return 5 + topInset + bottomInset
+
+        case .assistantActions:
+            return 34
         }
+    }
+}
+
+private final class ChatProseTableViewCell: UITableViewCell {
+    private let textView = SelectableUITextView(usingTextLayoutManager: false)
+    private var currentRenderKey: String = ""
+    private var topConstraint: NSLayoutConstraint!
+    private var bottomConstraint: NSLayoutConstraint!
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        clipsToBounds = false
+        contentView.clipsToBounds = false
+
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isScrollEnabled = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .zero
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainer.widthTracksTextView = true
+        textView.clipsToBounds = false
+        textView.delaysContentTouches = false
+
+        contentView.addSubview(textView)
+        topConstraint = textView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4)
+        bottomConstraint = textView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4)
+        bottomConstraint.priority = UILayoutPriority(750)
+
+        NSLayoutConstraint.activate([
+            topConstraint,
+            textView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            textView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+            bottomConstraint
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat) {
+        if abs(topConstraint.constant - topInset) > 0.2 {
+            topConstraint.constant = topInset
+        }
+        if abs(bottomConstraint.constant + bottomInset) > 0.2 {
+            bottomConstraint.constant = -bottomInset
+        }
+        let accent = UIColor(theme.accent)
+        textView.tintColor = accent
+        textView.linkTextAttributes = [
+            .foregroundColor: accent,
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]
+        if currentRenderKey != text.key {
+            currentRenderKey = text.key
+            textView.selectedTextRange = nil
+            textView.attributedText = text.attr
+        }
+    }
+}
+
+private final class ChatBlockquoteTableViewCell: UITableViewCell {
+    private let cardView = UIView()
+    private let accentBar = UIView()
+    private let textView = SelectableUITextView(usingTextLayoutManager: false)
+    private var currentRenderKey: String = ""
+    private var topConstraint: NSLayoutConstraint!
+    private var bottomConstraint: NSLayoutConstraint!
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        clipsToBounds = false
+        contentView.clipsToBounds = false
+
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.layer.cornerRadius = 8
+        cardView.layer.cornerCurve = .continuous
+        cardView.clipsToBounds = true
+
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.layer.cornerRadius = 1.75
+
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isScrollEnabled = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .zero
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainer.widthTracksTextView = true
+        textView.clipsToBounds = false
+        textView.delaysContentTouches = false
+
+        contentView.addSubview(cardView)
+        cardView.addSubview(accentBar)
+        cardView.addSubview(textView)
+
+        topConstraint = cardView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4)
+        bottomConstraint = cardView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4)
+        bottomConstraint.priority = UILayoutPriority(750)
+
+        NSLayoutConstraint.activate([
+            topConstraint,
+            cardView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            cardView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+            bottomConstraint,
+
+            accentBar.topAnchor.constraint(equalTo: cardView.topAnchor),
+            accentBar.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+            accentBar.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            accentBar.widthAnchor.constraint(equalToConstant: 3.5),
+
+            textView.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 7),
+            textView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -7),
+            textView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
+            textView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -10)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat) {
+        if abs(topConstraint.constant - topInset) > 0.2 {
+            topConstraint.constant = topInset
+        }
+        if abs(bottomConstraint.constant + bottomInset) > 0.2 {
+            bottomConstraint.constant = -bottomInset
+        }
+        let accent = UIColor(theme.accent)
+        cardView.backgroundColor = UIColor(theme.elevatedBackground).withAlphaComponent(0.6)
+        accentBar.backgroundColor = accent.withAlphaComponent(0.8)
+        textView.tintColor = accent
+        textView.linkTextAttributes = [
+            .foregroundColor: accent,
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]
+        if currentRenderKey != text.key {
+            currentRenderKey = text.key
+            textView.selectedTextRange = nil
+            textView.attributedText = text.attr
+        }
+    }
+}
+
+private final class ChatDividerTableViewCell: UITableViewCell {
+    private let lineView = UIView()
+    private var topConstraint: NSLayoutConstraint!
+    private var bottomConstraint: NSLayoutConstraint!
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        lineView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(lineView)
+
+        topConstraint = lineView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6)
+        bottomConstraint = lineView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6)
+        bottomConstraint.priority = UILayoutPriority(750)
+
+        NSLayoutConstraint.activate([
+            topConstraint,
+            lineView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            lineView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+            lineView.heightAnchor.constraint(equalToConstant: 1),
+            bottomConstraint
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat) {
+        topConstraint.constant = topInset + 2
+        bottomConstraint.constant = -(bottomInset + 2)
+        lineView.backgroundColor = UIColor(theme.border)
     }
 }
 
@@ -167,59 +637,120 @@ private struct ChatRowHostedView: View {
     let rowAvailableWidth: CGFloat
     let streamingState: StreamingTurnState
     let foldState: TurnFoldState
-    let onSelectToggle: (MessageDisplayTurn) -> Void
     let onEditBegin: (MessageDisplayTurn) -> Void
     let onEditEnd: (MessageDisplayTurn) -> Void
-    let onDismissSelection: () -> Void
     let onEditSave: (MessageDisplayTurn, String) -> Void
     let onEditAndResend: (MessageDisplayTurn, String) -> Void
     let onRetryTurn: (MessageDisplayTurn) -> Void
     let onDeleteTurn: (MessageDisplayTurn) -> Void
     let onRetryLastFromError: () -> Void
-    let onToggleReasoning: (String) -> Void
-    let onToggleToolGroup: (String) -> Void
+    let onToggleProcess: (String) -> Void
     let onToggleShowAllTools: (String) -> Void
     let onToggleToolCall: (String, Int) -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
+    private var innerAssistantWidth: CGFloat {
+        max(220, rowAvailableWidth - 8)
+    }
+
     var body: some View {
         Group {
             switch item {
-            case .turn(
-                let turn,
-                let isActiveGenerating,
-                let isSelected,
-                let isGeneratingGlobal,
-                let statusText,
-                let thinkingStartTime,
-                let modelName
-            ):
-                MessageBubbleView(
+            case .userTurn(let turn, let isEditing, let isGeneratingGlobal):
+                UserMessageRowView(
                     turn: turn,
                     theme: theme,
                     availableWidth: rowAvailableWidth,
-                    modelName: modelName,
+                    isEditing: isEditing,
                     isGenerating: isGeneratingGlobal,
-                    isActiveGeneratingTurn: isActiveGenerating,
-                    statusText: statusText,
-                    thinkingStartTime: thinkingStartTime,
-                    streamingState: streamingState,
-                    isSelected: isSelected,
-                    foldState: foldState,
-                    onSelectToggle: { onSelectToggle(turn) },
                     onEditBegin: { onEditBegin(turn) },
                     onEditEnd: { onEditEnd(turn) },
-                    onDismissSelection: onDismissSelection,
                     onEditSave: { text in onEditSave(turn, text) },
                     onEditAndResend: { text in onEditAndResend(turn, text) },
                     onRetry: { onRetryTurn(turn) },
-                    onDelete: { onDeleteTurn(turn) },
-                    onToggleReasoning: { onToggleReasoning(turn.id) },
-                    onToggleToolGroup: { onToggleToolGroup(turn.id) },
-                    onToggleShowAllTools: { onToggleShowAllTools(turn.id) },
-                    onToggleToolCall: { idx in onToggleToolCall(turn.id, idx) }
+                    onDelete: { onDeleteTurn(turn) }
                 )
+
+            case .streamingAssistantTurn(let turn, let statusText, let thinkingStartTime):
+                ActiveStreamingAssistantView(
+                    turn: turn,
+                    theme: theme,
+                    availableWidth: rowAvailableWidth,
+                    innerContentWidth: innerAssistantWidth,
+                    statusText: statusText,
+                    thinkingStartTime: thinkingStartTime,
+                    foldState: foldState,
+                    onToggleProcess: { onToggleProcess(turn.id) },
+                    onToggleShowAllTools: { onToggleShowAllTools(turn.id) },
+                    onToggleToolCall: { idx in onToggleToolCall(turn.id, idx) },
+                    streamingState: streamingState
+                )
+
+            case .editingAssistantTurn(let turn):
+                TurnEditEditorView(
+                    initialText: MessageBubbleView.editableRawText(for: turn),
+                    allowResend: false,
+                    theme: theme,
+                    onCancel: { onEditEnd(turn) },
+                    onSave: { newText in onEditSave(turn, newText) },
+                    onSaveAndResend: { _ in }
+                )
+                .frame(width: innerAssistantWidth)
+                .frame(width: rowAvailableWidth, alignment: .leading)
+
+            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let createdAt):
+                AssistantProcessFoldView(
+                    toolCalls: toolCalls,
+                    reasoningText: reasoningContent,
+                    isStreamingReasoning: false,
+                    startDate: createdAt,
+                    theme: theme,
+                    width: innerAssistantWidth,
+                    isExpanded: foldState.isProcessExpanded,
+                    isShowingAllCalls: foldState.isShowingAllToolCalls,
+                    expandedCallIndices: foldState.expandedToolCallIndices,
+                    onToggleExpanded: { onToggleProcess(turnId) },
+                    onToggleShowAll: { onToggleShowAllTools(turnId) },
+                    onToggleCall: { idx in onToggleToolCall(turnId, idx) }
+                )
+                .equatable()
+                .frame(width: rowAvailableWidth, alignment: .center)
+
+            case .assistantCode(_, _, let language, let code, _, _):
+                CodeBlockCard(
+                    language: language,
+                    code: code,
+                    theme: theme,
+                    cardWidth: innerAssistantWidth,
+                    isStreaming: false
+                )
+                .frame(width: rowAvailableWidth, alignment: .center)
+
+            case .assistantTable(_, _, let headers, let alignments, let rows, _, _):
+                MarkdownTableView(
+                    headers: headers,
+                    alignments: alignments,
+                    rows: rows,
+                    theme: theme,
+                    tableMaxWidth: innerAssistantWidth
+                )
+                .frame(width: innerAssistantWidth, alignment: .leading)
+                .frame(width: rowAvailableWidth, alignment: .center)
+
+            case .assistantActions(let turn, let isGeneratingGlobal):
+                TurnActionButtonsView(
+                    turnId: turn.id,
+                    copyText: MessageBubbleView.editableRawText(for: turn),
+                    theme: theme,
+                    isGenerating: isGeneratingGlobal,
+                    onRetry: { onRetryTurn(turn) },
+                    onEdit: { onEditBegin(turn) },
+                    onDelete: { onDeleteTurn(turn) }
+                )
+                .equatable()
+                .frame(width: innerAssistantWidth, alignment: .leading)
+                .frame(width: rowAvailableWidth, alignment: .center)
 
             case .generatingStatus(let statusText, let startDate):
                 HStack(spacing: 0) {
@@ -233,10 +764,6 @@ private struct ChatRowHostedView: View {
                     .padding(.vertical, 6)
 
                     Spacer(minLength: 16)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            onDismissSelection()
-                        }
                 }
                 .frame(width: rowAvailableWidth, alignment: .leading)
 
@@ -278,6 +805,9 @@ private struct ChatRowHostedView: View {
                         .stroke(Color.red.opacity(0.25), lineWidth: 1)
                 )
                 .frame(width: rowAvailableWidth, alignment: .leading)
+
+            case .assistantProse, .assistantBlockquote, .assistantDivider:
+                EmptyView()
             }
         }
         .transaction { transaction in
@@ -316,9 +846,12 @@ private final class SizingHostingController<Content: View>: UIHostingController<
 
 private final class ChatHostingTableViewCell: UITableViewCell {
     private var hostingController: SizingHostingController<ChatRowHostedView>?
+    private var topConstraint: NSLayoutConstraint?
+    private var bottomConstraint: NSLayoutConstraint?
     private(set) var currentRowId: String = ""
     private(set) var currentStateKey: String = ""
     private(set) var isActiveGeneratingRow: Bool = false
+    private(set) var verticalInsetsSum: CGFloat = 12
     private var cachedRowAvailableWidth: CGFloat = max(260, UIScreen.main.bounds.width - 20)
     private(set) var cachedMeasuredHeight: CGFloat? = nil
     private var cachedMeasuredKey: String = ""
@@ -365,10 +898,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
             return CGSize(width: effectiveCellWidth, height: cached)
         }
         let fitted = hc.sizeThatFits(in: CGSize(width: availableW, height: CGFloat.greatestFiniteMagnitude))
-        let h = max(28, ceil(fitted.height) + 12)
+        let h = max(16, ceil(fitted.height) + verticalInsetsSum)
         cachedMeasuredHeight = h
         cachedMeasuredKey = key
-        hc.syncMeasuredHeight(max(0, h - 12))
+        hc.syncMeasuredHeight(max(0, h - verticalInsetsSum))
         if !isActiveGeneratingRow {
             hc.shouldMeasureInLayoutSubviews = false
             onMeasuredHeight?(currentRowId, currentStateKey, h)
@@ -379,10 +912,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
     func measuredCellHeight(availableWidth: CGFloat) -> CGFloat {
         guard let hc = hostingController else { return bounds.height }
         let fitted = hc.sizeThatFits(in: CGSize(width: max(260, availableWidth), height: CGFloat.greatestFiniteMagnitude))
-        let h = max(28, ceil(fitted.height) + 12)
+        let h = max(16, ceil(fitted.height) + verticalInsetsSum)
         cachedMeasuredHeight = h
         cachedMeasuredKey = "\(currentRowId)|\(currentStateKey)|\(Int(round(availableWidth)))"
-        hc.syncMeasuredHeight(max(0, h - 12))
+        hc.syncMeasuredHeight(max(0, h - verticalInsetsSum))
         return h
     }
 
@@ -420,6 +953,8 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         isActiveGeneratingRow: Bool,
         premeasuredHeight: CGFloat?,
         rowAvailableWidth: CGFloat,
+        topInset: CGFloat,
+        bottomInset: CGFloat,
         parentController: UIViewController
     ) {
         let rowChanged = (currentRowId != rowId)
@@ -428,6 +963,10 @@ private final class ChatHostingTableViewCell: UITableViewCell {
         currentStateKey = stateKey
         self.isActiveGeneratingRow = isActiveGeneratingRow
         cachedRowAvailableWidth = rowAvailableWidth
+        verticalInsetsSum = topInset + bottomInset
+
+        topConstraint?.constant = topInset
+        bottomConstraint?.constant = -bottomInset
 
         let key = "\(rowId)|\(stateKey)|\(Int(round(rowAvailableWidth)))"
         if !isActiveGeneratingRow, let premeasuredHeight {
@@ -445,7 +984,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
             }
             hc.shouldMeasureInLayoutSubviews = (premeasuredHeight == nil) && !isActiveGeneratingRow
             if !isActiveGeneratingRow, let premeasuredHeight {
-                hc.syncMeasuredHeight(max(0, premeasuredHeight - 12))
+                hc.syncMeasuredHeight(max(0, premeasuredHeight - verticalInsetsSum))
             } else if rowChanged {
                 hc.resetMeasuredHeight()
             }
@@ -461,7 +1000,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
             hc.sizingOptions = [.intrinsicContentSize]
             hc.shouldMeasureInLayoutSubviews = (premeasuredHeight == nil) && !isActiveGeneratingRow
             if !isActiveGeneratingRow, let premeasuredHeight {
-                hc.syncMeasuredHeight(max(0, premeasuredHeight - 12))
+                hc.syncMeasuredHeight(max(0, premeasuredHeight - verticalInsetsSum))
             }
             hc.view.backgroundColor = .clear
             hc.view.clipsToBounds = false
@@ -472,20 +1011,23 @@ private final class ChatHostingTableViewCell: UITableViewCell {
             parentController.addChild(hc)
             contentView.addSubview(hc.view)
 
-            let bottomConstraint = hc.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6)
-            bottomConstraint.priority = UILayoutPriority(750)
+            let top = hc.view.topAnchor.constraint(equalTo: contentView.topAnchor, constant: topInset)
+            let bottom = hc.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -bottomInset)
+            bottom.priority = UILayoutPriority(750)
+            topConstraint = top
+            bottomConstraint = bottom
 
             NSLayoutConstraint.activate([
-                hc.view.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+                top,
                 hc.view.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
                 hc.view.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
-                bottomConstraint
+                bottom
             ])
 
             hc.didMove(toParent: parentController)
             hc.onIdealHeightChanged = { [weak self] idealHeight in
                 guard let self else { return }
-                self.onCellIdealHeightChanged?(self, idealHeight + 12)
+                self.onCellIdealHeightChanged?(self, idealHeight + self.verticalInsetsSum)
             }
             hostingController = hc
         }
@@ -499,17 +1041,13 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let isGenerating: Bool
     let autoFollowOutput: Bool
     let editingTurnId: String?
-    let selectedTurnId: String?
     let scrollToBottomTrigger: Int
-    let scrollToSelectedMenuTrigger: Int
     let streamingState: StreamingTurnState
     let inspectorBridge: ChatTableInspectorBridge
     let onAutoFollowChanged: (Bool) -> Void
     let onUserScrollingChanged: (Bool) -> Void
-    let onSelectToggle: (MessageDisplayTurn) -> Void
     let onEditBegin: (MessageDisplayTurn) -> Void
     let onEditEnd: (MessageDisplayTurn) -> Void
-    let onDismissSelection: () -> Void
     let onEditSave: (MessageDisplayTurn, String) -> Void
     let onEditAndResend: (MessageDisplayTurn, String) -> Void
     let onRetryTurn: (MessageDisplayTurn) -> Void
@@ -531,7 +1069,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
 }
 
 @MainActor
-final class ChatMessagesTableViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITableViewDataSourcePrefetching, UIGestureRecognizerDelegate {
+final class ChatMessagesTableViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITableViewDataSourcePrefetching {
     private static let markdownPrewarmQueue = DispatchQueue(label: "openmcp.markdown.prewarm", qos: .utility)
 
     private let tableView = UITableView(frame: .zero, style: .plain)
@@ -540,21 +1078,17 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var rows: [ChatListRowItem] = []
     private var theme: AppThemePalette = SoftThemePreset.warmOat.palette
     private var isGenerating: Bool = false
-    private var autoFollowOutput: Bool = true
+    private var autoFollowOutput: Bool = false
     private var editingTurnId: String? = nil
-    private var selectedTurnId: String? = nil
     private var lastScrollToBottomTrigger: Int = 0
-    private var lastScrollToSelectedMenuTrigger: Int = 0
     private var streamingState: StreamingTurnState?
     private var foldStatesByConversation: [String: [String: TurnFoldState]] = [:]
-    private var prewarmedTurnIds: Set<String> = []
+    private var prewarmedRowIds: Set<String> = []
 
     private var onAutoFollowChanged: ((Bool) -> Void)?
     private var onUserScrollingChanged: ((Bool) -> Void)?
-    private var onSelectToggle: ((MessageDisplayTurn) -> Void)?
     private var onEditBegin: ((MessageDisplayTurn) -> Void)?
     private var onEditEnd: ((MessageDisplayTurn) -> Void)?
-    private var onDismissSelection: (() -> Void)?
     private var onEditSave: ((MessageDisplayTurn, String) -> Void)?
     private var onEditAndResend: ((MessageDisplayTurn, String) -> Void)?
     private var onRetryTurn: ((MessageDisplayTurn) -> Void)?
@@ -580,8 +1114,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var hasScheduledStreamingFollow: Bool = false
     private var autoScrollDisplayLink: CADisplayLink? = nil
     private var lastStreamingBatchLayoutTime: CFTimeInterval = 0
-    private var premeasureHostingController: UIHostingController<ChatRowHostedView>? = nil
-    private var hasScheduledIdlePremeasure: Bool = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -603,16 +1135,19 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         tableView.dataSource = self
         tableView.delegate = self
         tableView.prefetchDataSource = self
+
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.userTurn)
-        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantPlain)
-        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantRich)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.streamingAssistant)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.editingAssistant)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantProcess)
+        tableView.register(ChatProseTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantProse)
+        tableView.register(ChatBlockquoteTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantBlockquote)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantCode)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantTable)
+        tableView.register(ChatDividerTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantDivider)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantActions)
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.generatingStatus)
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.errorBanner)
-
-        let emptyAreaTap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyBackgroundTap))
-        emptyAreaTap.cancelsTouchesInView = false
-        emptyAreaTap.delegate = self
-        tableView.addGestureRecognizer(emptyAreaTap)
 
         view.addSubview(tableView)
         NSLayoutConstraint.activate([
@@ -764,21 +1299,25 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func prewarmMarkdownRows(_ indices: [Int]) {
         let currentTheme = theme
-        var contents: [String] = []
+        var tablePayloads: [(headers: [String], rows: [[String]])] = []
         for idx in indices where idx >= 0 && idx < rows.count {
-            if case .turn(let turn, let isActiveGenerating, _, _, _, _, _) = rows[idx],
-               !isActiveGenerating,
-               turn.role == .assistant {
-                let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, prewarmedTurnIds.insert(turn.id).inserted {
-                    contents.append(turn.content)
-                }
+            let item = rows[idx]
+            if case .assistantTable(let id, _, let headers, _, let tableRows, _, _) = item,
+               prewarmedRowIds.insert(id).inserted {
+                tablePayloads.append((headers, tableRows))
             }
         }
-        guard !contents.isEmpty else { return }
+        guard !tablePayloads.isEmpty else { return }
         Self.markdownPrewarmQueue.async {
-            for content in contents {
-                MarkdownRenderCache.shared.prewarm(content: content, theme: currentTheme)
+            for payload in tablePayloads {
+                for h in payload.headers where MarkdownParser.mayNeedRichInlineParsing(h) {
+                    _ = MarkdownRenderCache.shared.nsCellText(h, isHeader: true, alignment: .leading, theme: currentTheme)
+                }
+                for row in payload.rows {
+                    for cell in row where MarkdownParser.mayNeedRichInlineParsing(cell) {
+                        _ = MarkdownRenderCache.shared.nsCellText(cell, isHeader: false, alignment: .leading, theme: currentTheme)
+                    }
+                }
             }
         }
     }
@@ -789,11 +1328,45 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func stateKey(for item: ChatListRowItem) -> String {
         switch item {
-        case .turn(let turn, _, let isSelected, _, _, _, _):
-            let isEditingRow = (editingTurnId == turn.id)
-            return "\(isSelected ? 1 : 0)|\(isEditingRow ? 1 : 0)|\(foldState(for: turn.id).cacheFingerprint)"
+        case .userTurn(_, let isEditing, _):
+            return isEditing ? "1" : "0"
+        case .streamingAssistantTurn:
+            return "stream"
+        case .editingAssistantTurn:
+            return "edit"
+        case .assistantProcess(let turnId, _, _, _):
+            return foldState(for: turnId).cacheFingerprint
+        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+            return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+            return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
+        case .assistantCode(let id, _, _, let code, let topInset, let bottomInset):
+            return "\(id)|\(code.utf8.count)|\(Int(topInset))|\(Int(bottomInset))"
+        case .assistantTable(let id, _, _, _, let rows, let topInset, let bottomInset):
+            return "\(id)|\(rows.count)|\(Int(topInset))|\(Int(bottomInset))"
+        case .assistantDivider(let id, _, let topInset, let bottomInset):
+            return "\(id)|\(Int(topInset))|\(Int(bottomInset))"
+        case .assistantActions(let turn, _):
+            return MessageBubbleView.editableRawText(for: turn).isEmpty ? "0" : "1"
         case .generatingStatus, .errorBanner:
             return "0"
+        }
+    }
+
+    private func verticalInsets(for item: ChatListRowItem) -> (top: CGFloat, bottom: CGFloat) {
+        switch item {
+        case .assistantProcess:
+            return (6, 4)
+        case .assistantProse(_, _, _, let top, let bottom),
+             .assistantBlockquote(_, _, _, let top, let bottom),
+             .assistantCode(_, _, _, _, let top, let bottom),
+             .assistantTable(_, _, _, _, _, let top, let bottom),
+             .assistantDivider(_, _, let top, let bottom):
+            return (top, bottom)
+        case .assistantActions:
+            return (2, 6)
+        case .userTurn, .streamingAssistantTurn, .editingAssistantTurn, .generatingStatus, .errorBanner:
+            return (6, 6)
         }
     }
 
@@ -808,7 +1381,14 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func performFoldUpdate(forTurnId turnId: String, mutate: (inout TurnFoldState) -> Void) {
         mutateFoldState(for: turnId, mutate: mutate)
 
-        guard let rowIndex = rows.firstIndex(where: { $0.turnId == turnId }) else { return }
+        guard let rowIndex = rows.firstIndex(where: { row in
+            switch row {
+            case .assistantProcess(let tid, _, _, _): return tid == turnId
+            case .streamingAssistantTurn(let turn, _, _): return turn.id == turnId
+            default: return false
+            }
+        }) else { return }
+
         let indexPath = IndexPath(row: rowIndex, section: 0)
         let item = rows[rowIndex]
 
@@ -824,16 +1404,18 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             defer { isApplyingBatchLayout = false }
 
             if let cell = tableView.cellForRow(at: indexPath) as? ChatHostingTableViewCell {
-                configureCell(cell, with: item)
+                configureHostingCell(cell, with: item)
                 cell.forceSyncLayout(availableWidth: rowAvailableWidth)
                 let measured = cell.measuredCellHeight(availableWidth: rowAvailableWidth)
-                ChatRowHeightCache.shared.store(
-                    measured,
-                    conversationId: conversationId,
-                    rowId: item.id,
-                    width: rowAvailableWidth,
-                    stateKey: stateKey(for: item)
-                )
+                if !cell.isActiveGeneratingRow {
+                    ChatRowHeightCache.shared.store(
+                        measured,
+                        conversationId: conversationId,
+                        rowId: item.id,
+                        width: rowAvailableWidth,
+                        stateKey: stateKey(for: item)
+                    )
+                }
             }
 
             tableView.beginUpdates()
@@ -847,15 +1429,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             setContentOffsetProgrammatically(max(minOffset, min(maxOffset, targetY)))
         }
         CATransaction.commit()
-    }
-
-    @objc private func handleEmptyBackgroundTap() {
-        onDismissSelection?()
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        let point = touch.location(in: tableView)
-        return tableView.indexPathForRow(at: point) == nil
     }
 
     private func handleKeyboardDidShow() {
@@ -888,10 +1461,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 isApplyingBatchLayout = true
                 defer { isApplyingBatchLayout = false }
                 for cell in tableView.visibleCells {
-                    if let chatCell = cell as? ChatHostingTableViewCell,
-                       let ip = tableView.indexPath(for: chatCell),
-                       ip.row < rows.count {
-                        configureCell(chatCell, with: rows[ip.row])
+                    if let ip = tableView.indexPath(for: cell), ip.row < rows.count {
+                        configureAnyCell(cell, with: rows[ip.row])
                     }
                 }
                 tableView.beginUpdates()
@@ -900,7 +1471,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     scrollToBottomImmediate()
                 }
             }
-        } else if heightChanged && autoFollowOutput && !isUserInteracting && !isAnimatingToBottom && editingTurnId == nil && selectedTurnId == nil {
+        } else if heightChanged && autoFollowOutput && !isUserInteracting && !isAnimatingToBottom && editingTurnId == nil {
             scrollToBottomImmediate()
         }
     }
@@ -920,9 +1491,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     func applyProps(_ props: ChatMessagesTableView, isInitialMount: Bool) {
         let conversationSwitched = (!isInitialMount && self.conversationId != props.conversationId)
         let previousRows = self.rows
-        let previousSelectedTurnId = self.selectedTurnId
         let triggerChanged = (!isInitialMount && props.scrollToBottomTrigger != self.lastScrollToBottomTrigger)
-        let locateMenuChanged = (!isInitialMount && props.scrollToSelectedMenuTrigger != self.lastScrollToSelectedMenuTrigger)
 
         self.conversationId = props.conversationId
         self.theme = props.theme
@@ -934,19 +1503,15 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             self.autoFollowOutput = props.autoFollowOutput
         }
         self.editingTurnId = props.editingTurnId
-        self.selectedTurnId = props.selectedTurnId
         self.lastScrollToBottomTrigger = props.scrollToBottomTrigger
-        self.lastScrollToSelectedMenuTrigger = props.scrollToSelectedMenuTrigger
         self.streamingState = props.streamingState
         bindStreamingStateIfNeeded(props.streamingState)
         updateAutoScrollDisplayLinkState()
 
         self.onAutoFollowChanged = props.onAutoFollowChanged
         self.onUserScrollingChanged = props.onUserScrollingChanged
-        self.onSelectToggle = props.onSelectToggle
         self.onEditBegin = props.onEditBegin
         self.onEditEnd = props.onEditEnd
-        self.onDismissSelection = props.onDismissSelection
         self.onEditSave = props.onEditSave
         self.onEditAndResend = props.onEditAndResend
         self.onRetryTurn = props.onRetryTurn
@@ -962,7 +1527,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
 
         if conversationSwitched {
-            self.prewarmedTurnIds.removeAll(keepingCapacity: true)
+            self.prewarmedRowIds.removeAll(keepingCapacity: true)
             self.rows = props.rows
             didPerformInitialPlacement = false
             if tableView.bounds.width > 40 && tableView.bounds.height > 40 {
@@ -974,20 +1539,14 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return
         }
 
-        applyRowDiff(from: previousRows, to: props.rows, previousSelectedTurnId: previousSelectedTurnId)
+        applyRowDiff(from: previousRows, to: props.rows)
 
         if triggerChanged {
             scrollToBottomRequestedByUser()
-        } else if locateMenuChanged {
-            scrollToSelectedTurnMenu()
         }
     }
 
-    private func applyRowDiff(
-        from oldRows: [ChatListRowItem],
-        to newRows: [ChatListRowItem],
-        previousSelectedTurnId: String?
-    ) {
+    private func applyRowDiff(from oldRows: [ChatListRowItem], to newRows: [ChatListRowItem]) {
         guard oldRows != newRows else { return }
         self.rows = newRows
 
@@ -1000,34 +1559,28 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let newIds = newRows.map(\.id)
 
         if oldIds == newIds {
-            var revealSelectedBottomIP: IndexPath? = nil
-            if let newSel = selectedTurnId, newSel != previousSelectedTurnId,
-               let selIdx = newRows.firstIndex(where: { $0.turnId == newSel }) {
-                let selIp = IndexPath(row: selIdx, section: 0)
-                if tableView.indexPathsForVisibleRows?.contains(selIp) == true {
-                    let oldRect = tableView.rectForRow(at: selIp)
-                    let visibleBottom = tableView.contentOffset.y + tableView.bounds.height - tableView.adjustedContentInset.bottom
-                    if oldRect.maxY >= visibleBottom - 20 && oldRect.maxY <= visibleBottom + 24 {
-                        revealSelectedBottomIP = selIp
-                    }
-                }
-            }
-
-            var changedVisibleCells: [ChatHostingTableViewCell] = []
+            var needsHeightBatch = false
             UIView.performWithoutAnimation {
                 isApplyingBatchLayout = true
                 for i in newRows.indices where oldRows[i] != newRows[i] {
                     let ip = IndexPath(row: i, section: 0)
-                    if let cell = tableView.cellForRow(at: ip) as? ChatHostingTableViewCell {
-                        configureCell(cell, with: newRows[i])
-                        cell.forceSyncLayout(availableWidth: rowAvailableWidth)
-                        changedVisibleCells.append(cell)
+                    if let cell = tableView.cellForRow(at: ip) {
+                        configureAnyCell(cell, with: newRows[i])
+                        if let hostingCell = cell as? ChatHostingTableViewCell {
+                            let newH = hostingCell.measuredCellHeight(availableWidth: rowAvailableWidth)
+                            if abs(hostingCell.bounds.height - newH) > 1.0 {
+                                hostingCell.forceSyncLayout(availableWidth: rowAvailableWidth)
+                                needsHeightBatch = true
+                            }
+                        } else if abs(cell.bounds.height - exactCellHeight(for: newRows[i])) > 1.0 {
+                            needsHeightBatch = true
+                        }
                     }
                 }
                 isApplyingBatchLayout = false
             }
-            if !changedVisibleCells.isEmpty {
-                performSeamlessCellHeightBatchUpdate(forceRevealLastRow: false, revealSelectedBottomIP: revealSelectedBottomIP)
+            if needsHeightBatch {
+                performSeamlessCellHeightBatchUpdate(forceRevealLastRow: false)
             }
             return
         }
@@ -1041,9 +1594,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 defer { isApplyingBatchLayout = false }
                 for i in 0..<oldIds.count where oldRows[i] != newRows[i] {
                     let ip = IndexPath(row: i, section: 0)
-                    if let cell = tableView.cellForRow(at: ip) as? ChatHostingTableViewCell {
-                        configureCell(cell, with: newRows[i])
-                        cell.forceSyncLayout(availableWidth: rowAvailableWidth)
+                    if let cell = tableView.cellForRow(at: ip) {
+                        configureAnyCell(cell, with: newRows[i])
+                        if let hostingCell = cell as? ChatHostingTableViewCell {
+                            hostingCell.forceSyncLayout(availableWidth: rowAvailableWidth)
+                        }
                     }
                 }
                 tableView.insertRows(at: insertedPaths, with: .none)
@@ -1056,6 +1611,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return
         }
 
+        let anchorIP = firstVisibleAnchorIndexPath()
+        let anchorItemId = anchorIP.flatMap { $0.row < oldRows.count ? oldRows[$0.row].id : nil }
+        let anchorTurnId = anchorIP.flatMap { $0.row < oldRows.count ? oldRows[$0.row].turnId : nil }
+        let anchorOldScreenTop = anchorIP.map { tableView.rectForRow(at: $0).minY - tableView.contentOffset.y }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         UIView.performWithoutAnimation {
@@ -1063,8 +1623,24 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             defer { isApplyingBatchLayout = false }
             tableView.reloadData()
             tableView.layoutIfNeeded()
+
             if autoFollowOutput && !isUserInteracting && !newRows.isEmpty {
                 scrollToBottomImmediate()
+            } else if let oldScreenTop = anchorOldScreenTop,
+                      let targetRow = (anchorItemId.flatMap { id in newRows.firstIndex(where: { $0.id == id }) }
+                                       ?? anchorTurnId.flatMap { tid in newRows.firstIndex(where: { $0.turnId == tid }) }) {
+                let targetIp = IndexPath(row: targetRow, section: 0)
+                if tableView.indexPathsForVisibleRows?.contains(targetIp) != true {
+                    isProgrammaticOffsetChange = true
+                    tableView.scrollToRow(at: targetIp, at: .top, animated: false)
+                    tableView.layoutIfNeeded()
+                    isProgrammaticOffsetChange = false
+                }
+                let newMinY = tableView.rectForRow(at: targetIp).minY
+                let targetY = newMinY - oldScreenTop
+                let minOffset = -tableView.adjustedContentInset.top
+                let maxOffset = exactBottomOffset()
+                setContentOffsetProgrammatically(max(minOffset, min(maxOffset, targetY)))
             } else {
                 clampOffsetIfNeeded()
             }
@@ -1079,8 +1655,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
 
         let latestUserRow = rows.lastIndex(where: { item in
-            if case .turn(let turn, _, _, _, _, _, _) = item {
-                return turn.role == .user
+            if case .userTurn = item {
+                return true
             }
             return false
         })
@@ -1125,19 +1701,29 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         updateAutoScrollDisplayLinkState()
 
         if let targetRow = latestUserRow, !shouldPlaceAtBottom {
-            let startIdx = max(0, targetRow - 6)
-            let endIdx = min(rows.count, targetRow + 12)
+            let startIdx = max(0, targetRow - 12)
+            let endIdx = min(rows.count, targetRow + 20)
             prewarmMarkdownRows(Array(startIdx..<endIdx))
         } else {
-            let startIdx = max(0, rows.count - 16)
+            let startIdx = max(0, rows.count - 24)
             prewarmMarkdownRows(Array(startIdx..<rows.count).reversed())
         }
-        scheduleIdlePremeasurePass()
+    }
+
+    private var tableBoundsWidth: CGFloat {
+        tableView.bounds.width > 40 ? tableView.bounds.width : UIScreen.main.bounds.width
     }
 
     private var rowAvailableWidth: CGFloat {
-        let baseWidth = tableView.bounds.width > 40 ? tableView.bounds.width : UIScreen.main.bounds.width
-        return max(260, baseWidth - 20)
+        max(260, tableBoundsWidth - 20)
+    }
+
+    private var proseTextWidth: CGFloat {
+        max(40, tableBoundsWidth - 28)
+    }
+
+    private var blockquoteTextWidth: CGFloat {
+        max(40, tableBoundsWidth - 50)
     }
 
     private var isUserInteracting: Bool {
@@ -1234,44 +1820,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
     }
 
-    private func scrollToSelectedTurnMenu() {
-        guard let selId = selectedTurnId,
-              let rowIdx = rows.firstIndex(where: { $0.turnId == selId }),
-              !rows.isEmpty,
-              tableView.bounds.height > 20 else { return }
-
-        isAnimatingToBottom = false
-        if autoFollowOutput {
-            autoFollowOutput = false
-            stopAutoScrollDisplayLink()
-            onAutoFollowChanged?(false)
-        }
-        reportUserScrolling(false)
-
-        let ip = IndexPath(row: rowIdx, section: 0)
-        if tableView.indexPathsForVisibleRows?.contains(ip) != true {
-            isProgrammaticOffsetChange = true
-            tableView.scrollToRow(at: ip, at: .bottom, animated: false)
-            tableView.layoutIfNeeded()
-            isProgrammaticOffsetChange = false
-        }
-
-        let rowRect = tableView.rectForRow(at: ip)
-        let visibleBottom = tableView.bounds.height - tableView.adjustedContentInset.bottom - 14
-        let targetY = rowRect.maxY - visibleBottom
-        let minOffset = -tableView.adjustedContentInset.top
-        let maxOffset = exactBottomOffset()
-        let clampedY = max(minOffset, min(maxOffset, targetY))
-
-        if abs(tableView.contentOffset.y - clampedY) > 1 {
-            isProgrammaticOffsetChange = true
-            tableView.setContentOffset(CGPoint(x: 0, y: clampedY), animated: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
-                self?.isProgrammaticOffsetChange = false
-            }
-        }
-    }
-
     private func scheduleCellHeightPass(forceImmediate: Bool = false) {
         guard didPerformInitialPlacement, tableView.window != nil else { return }
 
@@ -1295,10 +1843,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
     }
 
-    private func performSeamlessCellHeightBatchUpdate(
-        forceRevealLastRow: Bool,
-        revealSelectedBottomIP: IndexPath? = nil
-    ) {
+    private func performSeamlessCellHeightBatchUpdate(forceRevealLastRow: Bool) {
         guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
 
         if isGenerating && autoFollowOutput && !isUserInteracting {
@@ -1341,18 +1886,73 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 let maxOffset = exactBottomOffset()
                 setContentOffsetProgrammatically(max(minOffset, min(maxOffset, targetY)))
             }
-
-            if !shouldPinBottom, let revealIP = revealSelectedBottomIP, revealIP.row < rows.count {
-                let newRowRect = tableView.rectForRow(at: revealIP)
-                let visibleBottom = tableView.contentOffset.y + tableView.bounds.height - tableView.adjustedContentInset.bottom
-                if newRowRect.maxY > visibleBottom - 8 {
-                    let delta = newRowRect.maxY - (visibleBottom - 8)
-                    let targetY = min(exactBottomOffset(), tableView.contentOffset.y + delta)
-                    setContentOffsetProgrammatically(targetY)
-                }
-            }
         }
         CATransaction.commit()
+    }
+
+    private func exactCellHeight(for item: ChatListRowItem) -> CGFloat {
+        switch item {
+        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+            return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: proseTextWidth) + topInset + bottomInset
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+            return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: blockquoteTextWidth) + 14 + topInset + bottomInset
+        case .assistantDivider(_, _, let topInset, let bottomInset):
+            return 1 + topInset + bottomInset + 4
+        case .assistantActions:
+            return 34
+        case .assistantProcess(let turnId, _, _, _):
+            let width = rowAvailableWidth
+            let key = stateKey(for: item)
+            if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
+                return cached
+            }
+            if !foldState(for: turnId).isProcessExpanded {
+                return UITableView.automaticDimension
+            }
+            return UITableView.automaticDimension
+        case .streamingAssistantTurn:
+            return UITableView.automaticDimension
+        case .userTurn(_, let isEditing, _):
+            if isEditing {
+                return UITableView.automaticDimension
+            }
+            let width = rowAvailableWidth
+            let key = stateKey(for: item)
+            if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
+                return cached
+            }
+            return UITableView.automaticDimension
+        case .editingAssistantTurn:
+            return UITableView.automaticDimension
+        case .assistantCode, .assistantTable, .generatingStatus, .errorBanner:
+            let width = rowAvailableWidth
+            let key = stateKey(for: item)
+            if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
+                return cached
+            }
+            return UITableView.automaticDimension
+        }
+    }
+
+    private func configureAnyCell(_ cell: UITableViewCell, with item: ChatListRowItem) {
+        switch item {
+        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+            if let proseCell = cell as? ChatProseTableViewCell {
+                proseCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset)
+            }
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+            if let bqCell = cell as? ChatBlockquoteTableViewCell {
+                bqCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset)
+            }
+        case .assistantDivider(_, _, let topInset, let bottomInset):
+            if let divCell = cell as? ChatDividerTableViewCell {
+                divCell.configure(theme: theme, topInset: topInset, bottomInset: bottomInset)
+            }
+        default:
+            if let hostingCell = cell as? ChatHostingTableViewCell {
+                configureHostingCell(hostingCell, with: item)
+            }
+        }
     }
 
     private func makeHostedView(
@@ -1368,26 +1968,19 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             rowAvailableWidth: width,
             streamingState: streaming,
             foldState: itemFoldState,
-            onSelectToggle: { [weak self] turn in self?.onSelectToggle?(turn) },
             onEditBegin: { [weak self] turn in self?.onEditBegin?(turn) },
             onEditEnd: { [weak self] turn in self?.onEditEnd?(turn) },
-            onDismissSelection: { [weak self] in self?.onDismissSelection?() },
             onEditSave: { [weak self] turn, text in self?.onEditSave?(turn, text) },
             onEditAndResend: { [weak self] turn, text in self?.onEditAndResend?(turn, text) },
             onRetryTurn: { [weak self] turn in self?.onRetryTurn?(turn) },
             onDeleteTurn: { [weak self] turn in self?.onDeleteTurn?(turn) },
             onRetryLastFromError: { [weak self] in self?.onRetryLastFromError?() },
-            onToggleReasoning: { [weak self] turnId in
+            onToggleProcess: { [weak self] turnId in
                 self?.performFoldUpdate(forTurnId: turnId) { state in
-                    state.isReasoningExpanded.toggle()
-                }
-            },
-            onToggleToolGroup: { [weak self] turnId in
-                self?.performFoldUpdate(forTurnId: turnId) { state in
-                    if state.isToolGroupExpanded {
+                    if state.isProcessExpanded {
                         state.isShowingAllToolCalls = false
                     }
-                    state.isToolGroupExpanded.toggle()
+                    state.isProcessExpanded.toggle()
                 }
             },
             onToggleShowAllTools: { [weak self] turnId in
@@ -1409,90 +2002,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         )
     }
 
-    private func scheduleIdlePremeasurePass() {
-        guard didPerformInitialPlacement,
-              !isUserInteracting,
-              !isGenerating,
-              editingTurnId == nil,
-              tableView.window != nil,
-              !rows.isEmpty,
-              !hasScheduledIdlePremeasure else { return }
-        hasScheduledIdlePremeasure = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
-            guard let self else { return }
-            self.hasScheduledIdlePremeasure = false
-            self.premeasureNextIdleRow()
-        }
-    }
-
-    private func premeasureNextIdleRow() {
-        guard didPerformInitialPlacement,
-              !isUserInteracting,
-              !isGenerating,
-              editingTurnId == nil,
-              tableView.window != nil,
-              !rows.isEmpty,
-              let streaming = streamingState else { return }
-
-        let visibleRows = (tableView.indexPathsForVisibleRows ?? []).map(\.row)
-        let centerRow = visibleRows.isEmpty ? max(0, rows.count - 1) : (visibleRows.min()! + visibleRows.max()!) / 2
-        let width = rowAvailableWidth
-
-        var candidateIndices: [Int] = []
-        candidateIndices.reserveCapacity(rows.count)
-        let maxOffset = max(centerRow, rows.count - 1 - centerRow)
-        for offset in 0...maxOffset {
-            let up = centerRow - offset
-            if up >= 0 && up < rows.count { candidateIndices.append(up) }
-            if offset > 0 {
-                let down = centerRow + offset
-                if down >= 0 && down < rows.count { candidateIndices.append(down) }
-            }
-        }
-
-        for idx in candidateIndices {
-            let item = rows[idx]
-            if case .turn(_, let isActiveGenerating, _, _, _, _, _) = item, isActiveGenerating {
-                continue
-            }
-            if let turnId = item.turnId, turnId == editingTurnId {
-                continue
-            }
-            let key = stateKey(for: item)
-            if ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) != nil {
-                continue
-            }
-
-            let rootView = makeHostedView(for: item, width: width, streaming: streaming, onIntrinsicInvalidated: {})
-            let hc: UIHostingController<ChatRowHostedView>
-            if let existing = premeasureHostingController {
-                existing.rootView = rootView
-                hc = existing
-            } else {
-                let created = UIHostingController(rootView: rootView)
-                premeasureHostingController = created
-                hc = created
-            }
-            hc.view.bounds = CGRect(x: 0, y: 0, width: width, height: 1000)
-            let fitted = hc.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-            let measured = max(28, ceil(fitted.height) + 12)
-            ChatRowHeightCache.shared.store(
-                measured,
-                conversationId: conversationId,
-                rowId: item.id,
-                width: width,
-                stateKey: key
-            )
-            prewarmMarkdownRows([idx])
-            scheduleIdlePremeasurePass()
-            return
-        }
-    }
-
-    private func configureCell(_ cell: ChatHostingTableViewCell, with item: ChatListRowItem) {
+    private func configureHostingCell(_ cell: ChatHostingTableViewCell, with item: ChatListRowItem) {
         guard let streaming = streamingState else { return }
         let width = rowAvailableWidth
         let itemStateKey = stateKey(for: item)
+        let insets = verticalInsets(for: item)
 
         let rootView = makeHostedView(
             for: item,
@@ -1535,18 +2049,24 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
 
         let isActiveRow: Bool = {
-            if case .turn(_, let isActiveGenerating, _, _, _, _, _) = item {
-                return isActiveGenerating
+            switch item {
+            case .streamingAssistantTurn: return true
+            case .userTurn(_, let isEditing, _): return isEditing
+            case .editingAssistantTurn: return true
+            default: return false
             }
-            return false
         }()
 
-        let premeasured = isActiveRow ? nil : ChatRowHeightCache.shared.height(
-            conversationId: conversationId,
-            rowId: item.id,
-            width: width,
-            stateKey: itemStateKey
-        )
+        let premeasured: CGFloat? = {
+            if isActiveRow { return nil }
+            if case .assistantActions = item { return 34 }
+            return ChatRowHeightCache.shared.height(
+                conversationId: conversationId,
+                rowId: item.id,
+                width: width,
+                stateKey: itemStateKey
+            )
+        }()
 
         cell.configure(
             rootView: rootView,
@@ -1555,6 +2075,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             isActiveGeneratingRow: isActiveRow,
             premeasuredHeight: premeasured,
             rowAvailableWidth: width,
+            topInset: insets.top,
+            bottomInset: insets.bottom,
             parentController: self
         )
     }
@@ -1567,31 +2089,24 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
         guard indexPath.row < rows.count else { return UITableView.automaticDimension }
-        let item = rows[indexPath.row]
-        if case .turn(_, let isActiveGenerating, _, _, _, _, _) = item, isActiveGenerating {
-            return UITableView.automaticDimension
-        }
-        if let turnId = item.turnId, turnId == editingTurnId {
-            return UITableView.automaticDimension
-        }
-        let width = rowAvailableWidth
-        let key = stateKey(for: item)
-        if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
-            return cached
-        }
-        return UITableView.automaticDimension
+        return exactCellHeight(for: rows[indexPath.row])
     }
 
     func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-        guard indexPath.row < rows.count else { return 64 }
+        guard indexPath.row < rows.count else { return 54 }
         let item = rows[indexPath.row]
-        let width = rowAvailableWidth
-        let key = stateKey(for: item)
-        if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
-            return cached
+        switch item {
+        case .assistantProse, .assistantBlockquote, .assistantDivider, .assistantActions:
+            return exactCellHeight(for: item)
+        default:
+            let width = rowAvailableWidth
+            let key = stateKey(for: item)
+            if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
+                return cached
+            }
+            let fs = item.turnId.map { foldState(for: $0) } ?? TurnFoldState()
+            return ChatRowHeightCache.estimate(for: item, rowWidth: width, foldState: fs)
         }
-        let fs = item.turnId.map { foldState(for: $0) } ?? TurnFoldState()
-        return ChatRowHeightCache.estimate(for: item, rowWidth: width, foldState: fs)
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -1600,24 +2115,18 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
         let item = rows[indexPath.row]
         let reuseId = ChatCellReuseKind.identifier(for: item)
-        guard let cell = tableView.dequeueReusableCell(
-            withIdentifier: reuseId,
-            for: indexPath
-        ) as? ChatHostingTableViewCell else {
-            return UITableViewCell()
-        }
-        configureCell(cell, with: item)
+        let cell = tableView.dequeueReusableCell(withIdentifier: reuseId, for: indexPath)
+        configureAnyCell(cell, with: item)
         return cell
     }
 
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
         guard let chatCell = cell as? ChatHostingTableViewCell, indexPath.row < rows.count else { return }
-        let item = rows[indexPath.row]
-        if chatCell.isActiveGeneratingRow || (item.turnId != nil && item.turnId == editingTurnId) {
+        if chatCell.isActiveGeneratingRow {
             return
         }
         let heightToStore = chatCell.cachedMeasuredHeight ?? chatCell.bounds.height
-        if heightToStore > 16 {
+        if heightToStore > 4 {
             ChatRowHeightCache.shared.store(
                 heightToStore,
                 conversationId: conversationId,
@@ -1687,14 +2196,13 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             hasPendingDeferredHeightRefresh = false
             scheduleCellHeightPass(forceImmediate: false)
         }
-        scheduleIdlePremeasurePass()
     }
 
     // MARK: - 诊断报告生成
 
-    func buildDiagnosticsReport(selectedTurnId: String?) -> String {
+    func buildDiagnosticsReport() -> String {
         var lines: [String] = [
-            "OpenMCP 对话布局诊断报告 (UIKit 原生表格引擎)",
+            "OpenMCP 对话布局诊断报告 (UIKit 分段表格引擎)",
             "采集时间：\(ISO8601DateFormatter().string(from: Date()))",
             "总行数：\(rows.count)，可视区尺寸：\(String(format: "%.1f x %.1f", tableView.bounds.width, tableView.bounds.height))",
             "contentSize：\(String(format: "%.1f x %.1f", tableView.contentSize.width, tableView.contentSize.height))，contentOffset.y：\(String(format: "%.1f", tableView.contentOffset.y))",
@@ -1709,9 +2217,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         for ip in visiblePaths where ip.row < rows.count {
             let rect = tableView.rectForRow(at: ip)
             let item = rows[ip.row]
-            lines.append("[\(ip.row + 1)/\(rows.count)] \(item.id.prefix(16)) frame=(x=\(String(format: "%.1f", rect.minX)), y=\(String(format: "%.1f", rect.minY)), w=\(String(format: "%.1f", rect.width)), h=\(String(format: "%.1f", rect.height)))")
+            lines.append("[\(ip.row + 1)/\(rows.count)] \(item.id.prefix(20)) frame=(x=\(String(format: "%.1f", rect.minX)), y=\(String(format: "%.1f", rect.minY)), w=\(String(format: "%.1f", rect.width)), h=\(String(format: "%.1f", rect.height)))")
             if let prev = prevRect {
-                lines.append("  与上一行物理间距：\(String(format: "%.1f", rect.minY - prev.maxY)) pt (含上下各 6pt 边距共 12pt)")
+                lines.append("  与上一行物理间距：\(String(format: "%.1f", rect.minY - prev.maxY)) pt")
             }
             prevRect = rect
         }

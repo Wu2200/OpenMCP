@@ -100,34 +100,6 @@ private struct ScrollToBottomFloatingButton: View {
     }
 }
 
-private struct LocateSelectedMenuButton: View {
-    let theme: AppThemePalette
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                Image(systemName: "scope")
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text("定位")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(theme.accent)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(theme.cardBackground)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(theme.accent.opacity(0.45), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(theme.isDark ? 0.28 : 0.08), radius: 5, x: 0, y: 2)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 @MainActor
 private final class ChatWorkspaceObserver: ObservableObject {
     @Published private(set) var settings: OpenAISettings
@@ -172,7 +144,6 @@ struct ChatDetailView: View {
     @State private var showingCameraPicker: Bool = false
     @State private var showingDocumentPicker: Bool = false
     @State private var previewingAttachment: ChatAttachment? = nil
-    @State private var selectedTurnId: String? = nil
     @State private var editingTurnId: String? = nil
     @State private var pendingDeleteTurn: MessageDisplayTurn? = nil
     @State private var showingClearConversationAlert: Bool = false
@@ -180,9 +151,6 @@ struct ChatDetailView: View {
     @State private var layoutInspectorReport: String = ""
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
-    @State private var scrollToSelectedMenuTrigger: Int = 0
-    @State private var lastSelectToggleTurnId: String? = nil
-    @State private var lastSelectToggleTime: CFTimeInterval = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
     @FocusState private var isInputFocused: Bool
 
@@ -217,7 +185,6 @@ struct ChatDetailView: View {
 
     private var displayTurns: [MessageDisplayTurn] {
         let rawTurns = turnProjection.turns
-        // 非生成状态下若最后一条也是残留的空占位，过滤掉避免空卡片
         if !coordinator.isGenerating, let last = rawTurns.last, last.isCompletelyEmptyAssistantTurn {
             return Array(rawTurns.dropLast())
         }
@@ -225,49 +192,15 @@ struct ChatDetailView: View {
     }
 
     private var tableRowItems: [ChatListRowItem] {
-        let turns = displayTurns
-        var items: [ChatListRowItem] = []
-        items.reserveCapacity(turns.count + 2)
-
-        let modelName = effectiveSettings.modelName
-        let globalGenerating = coordinator.isGenerating
-
-        for (index, turn) in turns.enumerated() {
-            let isLastAssistant = (index == turns.count - 1 && turn.role == .assistant)
-            let activeGenerating = globalGenerating && isLastAssistant
-
-            items.append(
-                .turn(
-                    turn: turn,
-                    isActiveGenerating: activeGenerating,
-                    isSelected: selectedTurnId == turn.id,
-                    isGeneratingGlobal: globalGenerating,
-                    statusText: activeGenerating ? coordinator.statusText : "",
-                    thinkingStartTime: activeGenerating ? coordinator.thinkingStartTime : nil,
-                    modelName: modelName
-                )
-            )
-        }
-
-        if globalGenerating && turns.last?.role != .assistant {
-            items.append(
-                .generatingStatus(
-                    statusText: coordinator.statusText,
-                    startDate: coordinator.thinkingStartTime ?? Date()
-                )
-            )
-        }
-
-        if let err = coordinator.errorMessage {
-            items.append(
-                .errorBanner(
-                    message: err,
-                    canRetry: !turns.isEmpty
-                )
-            )
-        }
-
-        return items
+        ChatListRowBuilder.build(
+            turns: displayTurns,
+            theme: theme,
+            isGenerating: coordinator.isGenerating,
+            editingTurnId: editingTurnId,
+            statusText: coordinator.statusText,
+            thinkingStartTime: coordinator.thinkingStartTime,
+            errorMessage: coordinator.errorMessage
+        )
     }
 
     private var activeToolCount: Int {
@@ -318,9 +251,7 @@ struct ChatDetailView: View {
                                 isGenerating: coordinator.isGenerating,
                                 autoFollowOutput: scrollFollowState.isAutoFollowing,
                                 editingTurnId: editingTurnId,
-                                selectedTurnId: selectedTurnId,
                                 scrollToBottomTrigger: scrollToBottomTrigger,
-                                scrollToSelectedMenuTrigger: scrollToSelectedMenuTrigger,
                                 streamingState: coordinator.streamingState,
                                 inspectorBridge: inspectorBridge,
                                 onAutoFollowChanged: { newFollow in
@@ -331,30 +262,17 @@ struct ChatDetailView: View {
                                 onUserScrollingChanged: { scrolling in
                                     coordinator.streamingState.setUserScrolling(scrolling)
                                 },
-                                onSelectToggle: { turn in
-                                    let now = CACurrentMediaTime()
-                                    if lastSelectToggleTurnId == turn.id && (now - lastSelectToggleTime) < 0.08 {
-                                        return
-                                    }
-                                    lastSelectToggleTurnId = turn.id
-                                    lastSelectToggleTime = now
+                                onEditBegin: { turn in
                                     if isInputFocused {
                                         dismissKeyboard()
                                     }
-                                    selectedTurnId = (selectedTurnId == turn.id) ? nil : turn.id
-                                },
-                                onEditBegin: { turn in
                                     editingTurnId = turn.id
                                 },
                                 onEditEnd: { _ in
                                     editingTurnId = nil
                                 },
-                                onDismissSelection: {
-                                    handleBackgroundTap()
-                                },
                                 onEditSave: { turn, newContent in
                                     dismissKeyboard()
-                                    selectedTurnId = nil
                                     editingTurnId = nil
                                     storage.updateMessageContent(
                                         conversationId: conversationId,
@@ -364,7 +282,6 @@ struct ChatDetailView: View {
                                 },
                                 onEditAndResend: { turn, newContent in
                                     dismissKeyboard()
-                                    selectedTurnId = nil
                                     editingTurnId = nil
                                     requestScrollToBottom()
                                     coordinator.startRetryFromMessage(
@@ -377,7 +294,6 @@ struct ChatDetailView: View {
                                 },
                                 onRetryTurn: { turn in
                                     dismissKeyboard()
-                                    selectedTurnId = nil
                                     requestScrollToBottom()
                                     coordinator.startRetryFromMessage(
                                         conversationId: conversationId,
@@ -420,21 +336,13 @@ struct ChatDetailView: View {
                         .allowsHitTesting(false)
 
                         if !turns.isEmpty {
-                            VStack(alignment: .trailing, spacing: 8) {
-                                if selectedTurnId != nil {
-                                    LocateSelectedMenuButton(theme: theme) {
-                                        scrollToSelectedMenuTrigger &+= 1
-                                    }
+                            ScrollToBottomFloatingButton(
+                                followState: scrollFollowState,
+                                theme: theme,
+                                action: {
+                                    requestScrollToBottom()
                                 }
-
-                                ScrollToBottomFloatingButton(
-                                    followState: scrollFollowState,
-                                    theme: theme,
-                                    action: {
-                                        requestScrollToBottom()
-                                    }
-                                )
-                            }
+                            )
                             .padding(.trailing, 14)
                             .padding(.bottom, 8)
                         }
@@ -474,8 +382,7 @@ struct ChatDetailView: View {
                     Menu {
                         Button {
                             layoutInspectorReport = inspectorBridge.makeReport(
-                                conversationTitle: turnProjection.conversationTitle,
-                                selectedTurnId: selectedTurnId
+                                conversationTitle: turnProjection.conversationTitle
                             )
                             showingLayoutInspector = true
                         } label: {
@@ -557,9 +464,6 @@ struct ChatDetailView: View {
             }
             Button("删除", role: .destructive) {
                 if let turn = pendingDeleteTurn {
-                    if selectedTurnId == turn.id {
-                        selectedTurnId = nil
-                    }
                     storage.deleteMessageTurn(
                         conversationId: conversationId,
                         messageIds: turn.underlyingMessageIds
@@ -573,7 +477,7 @@ struct ChatDetailView: View {
         .alert("确认清空当前对话？", isPresented: $showingClearConversationAlert) {
             Button("取消", role: .cancel) {}
             Button("清空消息", role: .destructive) {
-                selectedTurnId = nil
+                editingTurnId = nil
                 if coordinator.isGenerating {
                     coordinator.stopGeneration()
                 }
@@ -690,9 +594,6 @@ struct ChatDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        if selectedTurnId != nil {
-                            selectedTurnId = nil
-                        }
                         isInputFocused = true
                     }
                     .onChange(of: inputText) { newValue in
@@ -1039,9 +940,6 @@ struct ChatDetailView: View {
         if isInputFocused {
             dismissKeyboard()
         }
-        if selectedTurnId != nil && editingTurnId == nil {
-            selectedTurnId = nil
-        }
     }
 
     private func dismissKeyboard() {
@@ -1055,7 +953,6 @@ struct ChatDetailView: View {
         guard !prompt.isEmpty || !attachmentsToSend.isEmpty else { return }
         inputText = ""
         pendingAttachments = []
-        selectedTurnId = nil
         requestScrollToBottom()
         dismissKeyboard()
         coordinator.startSendMessage(
@@ -1068,7 +965,6 @@ struct ChatDetailView: View {
     }
 
     private func sendSpecificPrompt(_ prompt: String) {
-        selectedTurnId = nil
         requestScrollToBottom()
         dismissKeyboard()
         coordinator.startSendMessage(

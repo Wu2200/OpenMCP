@@ -1,172 +1,113 @@
 import SwiftUI
 import UIKit
 
-private struct ReasoningElapsedBadge: View {
-    let startDate: Date
+struct TurnActionButtonsView: View, Equatable {
+    let turnId: String
+    let copyText: String
     let theme: AppThemePalette
+    let isGenerating: Bool
+    let onRetry: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
 
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.15)) { context in
-            let elapsed = max(0, context.date.timeIntervalSince(startDate))
-            Text(ThinkingStatusView.formatElapsed(elapsed))
-                .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
-                .foregroundColor(theme.secondaryText)
-        }
-    }
-}
+    @State private var isCopied: Bool = false
 
-struct ReasoningFoldCardView: View, Equatable {
-    let reasoningText: String
-    let isStreamingReasoning: Bool
-    let startDate: Date
-    let theme: AppThemePalette
-    var width: CGFloat
-    var isExpanded: Bool = false
-    var onToggleExpanded: () -> Void = {}
-
-    static func == (lhs: ReasoningFoldCardView, rhs: ReasoningFoldCardView) -> Bool {
-        lhs.reasoningText == rhs.reasoningText &&
-        lhs.isStreamingReasoning == rhs.isStreamingReasoning &&
-        lhs.startDate == rhs.startDate &&
+    static func == (lhs: TurnActionButtonsView, rhs: TurnActionButtonsView) -> Bool {
+        lhs.turnId == rhs.turnId &&
+        lhs.copyText == rhs.copyText &&
         lhs.theme == rhs.theme &&
-        lhs.width == rhs.width &&
-        lhs.isExpanded == rhs.isExpanded
+        lhs.isGenerating == rhs.isGenerating
     }
 
-    private var previewLine: String {
-        let tail = reasoningText.suffix(240)
-        var idx = tail.endIndex
-        var lineEnd = tail.endIndex
-        var foundNonWhitespace = false
-
-        while idx > tail.startIndex {
-            let prev = tail.index(before: idx)
-            let ch = tail[prev]
-            if ch == "\n" || ch == "\r" {
-                if foundNonWhitespace {
-                    return tail[idx..<lineEnd].trimmingCharacters(in: .whitespaces)
-                }
-                lineEnd = prev
-            } else if !ch.isWhitespace {
-                foundNonWhitespace = true
-            }
-            idx = prev
-        }
-        if foundNonWhitespace {
-            return tail[tail.startIndex..<lineEnd].trimmingCharacters(in: .whitespaces)
-        }
-        let fallback = reasoningText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return fallback.isEmpty ? "正在深度思考..." : fallback
+    private var hasCopyTarget: Bool {
+        !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: onToggleExpanded) {
-                HStack(spacing: 7) {
-                    Image(systemName: "brain.head.profile")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(theme.accent)
+        HStack(spacing: 6) {
+            actionIconButton(
+                systemName: "arrow.clockwise",
+                accessibilityLabel: "重试",
+                tint: isGenerating ? theme.mutedText : theme.secondaryText,
+                isDisabled: isGenerating,
+                action: onRetry
+            )
 
-                    if isStreamingReasoning {
-                        HStack(spacing: 5) {
-                            Text("深度思考中")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(theme.primaryText)
-                            ReasoningElapsedBadge(startDate: startDate, theme: theme)
-                        }
-                    } else {
-                        Text("已深度思考")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(theme.secondaryText)
+            actionIconButton(
+                systemName: "pencil",
+                accessibilityLabel: "编辑",
+                tint: isGenerating ? theme.mutedText : theme.secondaryText,
+                isDisabled: isGenerating,
+                action: onEdit
+            )
+
+            if hasCopyTarget {
+                actionIconButton(
+                    systemName: isCopied ? "checkmark" : "doc.on.doc",
+                    accessibilityLabel: isCopied ? "已复制" : "复制",
+                    tint: isCopied ? theme.accent : theme.secondaryText,
+                    isDisabled: false
+                ) {
+                    UIPasteboard.general.string = copyText
+                    isCopied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        isCopied = false
                     }
-
-                    if !isExpanded {
-                        Text(previewLine)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(theme.mutedText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(theme.mutedText)
                 }
-                .frame(minHeight: 20)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
 
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 0) {
-                    Rectangle()
-                        .fill(theme.border.opacity(0.75))
-                        .frame(height: 1)
-
-                    let displayReasoning = reasoningText.count > 12000
-                        ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
-                        : reasoningText
-                    let maxWindowHeight = min(250, max(150, UIScreen.main.bounds.height * 0.3))
-                    let attr = MarkdownRenderCache.shared.nsPlainText(
-                        displayReasoning,
-                        fontSize: 12.5,
-                        weight: .regular,
-                        lineSpacing: 3,
-                        color: UIColor(theme.secondaryText)
-                    )
-                    let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
-
-                    ScrollView(.vertical, showsIndicators: true) {
-                        SelectableRichTextView(
-                            attributedText: attr,
-                            renderKey: renderKey,
-                            accentColor: theme.accent,
-                            wrapsLines: true
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                    }
-                    .frame(height: maxWindowHeight)
-                }
-                .transition(.identity)
-            }
+            actionIconButton(
+                systemName: "trash",
+                accessibilityLabel: "删除",
+                tint: isGenerating ? theme.mutedText : Color.red.opacity(0.78),
+                isDisabled: isGenerating,
+                action: onDelete
+            )
         }
-        .frame(width: width, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(theme.elevatedBackground.opacity(0.65))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(theme.border, lineWidth: 1)
-        )
-        .animation(nil, value: isExpanded)
+        .onChange(of: turnId) { _ in
+            isCopied = false
+        }
         .transaction { transaction in
             transaction.animation = nil
         }
     }
+
+    @ViewBuilder
+    private func actionIconButton(
+        systemName: String,
+        accessibilityLabel: String,
+        tint: Color,
+        isDisabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(tint)
+                .frame(width: 28, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.elevatedBackground.opacity(0.55))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityLabel(accessibilityLabel)
+    }
 }
 
-private struct ActiveStreamingAssistantCardView: View {
+struct ActiveStreamingAssistantView: View {
     let turn: MessageDisplayTurn
     let theme: AppThemePalette
     let availableWidth: CGFloat
     let innerContentWidth: CGFloat
     let statusText: String
     let thinkingStartTime: Date?
-    let isSelected: Bool
     let foldState: TurnFoldState
-    let onSelectToggle: (() -> Void)?
-    let onDismissSelection: (() -> Void)?
-    let onToggleReasoning: (() -> Void)?
-    let onToggleToolGroup: (() -> Void)?
-    let onToggleShowAllTools: (() -> Void)?
-    let onToggleToolCall: ((Int) -> Void)?
+    let onToggleProcess: () -> Void
+    let onToggleShowAllTools: () -> Void
+    let onToggleToolCall: (Int) -> Void
     @ObservedObject var streamingState: StreamingTurnState
 
     private func mergedContent(activeId: String?, liveText: String) -> String {
@@ -223,7 +164,8 @@ private struct ActiveStreamingAssistantCardView: View {
         let currentReasoning = mergedReasoning(activeId: activeId, liveReasoning: streamingState.displayedReasoning)
         let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedReasoning = currentReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isPureThinking = trimmedText.isEmpty && trimmedReasoning.isEmpty && turn.toolCalls.isEmpty
+        let hasProcess = !turn.toolCalls.isEmpty || !trimmedReasoning.isEmpty
+        let isPureThinking = trimmedText.isEmpty && !hasProcess
         let isCurrentlyStreamingReasoning = streamingState.isStreamingReasoning || (trimmedText.isEmpty && !trimmedReasoning.isEmpty)
 
         if isPureThinking {
@@ -236,52 +178,26 @@ private struct ActiveStreamingAssistantCardView: View {
                 )
                 .padding(.horizontal, 4)
                 .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(isSelected ? theme.cardBackground.opacity(0.45) : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 1)
-                )
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onSelectToggle?()
-                }
 
                 Spacer(minLength: 16)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onDismissSelection?()
-                    }
             }
             .frame(width: availableWidth, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if !turn.toolCalls.isEmpty {
-                    ToolCallSummaryGroupView(
+                if hasProcess {
+                    AssistantProcessFoldView(
                         toolCalls: turn.toolCalls,
-                        theme: theme,
-                        isGroupExpanded: foldState.isToolGroupExpanded,
-                        isShowingAllCalls: foldState.isShowingAllToolCalls,
-                        expandedCallIndices: foldState.expandedToolCallIndices,
-                        onToggleGroup: { onToggleToolGroup?() },
-                        onToggleShowAll: { onToggleShowAllTools?() },
-                        onToggleCall: { idx in onToggleToolCall?(idx) }
-                    )
-                    .equatable()
-                    .frame(width: innerContentWidth, alignment: .leading)
-                }
-
-                if !trimmedReasoning.isEmpty {
-                    ReasoningFoldCardView(
                         reasoningText: currentReasoning,
                         isStreamingReasoning: isCurrentlyStreamingReasoning,
                         startDate: thinkingStartTime ?? turn.createdAt,
                         theme: theme,
                         width: innerContentWidth,
-                        isExpanded: foldState.isReasoningExpanded,
-                        onToggleExpanded: { onToggleReasoning?() }
+                        isExpanded: foldState.isProcessExpanded,
+                        isShowingAllCalls: foldState.isShowingAllToolCalls,
+                        expandedCallIndices: foldState.expandedToolCallIndices,
+                        onToggleExpanded: onToggleProcess,
+                        onToggleShowAll: onToggleShowAllTools,
+                        onToggleCall: onToggleToolCall
                     )
                     .equatable()
                 }
@@ -310,23 +226,11 @@ private struct ActiveStreamingAssistantCardView: View {
             .padding(.horizontal, 4)
             .padding(.vertical, 4)
             .frame(width: availableWidth, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? theme.cardBackground.opacity(0.45) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onSelectToggle?()
-            }
         }
     }
 }
 
-private struct TurnEditEditorView: View {
+struct TurnEditEditorView: View {
     let initialText: String
     let allowResend: Bool
     let theme: AppThemePalette
@@ -441,71 +345,30 @@ private struct TurnEditEditorView: View {
     }
 }
 
-struct MessageBubbleView: View {
+struct UserMessageRowView: View {
     let turn: MessageDisplayTurn
     let theme: AppThemePalette
-    var availableWidth: CGFloat = UIScreen.main.bounds.width - 20
-    var modelName: String = "Assistant"
-    var isGenerating: Bool = false
-    var isActiveGeneratingTurn: Bool = false
-    var statusText: String = ""
-    var thinkingStartTime: Date? = nil
-    var streamingState: StreamingTurnState
-    var isSelected: Bool = false
-    var foldState: TurnFoldState = TurnFoldState()
-    var onSelectToggle: (() -> Void)? = nil
-    var onEditBegin: (() -> Void)? = nil
-    var onEditEnd: (() -> Void)? = nil
-    var onDismissSelection: (() -> Void)? = nil
-    var onEditSave: ((String) -> Void)? = nil
-    var onEditAndResend: ((String) -> Void)? = nil
-    var onRetry: (() -> Void)? = nil
-    var onDelete: (() -> Void)? = nil
-    var onToggleReasoning: (() -> Void)? = nil
-    var onToggleToolGroup: (() -> Void)? = nil
-    var onToggleShowAllTools: (() -> Void)? = nil
-    var onToggleToolCall: ((Int) -> Void)? = nil
+    let availableWidth: CGFloat
+    let isEditing: Bool
+    let isGenerating: Bool
+    let onEditBegin: () -> Void
+    let onEditEnd: () -> Void
+    let onEditSave: (String) -> Void
+    let onEditAndResend: (String) -> Void
+    let onRetry: () -> Void
+    let onDelete: () -> Void
 
-    @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
     @Environment(\.chatAttachmentPreviewer) private var previewAttachment
-    @State private var isCopied: Bool = false
-    @State private var isEditing: Bool = false
 
     private var userBubbleMaxWidth: CGFloat {
         min(availableWidth - 40, max(220, availableWidth * 0.84))
     }
 
-    private var assistantContentWidth: CGFloat {
-        max(220, availableWidth - 8)
-    }
-
     private var editableRawText: String {
-        if !turn.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return turn.content
-        }
-        if let longAtt = turn.attachments.first(where: { $0.kind == .longText }),
-           let text = longAtt.textContent {
-            return text
-        }
-        return turn.content
+        MessageBubbleView.editableRawText(for: turn)
     }
 
     var body: some View {
-        Group {
-            if turn.role == .user {
-                userTurnView
-            } else {
-                assistantTurnView
-            }
-        }
-        .frame(width: availableWidth)
-        .onChange(of: turn.id) { _ in
-            isCopied = false
-            isEditing = false
-        }
-    }
-
-    private var userTurnView: some View {
         let imageAtts = turn.attachments.filter { $0.kind == .image }
         let fileAtts = turn.attachments.filter { $0.kind != .image }
         let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -513,45 +376,27 @@ struct MessageBubbleView: View {
             ? ChatAttachment.makeLongTextAttachment(from: trimmed)
             : nil
 
-        return HStack(alignment: .top, spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
             Spacer(minLength: 40)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onDismissSelection?()
-                }
 
             if isEditing {
                 TurnEditEditorView(
                     initialText: editableRawText,
                     allowResend: true,
                     theme: theme,
-                    onCancel: {
-                        isEditing = false
-                        onEditEnd?()
-                    },
-                    onSave: { newText in
-                        isEditing = false
-                        onEditEnd?()
-                        onEditSave?(newText)
-                    },
-                    onSaveAndResend: { newText in
-                        isEditing = false
-                        onEditEnd?()
-                        onEditAndResend?(newText)
-                    }
+                    onCancel: onEditEnd,
+                    onSave: onEditSave,
+                    onSaveAndResend: onEditAndResend
                 )
                 .frame(width: userBubbleMaxWidth)
-                .transition(.identity)
             } else {
                 VStack(alignment: .trailing, spacing: 6) {
                     if !imageAtts.isEmpty {
                         AttachmentImageGridView(
                             attachments: imageAtts,
                             theme: theme,
-                            isSelected: isSelected,
-                            onCardTap: {
-                                onSelectToggle?()
-                            },
+                            isSelected: false,
+                            onCardTap: {},
                             onSelectImage: { img in
                                 previewAttachment(img)
                             }
@@ -562,9 +407,9 @@ struct MessageBubbleView: View {
                         AttachmentFileCardView(
                             attachment: fileAtt,
                             theme: theme,
-                            isSelected: isSelected,
+                            isSelected: false,
                             onCardTap: {
-                                onSelectToggle?()
+                                previewAttachment(fileAtt)
                             },
                             onPreviewTap: {
                                 previewAttachment(fileAtt)
@@ -576,9 +421,9 @@ struct MessageBubbleView: View {
                         AttachmentFileCardView(
                             attachment: packaged,
                             theme: theme,
-                            isSelected: isSelected,
+                            isSelected: false,
                             onCardTap: {
-                                onSelectToggle?()
+                                previewAttachment(packaged)
                             },
                             onPreviewTap: {
                                 previewAttachment(packaged)
@@ -598,10 +443,7 @@ struct MessageBubbleView: View {
                             renderKey: userKey,
                             accentColor: theme.accent,
                             wrapsLines: true,
-                            maxLayoutWidth: max(80, userBubbleMaxWidth - 24),
-                            onTapBackground: {
-                                onSelectToggle?()
-                            }
+                            maxLayoutWidth: max(80, userBubbleMaxWidth - 24)
                         )
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
@@ -611,255 +453,38 @@ struct MessageBubbleView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .stroke(isSelected ? theme.accent.opacity(0.55) : theme.accent.opacity(0.18), lineWidth: 1)
+                                .stroke(theme.accent.opacity(0.18), lineWidth: 1)
                         )
-                        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                        .onTapGesture {
-                            onSelectToggle?()
-                        }
                     }
 
-                    if isSelected {
-                        floatingActionPill
-                            .transition(.identity)
-                    }
+                    TurnActionButtonsView(
+                        turnId: turn.id,
+                        copyText: editableRawText,
+                        theme: theme,
+                        isGenerating: isGenerating,
+                        onRetry: onRetry,
+                        onEdit: onEditBegin,
+                        onDelete: onDelete
+                    )
+                    .equatable()
                 }
                 .frame(maxWidth: userBubbleMaxWidth, alignment: .trailing)
-                .animation(nil, value: isSelected)
             }
         }
         .frame(width: availableWidth, alignment: .trailing)
-        .animation(nil, value: isEditing)
     }
+}
 
-    private var assistantTurnView: some View {
-        let innerContentWidth = assistantContentWidth
-        let staticText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let staticReasoning = turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return VStack(alignment: .leading, spacing: 6) {
-            if isEditing {
-                TurnEditEditorView(
-                    initialText: editableRawText,
-                    allowResend: false,
-                    theme: theme,
-                    onCancel: {
-                        isEditing = false
-                        onEditEnd?()
-                    },
-                    onSave: { newText in
-                        isEditing = false
-                        onEditEnd?()
-                        onEditSave?(newText)
-                    },
-                    onSaveAndResend: { _ in }
-                )
-                .frame(width: availableWidth)
-                .transition(.identity)
-            } else {
-                if isActiveGeneratingTurn {
-                    ActiveStreamingAssistantCardView(
-                        turn: turn,
-                        theme: theme,
-                        availableWidth: availableWidth,
-                        innerContentWidth: innerContentWidth,
-                        statusText: statusText,
-                        thinkingStartTime: thinkingStartTime,
-                        isSelected: isSelected,
-                        foldState: foldState,
-                        onSelectToggle: onSelectToggle,
-                        onDismissSelection: onDismissSelection,
-                        onToggleReasoning: onToggleReasoning,
-                        onToggleToolGroup: onToggleToolGroup,
-                        onToggleShowAllTools: onToggleShowAllTools,
-                        onToggleToolCall: onToggleToolCall,
-                        streamingState: streamingState
-                    )
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if !turn.toolCalls.isEmpty {
-                            ToolCallSummaryGroupView(
-                                toolCalls: turn.toolCalls,
-                                theme: theme,
-                                isGroupExpanded: foldState.isToolGroupExpanded,
-                                isShowingAllCalls: foldState.isShowingAllToolCalls,
-                                expandedCallIndices: foldState.expandedToolCallIndices,
-                                onToggleGroup: { onToggleToolGroup?() },
-                                onToggleShowAll: { onToggleShowAllTools?() },
-                                onToggleCall: { idx in onToggleToolCall?(idx) }
-                            )
-                            .equatable()
-                            .frame(width: innerContentWidth, alignment: .leading)
-                        }
-
-                        if !staticReasoning.isEmpty {
-                            ReasoningFoldCardView(
-                                reasoningText: turn.reasoningContent,
-                                isStreamingReasoning: false,
-                                startDate: turn.createdAt,
-                                theme: theme,
-                                width: innerContentWidth,
-                                isExpanded: foldState.isReasoningExpanded,
-                                onToggleExpanded: { onToggleReasoning?() }
-                            )
-                            .equatable()
-                        }
-
-                        if !staticText.isEmpty {
-                            MarkdownDocumentView(
-                                content: turn.content,
-                                theme: theme,
-                                contentWidth: innerContentWidth,
-                                isStreaming: false
-                            )
-                            .frame(width: innerContentWidth, alignment: .leading)
-                            .environment(\.chatTextTapAction, onSelectToggle)
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 4)
-                    .frame(width: availableWidth, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isSelected ? theme.cardBackground.opacity(0.45) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 1)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onSelectToggle?()
-                    }
-                }
-
-                if isSelected {
-                    floatingActionPill
-                        .transition(.identity)
-                }
-            }
+enum MessageBubbleView {
+    static func editableRawText(for turn: MessageDisplayTurn) -> String {
+        if !turn.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return turn.content
         }
-        .frame(width: availableWidth, alignment: .leading)
-        .animation(nil, value: isSelected)
-        .animation(nil, value: isEditing)
-    }
-
-    private var floatingActionPill: some View {
-        let copyTarget = editableRawText
-
-        return HStack(spacing: 2) {
-            Button {
-                guard !isGenerating else { return }
-                onRetry?()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("重试")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundColor(isGenerating ? theme.mutedText : theme.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isGenerating)
-
-            Rectangle()
-                .fill(theme.border)
-                .frame(width: 1, height: 12)
-
-            Button {
-                guard !isGenerating else { return }
-                isEditing = true
-                invalidateCellLayout()
-                onEditBegin?()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("编辑")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundColor(isGenerating ? theme.mutedText : theme.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isGenerating)
-
-            if !copyTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Rectangle()
-                    .fill(theme.border)
-                    .frame(width: 1, height: 12)
-
-                Button {
-                    UIPasteboard.general.string = copyTarget
-                    withAnimation { isCopied = true }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        withAnimation { isCopied = false }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(isCopied ? "已复制" : "复制")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundColor(isCopied ? theme.accent : theme.secondaryText)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            Rectangle()
-                .fill(theme.border)
-                .frame(width: 1, height: 12)
-
-            Button {
-                guard !isGenerating else { return }
-                onDelete?()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("删除")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundColor(isGenerating ? theme.mutedText : Color.red)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isGenerating)
+        if let longAtt = turn.attachments.first(where: { $0.kind == .longText }),
+           let text = longAtt.textContent {
+            return text
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .fixedSize()
-        .background(theme.cardBackground)
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(theme.border, lineWidth: 1)
-        )
-        .compositingGroup()
-        .shadow(color: Color.black.opacity(theme.isDark ? 0.22 : 0.05), radius: 5, x: 0, y: 2)
-        .transaction { transaction in
-            transaction.animation = nil
-        }
+        return turn.content
     }
 }
 
@@ -1012,9 +637,9 @@ struct CodeBlockCard: View {
 
                     Button {
                         UIPasteboard.general.string = code
-                        withAnimation { copied = true }
+                        copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            withAnimation { copied = false }
+                            copied = false
                         }
                     } label: {
                         HStack(spacing: 2.5) {

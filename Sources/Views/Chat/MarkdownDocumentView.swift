@@ -5,19 +5,10 @@ private struct ChatAttachmentPreviewerKey: EnvironmentKey {
     static let defaultValue: (ChatAttachment) -> Void = { _ in }
 }
 
-private struct ChatTextTapActionKey: EnvironmentKey {
-    static let defaultValue: (() -> Void)? = nil
-}
-
 extension EnvironmentValues {
     var chatAttachmentPreviewer: (ChatAttachment) -> Void {
         get { self[ChatAttachmentPreviewerKey.self] }
         set { self[ChatAttachmentPreviewerKey.self] = newValue }
-    }
-
-    var chatTextTapAction: (() -> Void)? {
-        get { self[ChatTextTapActionKey.self] }
-        set { self[ChatTextTapActionKey.self] = newValue }
     }
 }
 
@@ -68,21 +59,64 @@ struct MarkdownListItem: Identifiable, Equatable {
     var text: String
 }
 
+struct CachedNSAttributedText: Equatable {
+    let key: String
+    let sourceText: String
+    let attr: NSAttributedString
+
+    static func == (lhs: CachedNSAttributedText, rhs: CachedNSAttributedText) -> Bool {
+        lhs.key == rhs.key && lhs.sourceText == rhs.sourceText
+    }
+}
+
 enum MarkdownDisplaySegment: Identifiable {
-    case prose(id: Int, key: String, attr: NSAttributedString)
-    case blockquote(id: Int, key: String, attr: NSAttributedString)
+    case prose(id: Int, text: CachedNSAttributedText)
+    case blockquote(id: Int, text: CachedNSAttributedText)
     case codeBlock(id: Int, language: String, code: String)
     case table(id: Int, headers: [String], alignments: [HorizontalAlignment], rows: [[String]])
     case divider(id: Int)
 
     var id: Int {
         switch self {
-        case .prose(let id, _, _): return id
-        case .blockquote(let id, _, _): return id
+        case .prose(let id, _): return id
+        case .blockquote(let id, _): return id
         case .codeBlock(let id, _, _): return id
         case .table(let id, _, _, _): return id
         case .divider(let id): return id
         }
+    }
+}
+
+@MainActor
+final class MarkdownTextMeasurer {
+    static let shared = MarkdownTextMeasurer()
+
+    private let scratchTextView: SelectableUITextView
+    private let heightCache = NSCache<NSString, NSNumber>()
+
+    private init() {
+        let tv = SelectableUITextView(usingTextLayoutManager: false)
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = false
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        tv.textContainer.widthTracksTextView = true
+        scratchTextView = tv
+        heightCache.countLimit = 4_000
+    }
+
+    func height(for attr: NSAttributedString, renderKey: String, width: CGFloat) -> CGFloat {
+        let w = max(40, floor(width))
+        let cacheKey = "\(renderKey)|\(Int(w))" as NSString
+        if let cached = heightCache.object(forKey: cacheKey) {
+            return CGFloat(cached.doubleValue)
+        }
+        scratchTextView.attributedText = attr
+        let fitted = scratchTextView.sizeThatFits(CGSize(width: w, height: CGFloat.greatestFiniteMagnitude))
+        let h = max(1, ceil(fitted.height))
+        heightCache.setObject(NSNumber(value: Double(h)), forKey: cacheKey)
+        return h
     }
 }
 
@@ -198,8 +232,9 @@ final class MarkdownRenderCache {
             guard !proseBuffer.isEmpty else { return }
             let firstId = proseBuffer[0].id
             let combined = buildProseAttributedString(from: proseBuffer, theme: theme)
-            let segKey = "prose|\(theme.backgroundHex)|\(theme.accentHex)|\(firstId)|\(combined.length)|\(combined.string.hashValue)"
-            result.append(.prose(id: firstId, key: segKey, attr: combined))
+            let rawText = combined.string
+            let segKey = "prose|\(theme.backgroundHex)|\(theme.accentHex)|\(firstId)|\(combined.length)|\(rawText.hashValue)"
+            result.append(.prose(id: firstId, text: CachedNSAttributedText(key: segKey, sourceText: rawText, attr: combined)))
             proseBuffer.removeAll(keepingCapacity: true)
         }
 
@@ -223,7 +258,7 @@ final class MarkdownRenderCache {
                     alignment: .natural
                 )
                 let segKey = "bq|\(theme.backgroundHex)|\(theme.accentHex)|\(id)|\(attr.length)|\(text.hashValue)"
-                result.append(.blockquote(id: id, key: segKey, attr: attr))
+                result.append(.blockquote(id: id, text: CachedNSAttributedText(key: segKey, sourceText: text, attr: attr)))
             case .codeBlock(let id, let language, let code):
                 flushProse()
                 result.append(.codeBlock(id: id, language: language, code: code))
@@ -658,7 +693,6 @@ struct SelectableRichTextView: UIViewRepresentable {
     let accentColor: Color
     var wrapsLines: Bool = true
     var maxLayoutWidth: CGFloat? = nil
-    var onTapBackground: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -687,21 +721,12 @@ struct SelectableRichTextView: UIViewRepresentable {
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.required, for: .vertical)
 
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        tap.numberOfTapsRequired = 1
-        tap.cancelsTouchesInView = true
-        tap.delegate = context.coordinator
-        tv.addGestureRecognizer(tap)
-
-        context.coordinator.textView = tv
-        context.coordinator.onTapBackground = onTapBackground
         context.coordinator.lastRenderKey = renderKey
         tv.attributedText = attributedText
         return tv
     }
 
     func updateUIView(_ uiView: SelectableUITextView, context: Context) {
-        context.coordinator.onTapBackground = onTapBackground
         uiView.tintColor = UIColor(accentColor)
         uiView.linkTextAttributes = [
             .foregroundColor: UIColor(accentColor),
@@ -731,53 +756,17 @@ struct SelectableRichTextView: UIViewRepresentable {
             if ceil(natural.width) <= boundedProposal {
                 return CGSize(width: max(1, ceil(natural.width)), height: max(1, ceil(natural.height)))
             }
-            let wrapped = uiView.sizeThatFits(CGSize(width: boundedProposal, height: CGFloat.greatestFiniteMagnitude))
-            return CGSize(width: boundedProposal, height: max(1, ceil(wrapped.height)))
+            let wrappedHeight = MarkdownTextMeasurer.shared.height(for: attributedText, renderKey: renderKey, width: boundedProposal)
+            return CGSize(width: boundedProposal, height: wrappedHeight)
         }
         let targetWidth = proposal.width ?? uiView.bounds.width
         guard targetWidth > 1 && targetWidth.isFinite else { return nil }
-        let fitted = uiView.sizeThatFits(CGSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude))
-        return CGSize(width: targetWidth, height: max(1, ceil(fitted.height)))
+        let measured = MarkdownTextMeasurer.shared.height(for: attributedText, renderKey: renderKey, width: targetWidth)
+        return CGSize(width: targetWidth, height: measured)
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate {
         var lastRenderKey: String = ""
-        var onTapBackground: (() -> Void)?
-        weak var textView: SelectableUITextView?
-
-        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let tv = textView else { return }
-            if tv.selectedRange.length > 0 {
-                tv.selectedTextRange = nil
-                return
-            }
-            onTapBackground?()
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard let tv = textView else { return false }
-            if tv.selectedRange.length > 0 {
-                return true
-            }
-            guard onTapBackground != nil else { return false }
-            var point = touch.location(in: tv)
-            point.x -= tv.textContainerInset.left
-            point.y -= tv.textContainerInset.top
-            guard tv.attributedText.length > 0 else { return true }
-            let layoutManager = tv.layoutManager
-            let textContainer = tv.textContainer
-            var fraction: CGFloat = 0
-            let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceThroughGlyph: &fraction)
-            let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
-            if glyphRect.insetBy(dx: -4, dy: -4).contains(point) {
-                let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
-                if charIndex < tv.attributedText.length,
-                   tv.attributedText.attribute(.link, at: charIndex, effectiveRange: nil) != nil {
-                    return false
-                }
-            }
-            return true
-        }
 
         func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
             true
@@ -818,8 +807,6 @@ struct MarkdownDocumentView: View {
     var isStreaming: Bool = false
     var diagnosticIDPrefix: String? = nil
 
-    @Environment(\.chatTextTapAction) private var onTextTap
-
     var body: some View {
         if isStreaming {
             let blocks = MarkdownRenderCache.shared.blocks(for: content, isStreaming: true)
@@ -845,23 +832,21 @@ struct MarkdownDocumentView: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(segments) { segment in
                     switch segment {
-                    case .prose(_, let key, let attr):
+                    case .prose(_, let text):
                         SelectableRichTextView(
-                            attributedText: attr,
-                            renderKey: key,
+                            attributedText: text.attr,
+                            renderKey: text.key,
                             accentColor: theme.accent,
-                            wrapsLines: true,
-                            onTapBackground: onTextTap
+                            wrapsLines: true
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    case .blockquote(_, let key, let attr):
+                    case .blockquote(_, let text):
                         SelectableRichTextView(
-                            attributedText: attr,
-                            renderKey: key,
+                            attributedText: text.attr,
+                            renderKey: text.key,
                             accentColor: theme.accent,
-                            wrapsLines: true,
-                            onTapBackground: onTextTap
+                            wrapsLines: true
                         )
                         .padding(.leading, 12)
                         .padding(.trailing, 10)
