@@ -191,8 +191,6 @@ struct ToolCallCardView: View {
     var stepNumber: Int? = nil
     var isExpanded: Bool = false
     var onToggleExpanded: () -> Void = {}
-    @State private var isCopied: Bool = false
-    @State private var areArgumentsCopied: Bool = false
 
     private static let previewCharacterLimit = 1200
 
@@ -229,72 +227,19 @@ struct ToolCallCardView: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text("调用参数")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(theme.secondaryText)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("调用参数")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(theme.secondaryText)
 
-                            Spacer()
-
-                            Button {
-                                UIPasteboard.general.string = toolCall.arguments
-                                withAnimation { areArgumentsCopied = true }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                    withAnimation { areArgumentsCopied = false }
-                                }
-                            } label: {
-                                Text(areArgumentsCopied ? "已复制" : "复制参数")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundColor(theme.accent)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ScrollView(.vertical, showsIndicators: true) {
-                            Text(Self.preview(toolCall.arguments))
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(theme.primaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(maxHeight: 96)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(Self.preview(toolCall.arguments))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(theme.primaryText)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    if let res = toolCall.result {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text("执行结果")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(theme.secondaryText)
-
-                                Spacer()
-
-                                Button {
-                                    UIPasteboard.general.string = res
-                                    withAnimation { isCopied = true }
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                        withAnimation { isCopied = false }
-                                    }
-                                } label: {
-                                    Text(isCopied ? "已复制" : "复制结果")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundColor(theme.accent)
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            ScrollView(.vertical, showsIndicators: true) {
-                                Text(Self.preview(res))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(theme.primaryText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxHeight: 96)
-                        }
-                    }
+                    .frame(maxHeight: 96)
                 }
                 .padding(.leading, stepNumber == nil ? 0 : 15)
                 .transition(.identity)
@@ -309,7 +254,7 @@ struct ToolCallCardView: View {
     private static func preview(_ text: String) -> String {
         let end = text.index(text.startIndex, offsetBy: previewCharacterLimit, limitedBy: text.endIndex) ?? text.endIndex
         guard end < text.endIndex else { return text }
-        return String(text[..<end]) + "\n\n… 内容较长，仅显示前 \(previewCharacterLimit) 个字符。可复制完整内容。"
+        return String(text[..<end]) + "\n\n… 内容较长，仅显示前 \(previewCharacterLimit) 个字符。"
     }
 
     private var statusColor: Color {
