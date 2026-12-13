@@ -767,7 +767,7 @@ struct SelectableRichTextView: UIViewRepresentable {
             let layoutManager = tv.layoutManager
             let textContainer = tv.textContainer
             var fraction: CGFloat = 0
-            let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceBetweenInsertionPoints: &fraction)
+            let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceThroughGlyph: &fraction)
             let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
             if glyphRect.insetBy(dx: -4, dy: -4).contains(point) {
                 let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
