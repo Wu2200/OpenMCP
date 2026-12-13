@@ -598,11 +598,11 @@ struct MessageBubbleView: View {
                             renderKey: userKey,
                             accentColor: theme.accent,
                             wrapsLines: true,
+                            maxLayoutWidth: max(80, userBubbleMaxWidth - 24),
                             onTapBackground: {
                                 onSelectToggle?()
                             }
                         )
-                        .fixedSize(horizontal: true, vertical: true)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                         .background(
