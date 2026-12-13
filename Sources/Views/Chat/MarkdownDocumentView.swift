@@ -249,14 +249,13 @@ struct MarkdownDocumentView: View {
 
     var body: some View {
         let blocks = MarkdownRenderCache.shared.blocks(for: content, isStreaming: isStreaming)
-        let lastBlockId = blocks.last?.id
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
                 MarkdownBlockItemView(
                     block: block,
                     theme: theme,
                     contentWidth: contentWidth,
-                    isStreaming: isStreaming && (block.id == lastBlockId)
+                    isStreaming: isStreaming
                 )
                 .equatable()
                 .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownBlock|\($0)|\(block.id)|\(block.diagnosticType)" }))
@@ -295,7 +294,7 @@ struct MarkdownBlockItemView: View, Equatable {
             let minIndent = items.map(\.indent).min() ?? 0
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(items) { item in
-                    listItemView(item, baseIndent: minIndent, isLastItem: isStreaming && item.id == items.last?.id)
+                    listItemView(item, baseIndent: minIndent, isLastItem: isStreaming)
                 }
             }
             .padding(.vertical, 1)
@@ -399,25 +398,36 @@ struct MarkdownBlockItemView: View, Equatable {
 
 private struct StreamingBlockRevealModifier: ViewModifier {
     let isStreaming: Bool
-    @State private var opacity: Double
+    @State private var startTime: TimeInterval? = nil
+    @State private var isCompleted: Bool = false
 
-    init(isStreaming: Bool) {
-        self.isStreaming = isStreaming
-        self._opacity = State(initialValue: isStreaming ? 0.08 : 1.0)
-    }
+    private static let duration: TimeInterval = 0.42
 
     func body(content: Content) -> some View {
-        content
-            .opacity(opacity)
-            .onAppear {
-                guard isStreaming, opacity < 1.0 else {
-                    opacity = 1.0
-                    return
+        Group {
+            if isStreaming && !isCompleted {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isCompleted)) { context in
+                    let t0 = startTime ?? context.date.timeIntervalSinceReferenceDate
+                    let raw = max(0.0, min(1.0, (context.date.timeIntervalSinceReferenceDate - t0) / Self.duration))
+                    let eased = raw * raw * (3.0 - 2.0 * raw)
+                    content.opacity(0.05 + 0.95 * eased)
                 }
-                withAnimation(.easeOut(duration: 0.26)) {
-                    opacity = 1.0
+            } else {
+                content
+            }
+        }
+        .onAppear {
+            guard isStreaming, !isCompleted else {
+                isCompleted = true
+                return
+            }
+            if startTime == nil {
+                startTime = Date.timeIntervalSinceReferenceDate
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.duration + 0.05) {
+                    isCompleted = true
                 }
             }
+        }
     }
 }
 
@@ -439,8 +449,8 @@ private struct StreamingSoftRevealText: View {
     @State private var segments: [StreamingRevealSegment] = []
     @State private var pruneWorkItem: DispatchWorkItem? = nil
 
-    private static let fadeDuration: TimeInterval = 0.28
-    private static let staggerStep: TimeInterval = 0.042
+    private static let fadeDuration: TimeInterval = 0.54
+    private static let staggerStep: TimeInterval = 0.028
 
     private var totalCount: Int {
         attributedText.characters.count
@@ -450,7 +460,6 @@ private struct StreamingSoftRevealText: View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: segments.isEmpty)) { context in
             Text(renderedAttributedString(at: context.date.timeIntervalSinceReferenceDate))
                 .font(.system(size: fontSize, weight: weight))
-                .foregroundColor(baseColor)
                 .tint(accentColor)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -490,9 +499,13 @@ private struct StreamingSoftRevealText: View {
 
         var active = segments.filter { now < $0.startTime + $0.duration }
         let sliceCount: Int
-        if delta >= 12 {
-            sliceCount = 3
+        if delta >= 24 {
+            sliceCount = 8
+        } else if delta >= 12 {
+            sliceCount = 5
         } else if delta >= 5 {
+            sliceCount = 3
+        } else if delta >= 2 {
             sliceCount = 2
         } else {
             sliceCount = 1
@@ -518,8 +531,8 @@ private struct StreamingSoftRevealText: View {
             cursor += len
         }
 
-        if active.count > 16 {
-            active = Array(active.suffix(16))
+        if active.count > 24 {
+            active = Array(active.suffix(24))
         }
         segments = active
 
@@ -536,14 +549,32 @@ private struct StreamingSoftRevealText: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func renderedAttributedString(at now: TimeInterval) -> AttributedString {
-        guard !segments.isEmpty else { return attributedText }
+    private func preparedBaseAttributedString() -> AttributedString {
         var result = attributedText
+        for run in result.runs {
+            let r = run.range
+            if result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] == nil {
+                if let uiFg = result[r][AttributeScopes.UIKitAttributes.ForegroundColorAttribute.self] {
+                    result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(uiColor: uiFg)
+                } else if run.link != nil {
+                    result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = accentColor
+                } else {
+                    result[r][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor
+                }
+            }
+            if result[r][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] == nil,
+               let uiBg = result[r][AttributeScopes.UIKitAttributes.BackgroundColorAttribute.self] {
+                result[r][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color(uiColor: uiBg)
+            }
+        }
+        return result
+    }
+
+    private func renderedAttributedString(at now: TimeInterval) -> AttributedString {
+        var result = preparedBaseAttributedString()
+        guard !segments.isEmpty else { return result }
         let count = result.characters.count
         guard count > 0 else { return result }
-
-        let fallbackBaseUI = UIColor(baseColor)
-        let fallbackAccentUI = UIColor(accentColor)
 
         for seg in segments {
             let s = max(0, min(seg.startOffset, count))
@@ -553,19 +584,18 @@ private struct StreamingSoftRevealText: View {
             let rawProgress = max(0.0, min(1.0, (now - seg.startTime) / seg.duration))
             guard rawProgress < 1.0 else { continue }
 
-            let eased = 1.0 - pow(1.0 - rawProgress, 2.2)
-            let alpha = CGFloat(0.06 + 0.94 * eased)
+            let eased = rawProgress * rawProgress * (3.0 - 2.0 * rawProgress)
+            let alpha = eased
 
             let startIdx = result.characters.index(result.startIndex, offsetBy: s)
             let endIdx = result.characters.index(startIdx, offsetBy: e - s)
 
             for run in result[startIdx..<endIdx].runs {
                 let runRange = run.range
-                let baseUI = run[AttributeScopes.UIKitAttributes.ForegroundColorAttribute.self]
-                    ?? (run.link != nil ? fallbackAccentUI : fallbackBaseUI)
-                result[runRange][AttributeScopes.UIKitAttributes.ForegroundColorAttribute.self] = baseUI.withAlphaComponent(alpha)
-                if let bgUI = run[AttributeScopes.UIKitAttributes.BackgroundColorAttribute.self] {
-                    result[runRange][AttributeScopes.UIKitAttributes.BackgroundColorAttribute.self] = bgUI.withAlphaComponent(alpha)
+                let fg = result[runRange][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] ?? baseColor
+                result[runRange][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = fg.opacity(alpha)
+                if let bg = result[runRange][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] {
+                    result[runRange][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = bg.opacity(alpha)
                 }
             }
         }
