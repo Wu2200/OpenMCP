@@ -21,15 +21,16 @@ struct ReasoningFoldCardView: View, Equatable {
     let startDate: Date
     let theme: AppThemePalette
     var width: CGFloat
-    @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
-    @State private var isExpanded: Bool = false
+    var isExpanded: Bool = false
+    var onToggleExpanded: () -> Void = {}
 
     static func == (lhs: ReasoningFoldCardView, rhs: ReasoningFoldCardView) -> Bool {
         lhs.reasoningText == rhs.reasoningText &&
         lhs.isStreamingReasoning == rhs.isStreamingReasoning &&
         lhs.startDate == rhs.startDate &&
         lhs.theme == rhs.theme &&
-        lhs.width == rhs.width
+        lhs.width == rhs.width &&
+        lhs.isExpanded == rhs.isExpanded
     }
 
     private var previewLine: String {
@@ -45,10 +46,7 @@ struct ReasoningFoldCardView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                isExpanded.toggle()
-                invalidateCellLayout()
-            } label: {
+            Button(action: onToggleExpanded) {
                 HStack(spacing: 7) {
                     Image(systemName: "brain.head.profile")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -89,26 +87,29 @@ struct ReasoningFoldCardView: View, Equatable {
             .buttonStyle(.plain)
 
             if isExpanded {
-                Rectangle()
-                    .fill(theme.border.opacity(0.75))
-                    .frame(height: 1)
+                VStack(alignment: .leading, spacing: 0) {
+                    Rectangle()
+                        .fill(theme.border.opacity(0.75))
+                        .frame(height: 1)
 
-                let displayReasoning = reasoningText.count > 12000
-                    ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
-                    : reasoningText
-                let maxWindowHeight = min(250, max(150, UIScreen.main.bounds.height * 0.3))
+                    let displayReasoning = reasoningText.count > 12000
+                        ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
+                        : reasoningText
+                    let maxWindowHeight = min(250, max(150, UIScreen.main.bounds.height * 0.3))
 
-                ScrollView(.vertical, showsIndicators: true) {
-                    Text(displayReasoning)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(theme.secondaryText)
-                        .lineSpacing(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(displayReasoning)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(theme.secondaryText)
+                            .lineSpacing(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                    }
+                    .frame(height: maxWindowHeight)
                 }
-                .frame(height: maxWindowHeight)
+                .transition(.identity)
             }
         }
         .frame(width: width, alignment: .leading)
@@ -118,6 +119,7 @@ struct ReasoningFoldCardView: View, Equatable {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+        .animation(nil, value: isExpanded)
         .transaction { transaction in
             transaction.animation = nil
         }
@@ -132,8 +134,13 @@ private struct ActiveStreamingAssistantCardView: View {
     let statusText: String
     let thinkingStartTime: Date?
     let isSelected: Bool
+    let foldState: TurnFoldState
     let onSelectToggle: (() -> Void)?
     let onDismissSelection: (() -> Void)?
+    let onToggleReasoning: (() -> Void)?
+    let onToggleToolGroup: (() -> Void)?
+    let onToggleShowAllTools: (() -> Void)?
+    let onToggleToolCall: ((Int) -> Void)?
     @ObservedObject var streamingState: StreamingTurnState
 
     private func mergedContent(activeId: String?, liveText: String) -> String {
@@ -224,9 +231,18 @@ private struct ActiveStreamingAssistantCardView: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if !turn.toolCalls.isEmpty {
-                    ToolCallSummaryGroupView(toolCalls: turn.toolCalls, theme: theme)
-                        .equatable()
-                        .frame(width: innerContentWidth, alignment: .leading)
+                    ToolCallSummaryGroupView(
+                        toolCalls: turn.toolCalls,
+                        theme: theme,
+                        isGroupExpanded: foldState.isToolGroupExpanded,
+                        isShowingAllCalls: foldState.isShowingAllToolCalls,
+                        expandedCallIndices: foldState.expandedToolCallIndices,
+                        onToggleGroup: { onToggleToolGroup?() },
+                        onToggleShowAll: { onToggleShowAllTools?() },
+                        onToggleCall: { idx in onToggleToolCall?(idx) }
+                    )
+                    .equatable()
+                    .frame(width: innerContentWidth, alignment: .leading)
                 }
 
                 if !trimmedReasoning.isEmpty {
@@ -235,7 +251,9 @@ private struct ActiveStreamingAssistantCardView: View {
                         isStreamingReasoning: isCurrentlyStreamingReasoning,
                         startDate: thinkingStartTime ?? turn.createdAt,
                         theme: theme,
-                        width: innerContentWidth
+                        width: innerContentWidth,
+                        isExpanded: foldState.isReasoningExpanded,
+                        onToggleExpanded: { onToggleReasoning?() }
                     )
                     .equatable()
                 }
@@ -278,7 +296,7 @@ private struct ActiveStreamingAssistantCardView: View {
     }
 }
 
-struct MessageBubbleView: View, Equatable {
+struct MessageBubbleView: View {
     let turn: MessageDisplayTurn
     let theme: AppThemePalette
     var availableWidth: CGFloat = UIScreen.main.bounds.width - 20
@@ -289,6 +307,7 @@ struct MessageBubbleView: View, Equatable {
     var thinkingStartTime: Date? = nil
     var streamingState: StreamingTurnState
     var isSelected: Bool = false
+    var foldState: TurnFoldState = TurnFoldState()
     var onSelectToggle: (() -> Void)? = nil
     var onEditBegin: (() -> Void)? = nil
     var onEditEnd: (() -> Void)? = nil
@@ -297,18 +316,10 @@ struct MessageBubbleView: View, Equatable {
     var onEditAndResend: ((String) -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
-
-    static func == (lhs: MessageBubbleView, rhs: MessageBubbleView) -> Bool {
-        lhs.turn == rhs.turn &&
-        lhs.theme == rhs.theme &&
-        abs(lhs.availableWidth - rhs.availableWidth) < 0.5 &&
-        lhs.modelName == rhs.modelName &&
-        lhs.isGenerating == rhs.isGenerating &&
-        lhs.isActiveGeneratingTurn == rhs.isActiveGeneratingTurn &&
-        lhs.statusText == rhs.statusText &&
-        lhs.thinkingStartTime == rhs.thinkingStartTime &&
-        lhs.isSelected == rhs.isSelected
-    }
+    var onToggleReasoning: (() -> Void)? = nil
+    var onToggleToolGroup: (() -> Void)? = nil
+    var onToggleShowAllTools: (() -> Void)? = nil
+    var onToggleToolCall: ((Int) -> Void)? = nil
 
     @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
     @State private var isCopied: Bool = false
@@ -368,6 +379,7 @@ struct MessageBubbleView: View, Equatable {
             if isEditing {
                 editEditorBox(allowResend: true)
                     .frame(width: bubbleColumnWidth)
+                    .transition(.identity)
             } else {
                 VStack(alignment: .trailing, spacing: 6) {
                     if !imageAtts.isEmpty {
@@ -432,9 +444,11 @@ struct MessageBubbleView: View, Equatable {
 
                     if isSelected {
                         floatingActionPill
+                            .transition(.identity)
                     }
                 }
                 .frame(maxWidth: bubbleColumnWidth, alignment: .trailing)
+                .animation(nil, value: isSelected)
             }
 
             compactAvatar(isUser: true)
@@ -443,6 +457,7 @@ struct MessageBubbleView: View, Equatable {
                 }
         }
         .frame(width: availableWidth, alignment: .trailing)
+        .animation(nil, value: isEditing)
     }
 
     private var assistantTurnView: some View {
@@ -460,6 +475,7 @@ struct MessageBubbleView: View, Equatable {
                 if isEditing {
                     editEditorBox(allowResend: false)
                         .frame(width: bubbleColumnWidth)
+                        .transition(.identity)
                 } else {
                     if isActiveGeneratingTurn {
                         ActiveStreamingAssistantCardView(
@@ -470,16 +486,30 @@ struct MessageBubbleView: View, Equatable {
                             statusText: statusText,
                             thinkingStartTime: thinkingStartTime,
                             isSelected: isSelected,
+                            foldState: foldState,
                             onSelectToggle: onSelectToggle,
                             onDismissSelection: onDismissSelection,
+                            onToggleReasoning: onToggleReasoning,
+                            onToggleToolGroup: onToggleToolGroup,
+                            onToggleShowAllTools: onToggleShowAllTools,
+                            onToggleToolCall: onToggleToolCall,
                             streamingState: streamingState
                         )
                     } else {
                         VStack(alignment: .leading, spacing: 8) {
                             if !turn.toolCalls.isEmpty {
-                                ToolCallSummaryGroupView(toolCalls: turn.toolCalls, theme: theme)
-                                    .equatable()
-                                    .frame(width: innerContentWidth, alignment: .leading)
+                                ToolCallSummaryGroupView(
+                                    toolCalls: turn.toolCalls,
+                                    theme: theme,
+                                    isGroupExpanded: foldState.isToolGroupExpanded,
+                                    isShowingAllCalls: foldState.isShowingAllToolCalls,
+                                    expandedCallIndices: foldState.expandedToolCallIndices,
+                                    onToggleGroup: { onToggleToolGroup?() },
+                                    onToggleShowAll: { onToggleShowAllTools?() },
+                                    onToggleCall: { idx in onToggleToolCall?(idx) }
+                                )
+                                .equatable()
+                                .frame(width: innerContentWidth, alignment: .leading)
                             }
 
                             if !staticReasoning.isEmpty {
@@ -488,7 +518,9 @@ struct MessageBubbleView: View, Equatable {
                                     isStreamingReasoning: false,
                                     startDate: turn.createdAt,
                                     theme: theme,
-                                    width: innerContentWidth
+                                    width: innerContentWidth,
+                                    isExpanded: foldState.isReasoningExpanded,
+                                    onToggleExpanded: { onToggleReasoning?() }
                                 )
                                 .equatable()
                             }
@@ -520,10 +552,13 @@ struct MessageBubbleView: View, Equatable {
 
                     if isSelected {
                         floatingActionPill
+                            .transition(.identity)
                     }
                 }
             }
             .frame(width: bubbleColumnWidth, alignment: .leading)
+            .animation(nil, value: isSelected)
+            .animation(nil, value: isEditing)
         }
         .frame(width: availableWidth, alignment: .leading)
     }
@@ -643,6 +678,7 @@ struct MessageBubbleView: View, Equatable {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
+        .frame(minHeight: 28)
         .fixedSize(horizontal: false, vertical: true)
         .background(theme.cardBackground)
         .clipShape(Capsule())
@@ -650,6 +686,7 @@ struct MessageBubbleView: View, Equatable {
             Capsule()
                 .stroke(theme.border, lineWidth: 1)
         )
+        .compositingGroup()
         .shadow(color: Color.black.opacity(theme.isDark ? 0.22 : 0.05), radius: 5, x: 0, y: 2)
         .transaction { transaction in
             transaction.animation = nil

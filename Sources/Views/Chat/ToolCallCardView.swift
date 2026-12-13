@@ -1,15 +1,34 @@
 import SwiftUI
 import UIKit
 
+struct TurnFoldState: Equatable {
+    var isReasoningExpanded: Bool = false
+    var isToolGroupExpanded: Bool = false
+    var isShowingAllToolCalls: Bool = false
+    var expandedToolCallIndices: Set<Int> = []
+
+    var cacheFingerprint: String {
+        let calls = expandedToolCallIndices.sorted().map(String.init).joined(separator: ",")
+        return "\(isReasoningExpanded ? 1 : 0)_\(isToolGroupExpanded ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(calls)"
+    }
+}
+
 struct ToolCallSummaryGroupView: View, Equatable {
     let toolCalls: [ToolCallItem]
     let theme: AppThemePalette
-    @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
-    @State private var isGroupExpanded: Bool = false
-    @State private var isShowingAllCalls: Bool = false
+    var isGroupExpanded: Bool = false
+    var isShowingAllCalls: Bool = false
+    var expandedCallIndices: Set<Int> = []
+    var onToggleGroup: () -> Void = {}
+    var onToggleShowAll: () -> Void = {}
+    var onToggleCall: (Int) -> Void = { _ in }
 
     static func == (lhs: ToolCallSummaryGroupView, rhs: ToolCallSummaryGroupView) -> Bool {
-        lhs.toolCalls == rhs.toolCalls && lhs.theme == rhs.theme
+        lhs.toolCalls == rhs.toolCalls &&
+        lhs.theme == rhs.theme &&
+        lhs.isGroupExpanded == rhs.isGroupExpanded &&
+        lhs.isShowingAllCalls == rhs.isShowingAllCalls &&
+        lhs.expandedCallIndices == rhs.expandedCallIndices
     }
 
     private var latestCall: ToolCallItem? {
@@ -78,13 +97,7 @@ struct ToolCallSummaryGroupView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Button {
-                if isGroupExpanded {
-                    isShowingAllCalls = false
-                }
-                isGroupExpanded.toggle()
-                invalidateCellLayout()
-            } label: {
+            Button(action: onToggleGroup) {
                 HStack(spacing: 7) {
                     if latestCall?.isExecuting == true {
                         ProgressView()
@@ -130,10 +143,7 @@ struct ToolCallSummaryGroupView: View, Equatable {
 
                 VStack(alignment: .leading, spacing: 4) {
                     if isShowingAllCalls && toolCalls.count > 4 {
-                        Button {
-                            isShowingAllCalls = false
-                            invalidateCellLayout()
-                        } label: {
+                        Button(action: onToggleShowAll) {
                             Label("收起至最近 4 次工具调用", systemImage: "arrow.down")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(theme.accent)
@@ -143,15 +153,18 @@ struct ToolCallSummaryGroupView: View, Equatable {
 
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(firstDisplayedIndex..<toolCalls.count, id: \.self) { index in
-                            ToolCallCardView(toolCall: toolCalls[index], theme: theme, stepNumber: index + 1)
+                            ToolCallCardView(
+                                toolCall: toolCalls[index],
+                                theme: theme,
+                                stepNumber: index + 1,
+                                isExpanded: expandedCallIndices.contains(index),
+                                onToggleExpanded: { onToggleCall(index) }
+                            )
                         }
                     }
 
                     if !isShowingAllCalls && firstDisplayedIndex > 0 {
-                        Button {
-                            isShowingAllCalls = true
-                            invalidateCellLayout()
-                        } label: {
+                        Button(action: onToggleShowAll) {
                             Label("显示全部 \(toolCalls.count) 次工具调用", systemImage: "arrow.up")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(theme.accent)
@@ -161,8 +174,11 @@ struct ToolCallSummaryGroupView: View, Equatable {
                     }
                 }
                 .padding(.leading, 7)
+                .transition(.identity)
             }
         }
+        .animation(nil, value: isGroupExpanded)
+        .animation(nil, value: isShowingAllCalls)
         .transaction { transaction in
             transaction.animation = nil
         }
@@ -173,8 +189,8 @@ struct ToolCallCardView: View {
     let toolCall: ToolCallItem
     let theme: AppThemePalette
     var stepNumber: Int? = nil
-    @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
-    @State private var isExpanded: Bool = false
+    var isExpanded: Bool = false
+    var onToggleExpanded: () -> Void = {}
     @State private var isCopied: Bool = false
     @State private var areArgumentsCopied: Bool = false
 
@@ -182,10 +198,7 @@ struct ToolCallCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Button {
-                isExpanded.toggle()
-                invalidateCellLayout()
-            } label: {
+            Button(action: onToggleExpanded) {
                 HStack(spacing: 7) {
                     if let step = stepNumber {
                         Text("#\(step)")
@@ -284,8 +297,10 @@ struct ToolCallCardView: View {
                     }
                 }
                 .padding(.leading, stepNumber == nil ? 0 : 15)
+                .transition(.identity)
             }
         }
+        .animation(nil, value: isExpanded)
         .transaction { transaction in
             transaction.animation = nil
         }
