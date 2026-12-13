@@ -601,15 +601,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         }
         CATransaction.commit()
     }
-
-    private func mutateFoldState(forTurnId turnId: String, mutate: (inout TurnFoldState) -> Void) {
-        var convMap = foldStatesByConversation[conversationId] ?? [:]
-        var current = convMap[turnId] ?? TurnFoldState()
-        mutate(&current)
-        convMap[turnId] = current
-        foldStatesByConversation[conversationId] = convMap
-    }
-
     @objc private func handleEmptyBackgroundTap() {
         onDismissSelection?()
     }
