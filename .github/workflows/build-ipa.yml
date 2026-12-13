@@ -35,17 +35,9 @@ jobs:
 
       - name: Select Xcode
         run: |
-          for xcode_app in \
-            "/Applications/Xcode_16.1.app" \
-            "/Applications/Xcode_16.4.app" \
-            "/Applications/Xcode_16.3.app" \
-            "/Applications/Xcode_16.2.app" \
-            "/Applications/Xcode_16.0.app"; do
-            if [ -d "$xcode_app" ]; then
-              sudo xcode-select -s "$xcode_app"
-              break
-            fi
-          done
+          if [ -d "/Applications/Xcode_16.4.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_16.4.app"
+          fi
           xcodebuild -version
 
       - name: Prepare Uploaded App Icon
