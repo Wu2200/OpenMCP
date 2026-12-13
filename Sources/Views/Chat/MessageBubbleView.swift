@@ -34,15 +34,29 @@ struct ReasoningFoldCardView: View, Equatable {
     }
 
     private var previewLine: String {
-        let tail = reasoningText.suffix(400)
-        let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-        let source = trimmedTail.isEmpty ? reasoningText.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedTail
-        guard !source.isEmpty else { return "正在深度思考..." }
-        let lines = source
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        return lines.last ?? "正在深度思考..."
+        let tail = reasoningText.suffix(240)
+        var idx = tail.endIndex
+        var lineEnd = tail.endIndex
+        var foundNonWhitespace = false
+
+        while idx > tail.startIndex {
+            let prev = tail.index(before: idx)
+            let ch = tail[prev]
+            if ch == "\n" || ch == "\r" {
+                if foundNonWhitespace {
+                    return tail[idx..<lineEnd].trimmingCharacters(in: .whitespaces)
+                }
+                lineEnd = prev
+            } else if !ch.isWhitespace {
+                foundNonWhitespace = true
+            }
+            idx = prev
+        }
+        if foundNonWhitespace {
+            return tail[tail.startIndex..<lineEnd].trimmingCharacters(in: .whitespaces)
+        }
+        let fallback = reasoningText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? "正在深度思考..." : fallback
     }
 
     var body: some View {
@@ -97,16 +111,25 @@ struct ReasoningFoldCardView: View, Equatable {
                         ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
                         : reasoningText
                     let maxWindowHeight = min(250, max(150, UIScreen.main.bounds.height * 0.3))
+                    let attr = MarkdownRenderCache.shared.nsPlainText(
+                        displayReasoning,
+                        fontSize: 12.5,
+                        weight: .regular,
+                        lineSpacing: 3,
+                        color: UIColor(theme.secondaryText)
+                    )
+                    let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
 
                     ScrollView(.vertical, showsIndicators: true) {
-                        Text(displayReasoning)
-                            .font(.system(size: 12.5))
-                            .foregroundColor(theme.secondaryText)
-                            .lineSpacing(3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                        SelectableRichTextView(
+                            attributedText: attr,
+                            renderKey: renderKey,
+                            accentColor: theme.accent,
+                            wrapsLines: true
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                     }
                     .frame(height: maxWindowHeight)
                 }
@@ -132,7 +155,7 @@ struct ReasoningFoldCardView: View, Equatable {
 private struct ActiveStreamingAssistantCardView: View {
     let turn: MessageDisplayTurn
     let theme: AppThemePalette
-    let bubbleColumnWidth: CGFloat
+    let availableWidth: CGFloat
     let innerContentWidth: CGFloat
     let statusText: String
     let thinkingStartTime: Date?
@@ -211,17 +234,17 @@ private struct ActiveStreamingAssistantCardView: View {
                     theme: theme,
                     isPaused: false
                 )
-                .padding(.horizontal, 13)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(theme.cardBackground)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isSelected ? theme.cardBackground.opacity(0.45) : Color.clear)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .stroke(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 1)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .contentShape(Rectangle())
                 .onTapGesture {
                     onSelectToggle?()
                 }
@@ -232,7 +255,7 @@ private struct ActiveStreamingAssistantCardView: View {
                         onDismissSelection?()
                     }
             }
-            .frame(width: bubbleColumnWidth, alignment: .leading)
+            .frame(width: availableWidth, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if !turn.toolCalls.isEmpty {
@@ -284,20 +307,135 @@ private struct ActiveStreamingAssistantCardView: View {
                     }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(width: bubbleColumnWidth, alignment: .leading)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .frame(width: availableWidth, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(theme.cardBackground)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? theme.cardBackground.opacity(0.45) : Color.clear)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .contentShape(Rectangle())
             .onTapGesture {
                 onSelectToggle?()
+            }
+        }
+    }
+}
+
+private struct TurnEditEditorView: View {
+    let initialText: String
+    let allowResend: Bool
+    let theme: AppThemePalette
+    let onCancel: () -> Void
+    let onSave: (String) -> Void
+    let onSaveAndResend: (String) -> Void
+
+    @Environment(\.chatCellLayoutInvalidator) private var invalidateCellLayout
+    @State private var draftText: String
+    @FocusState private var isEditFieldFocused: Bool
+
+    init(
+        initialText: String,
+        allowResend: Bool,
+        theme: AppThemePalette,
+        onCancel: @escaping () -> Void,
+        onSave: @escaping (String) -> Void,
+        onSaveAndResend: @escaping (String) -> Void
+    ) {
+        self.initialText = initialText
+        self.allowResend = allowResend
+        self.theme = theme
+        self.onCancel = onCancel
+        self.onSave = onSave
+        self.onSaveAndResend = onSaveAndResend
+        self._draftText = State(initialValue: initialText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("修改消息内容...", text: $draftText, axis: .vertical)
+                .lineLimit(2...12)
+                .focused($isEditFieldFocused)
+                .font(.system(size: 15))
+                .foregroundColor(theme.primaryText)
+                .padding(12)
+                .background(theme.cardBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(theme.accent.opacity(0.45), lineWidth: 1)
+                )
+                .onChange(of: draftText) { _ in
+                    invalidateCellLayout()
+                }
+
+            HStack(spacing: 8) {
+                Button {
+                    isEditFieldFocused = false
+                    invalidateCellLayout()
+                    onCancel()
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.secondaryText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(theme.cardBackground)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    isEditFieldFocused = false
+                    invalidateCellLayout()
+                    onSave(trimmed)
+                } label: {
+                    Text("仅保存")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(theme.accent.opacity(0.14))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if allowResend {
+                    Button {
+                        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        isEditFieldFocused = false
+                        invalidateCellLayout()
+                        onSaveAndResend(trimmed)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "paperplane.fill")
+                                .font(.system(size: 10.5))
+                            Text("保存并重发")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(theme.accent)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                isEditFieldFocused = true
             }
         }
     }
@@ -332,11 +470,13 @@ struct MessageBubbleView: View {
     @Environment(\.chatAttachmentPreviewer) private var previewAttachment
     @State private var isCopied: Bool = false
     @State private var isEditing: Bool = false
-    @State private var draftText: String = ""
-    @FocusState private var isEditFieldFocused: Bool
 
-    private var bubbleColumnWidth: CGFloat {
-        max(220, availableWidth - 30)
+    private var userBubbleMaxWidth: CGFloat {
+        min(availableWidth - 40, max(220, availableWidth * 0.84))
+    }
+
+    private var assistantContentWidth: CGFloat {
+        max(220, availableWidth - 8)
     }
 
     private var editableRawText: String {
@@ -362,8 +502,6 @@ struct MessageBubbleView: View {
         .onChange(of: turn.id) { _ in
             isCopied = false
             isEditing = false
-            draftText = ""
-            isEditFieldFocused = false
         }
     }
 
@@ -375,17 +513,35 @@ struct MessageBubbleView: View {
             ? ChatAttachment.makeLongTextAttachment(from: trimmed)
             : nil
 
-        return HStack(alignment: .top, spacing: 6) {
-            Spacer(minLength: 24)
+        return HStack(alignment: .top, spacing: 0) {
+            Spacer(minLength: 40)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     onDismissSelection?()
                 }
 
             if isEditing {
-                editEditorBox(allowResend: true)
-                    .frame(width: bubbleColumnWidth)
-                    .transition(.identity)
+                TurnEditEditorView(
+                    initialText: editableRawText,
+                    allowResend: true,
+                    theme: theme,
+                    onCancel: {
+                        isEditing = false
+                        onEditEnd?()
+                    },
+                    onSave: { newText in
+                        isEditing = false
+                        onEditEnd?()
+                        onEditSave?(newText)
+                    },
+                    onSaveAndResend: { newText in
+                        isEditing = false
+                        onEditEnd?()
+                        onEditAndResend?(newText)
+                    }
+                )
+                .frame(width: userBubbleMaxWidth)
+                .transition(.identity)
             } else {
                 VStack(alignment: .trailing, spacing: 6) {
                     if !imageAtts.isEmpty {
@@ -429,130 +585,33 @@ struct MessageBubbleView: View {
                             }
                         )
                     } else if !trimmed.isEmpty {
-                        Text(turn.content)
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundColor(theme.primaryText)
-                            .lineSpacing(3.5)
-                            .multilineTextAlignment(.leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .fill(theme.userMessageBackground)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .stroke(isSelected ? theme.accent.opacity(0.55) : theme.accent.opacity(0.18), lineWidth: 1)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                            .onTapGesture {
+                        let userAttr = MarkdownRenderCache.shared.nsPlainText(
+                            turn.content,
+                            fontSize: 15,
+                            weight: .regular,
+                            lineSpacing: 3.5,
+                            color: UIColor(theme.primaryText)
+                        )
+                        let userKey = "usr|\(theme.backgroundHex)|\(turn.id)|\(turn.content.utf8.count)|\(turn.content.hashValue)"
+                        SelectableRichTextView(
+                            attributedText: userAttr,
+                            renderKey: userKey,
+                            accentColor: theme.accent,
+                            wrapsLines: true,
+                            onTapBackground: {
                                 onSelectToggle?()
                             }
-                    }
-
-                    if isSelected {
-                        floatingActionPill
-                            .transition(.identity)
-                    }
-                }
-                .frame(maxWidth: bubbleColumnWidth, alignment: .trailing)
-                .animation(nil, value: isSelected)
-            }
-
-            compactAvatar(isUser: true)
-                .onTapGesture {
-                    onSelectToggle?()
-                }
-        }
-        .frame(width: availableWidth, alignment: .trailing)
-        .animation(nil, value: isEditing)
-    }
-
-    private var assistantTurnView: some View {
-        let innerContentWidth = max(180, bubbleColumnWidth - 24)
-        let staticText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let staticReasoning = turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return HStack(alignment: .top, spacing: 6) {
-            compactAvatar(isUser: false)
-                .onTapGesture {
-                    onSelectToggle?()
-                }
-
-            VStack(alignment: .leading, spacing: 6) {
-                if isEditing {
-                    editEditorBox(allowResend: false)
-                        .frame(width: bubbleColumnWidth)
-                        .transition(.identity)
-                } else {
-                    if isActiveGeneratingTurn {
-                        ActiveStreamingAssistantCardView(
-                            turn: turn,
-                            theme: theme,
-                            bubbleColumnWidth: bubbleColumnWidth,
-                            innerContentWidth: innerContentWidth,
-                            statusText: statusText,
-                            thinkingStartTime: thinkingStartTime,
-                            isSelected: isSelected,
-                            foldState: foldState,
-                            onSelectToggle: onSelectToggle,
-                            onDismissSelection: onDismissSelection,
-                            onToggleReasoning: onToggleReasoning,
-                            onToggleToolGroup: onToggleToolGroup,
-                            onToggleShowAllTools: onToggleShowAllTools,
-                            onToggleToolCall: onToggleToolCall,
-                            streamingState: streamingState
                         )
-                    } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !turn.toolCalls.isEmpty {
-                                ToolCallSummaryGroupView(
-                                    toolCalls: turn.toolCalls,
-                                    theme: theme,
-                                    isGroupExpanded: foldState.isToolGroupExpanded,
-                                    isShowingAllCalls: foldState.isShowingAllToolCalls,
-                                    expandedCallIndices: foldState.expandedToolCallIndices,
-                                    onToggleGroup: { onToggleToolGroup?() },
-                                    onToggleShowAll: { onToggleShowAllTools?() },
-                                    onToggleCall: { idx in onToggleToolCall?(idx) }
-                                )
-                                .equatable()
-                                .frame(width: innerContentWidth, alignment: .leading)
-                            }
-
-                            if !staticReasoning.isEmpty {
-                                ReasoningFoldCardView(
-                                    reasoningText: turn.reasoningContent,
-                                    isStreamingReasoning: false,
-                                    startDate: turn.createdAt,
-                                    theme: theme,
-                                    width: innerContentWidth,
-                                    isExpanded: foldState.isReasoningExpanded,
-                                    onToggleExpanded: { onToggleReasoning?() }
-                                )
-                                .equatable()
-                            }
-
-                            if !staticText.isEmpty {
-                                MarkdownDocumentView(
-                                    content: turn.content,
-                                    theme: theme,
-                                    contentWidth: innerContentWidth,
-                                    isStreaming: false
-                                )
-                                .frame(width: innerContentWidth, alignment: .leading)
-                            }
-                        }
+                        .fixedSize(horizontal: true, vertical: true)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .frame(width: bubbleColumnWidth, alignment: .leading)
+                        .padding(.vertical, 9)
                         .background(
                             RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .fill(theme.cardBackground)
+                                .fill(theme.userMessageBackground)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .stroke(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: 1)
+                                .stroke(isSelected ? theme.accent.opacity(0.55) : theme.accent.opacity(0.18), lineWidth: 1)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                         .onTapGesture {
@@ -565,26 +624,124 @@ struct MessageBubbleView: View {
                             .transition(.identity)
                     }
                 }
+                .frame(maxWidth: userBubbleMaxWidth, alignment: .trailing)
+                .animation(nil, value: isSelected)
             }
-            .frame(width: bubbleColumnWidth, alignment: .leading)
-            .animation(nil, value: isSelected)
-            .animation(nil, value: isEditing)
         }
-        .frame(width: availableWidth, alignment: .leading)
+        .frame(width: availableWidth, alignment: .trailing)
+        .animation(nil, value: isEditing)
     }
 
-    private func compactAvatar(isUser: Bool) -> some View {
-        ZStack {
-            Circle()
-                .fill(isUser ? theme.accent : theme.accent.opacity(0.14))
-                .frame(width: 24, height: 24)
+    private var assistantTurnView: some View {
+        let innerContentWidth = assistantContentWidth
+        let staticText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let staticReasoning = turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            Image(systemName: isUser ? "person.fill" : "sparkles")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(isUser ? .white : theme.accent)
+        return VStack(alignment: .leading, spacing: 6) {
+            if isEditing {
+                TurnEditEditorView(
+                    initialText: editableRawText,
+                    allowResend: false,
+                    theme: theme,
+                    onCancel: {
+                        isEditing = false
+                        onEditEnd?()
+                    },
+                    onSave: { newText in
+                        isEditing = false
+                        onEditEnd?()
+                        onEditSave?(newText)
+                    },
+                    onSaveAndResend: { _ in }
+                )
+                .frame(width: availableWidth)
+                .transition(.identity)
+            } else {
+                if isActiveGeneratingTurn {
+                    ActiveStreamingAssistantCardView(
+                        turn: turn,
+                        theme: theme,
+                        availableWidth: availableWidth,
+                        innerContentWidth: innerContentWidth,
+                        statusText: statusText,
+                        thinkingStartTime: thinkingStartTime,
+                        isSelected: isSelected,
+                        foldState: foldState,
+                        onSelectToggle: onSelectToggle,
+                        onDismissSelection: onDismissSelection,
+                        onToggleReasoning: onToggleReasoning,
+                        onToggleToolGroup: onToggleToolGroup,
+                        onToggleShowAllTools: onToggleShowAllTools,
+                        onToggleToolCall: onToggleToolCall,
+                        streamingState: streamingState
+                    )
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !turn.toolCalls.isEmpty {
+                            ToolCallSummaryGroupView(
+                                toolCalls: turn.toolCalls,
+                                theme: theme,
+                                isGroupExpanded: foldState.isToolGroupExpanded,
+                                isShowingAllCalls: foldState.isShowingAllToolCalls,
+                                expandedCallIndices: foldState.expandedToolCallIndices,
+                                onToggleGroup: { onToggleToolGroup?() },
+                                onToggleShowAll: { onToggleShowAllTools?() },
+                                onToggleCall: { idx in onToggleToolCall?(idx) }
+                            )
+                            .equatable()
+                            .frame(width: innerContentWidth, alignment: .leading)
+                        }
+
+                        if !staticReasoning.isEmpty {
+                            ReasoningFoldCardView(
+                                reasoningText: turn.reasoningContent,
+                                isStreamingReasoning: false,
+                                startDate: turn.createdAt,
+                                theme: theme,
+                                width: innerContentWidth,
+                                isExpanded: foldState.isReasoningExpanded,
+                                onToggleExpanded: { onToggleReasoning?() }
+                            )
+                            .equatable()
+                        }
+
+                        if !staticText.isEmpty {
+                            MarkdownDocumentView(
+                                content: turn.content,
+                                theme: theme,
+                                contentWidth: innerContentWidth,
+                                isStreaming: false
+                            )
+                            .frame(width: innerContentWidth, alignment: .leading)
+                            .environment(\.chatTextTapAction, onSelectToggle)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+                    .frame(width: availableWidth, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(isSelected ? theme.cardBackground.opacity(0.45) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onSelectToggle?()
+                    }
+                }
+
+                if isSelected {
+                    floatingActionPill
+                        .transition(.identity)
+                }
+            }
         }
-        .padding(.top, 2)
-        .contentShape(Circle())
+        .frame(width: availableWidth, alignment: .leading)
+        .animation(nil, value: isSelected)
+        .animation(nil, value: isEditing)
     }
 
     private var floatingActionPill: some View {
@@ -617,14 +774,9 @@ struct MessageBubbleView: View {
 
             Button {
                 guard !isGenerating else { return }
-                draftText = editableRawText
                 isEditing = true
                 invalidateCellLayout()
                 onEditBegin?()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    guard isEditing else { return }
-                    isEditFieldFocused = true
-                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "pencil")
@@ -707,91 +859,6 @@ struct MessageBubbleView: View {
         .shadow(color: Color.black.opacity(theme.isDark ? 0.22 : 0.05), radius: 5, x: 0, y: 2)
         .transaction { transaction in
             transaction.animation = nil
-        }
-    }
-
-    private func editEditorBox(allowResend: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TextField("修改消息内容...", text: $draftText, axis: .vertical)
-                .lineLimit(2...12)
-                .focused($isEditFieldFocused)
-                .font(.system(size: 15))
-                .foregroundColor(theme.primaryText)
-                .padding(12)
-                .background(theme.cardBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(theme.accent.opacity(0.45), lineWidth: 1)
-                )
-                .onChange(of: draftText) { _ in
-                    invalidateCellLayout()
-                }
-
-            HStack(spacing: 8) {
-                Button {
-                    isEditFieldFocused = false
-                    isEditing = false
-                    invalidateCellLayout()
-                    onEditEnd?()
-                } label: {
-                    Text("取消")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(theme.secondaryText)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(theme.cardBackground)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(theme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    isEditFieldFocused = false
-                    isEditing = false
-                    invalidateCellLayout()
-                    onEditEnd?()
-                    onEditSave?(trimmed)
-                } label: {
-                    Text("仅保存")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(theme.accent)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(theme.accent.opacity(0.14))
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                if allowResend {
-                    Button {
-                        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        isEditFieldFocused = false
-                        isEditing = false
-                        invalidateCellLayout()
-                        onEditEnd?()
-                        onEditAndResend?(trimmed)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "paperplane.fill")
-                                .font(.system(size: 10.5))
-                            Text("保存并重发")
-                                .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(theme.accent)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
         }
     }
 }
@@ -991,13 +1058,24 @@ struct CodeBlockCard: View {
                         )
                         .clipped()
                 } else {
+                    let snippet = displayedCode
+                    let attr = MarkdownRenderCache.shared.nsPlainText(
+                        snippet,
+                        fontSize: 12.5,
+                        weight: .regular,
+                        lineSpacing: 3,
+                        color: UIColor(theme.primaryText),
+                        isMonospaced: true
+                    )
+                    let codeKey = "code|\(theme.backgroundHex)|\(snippet.utf8.count)|\(snippet.hashValue)"
                     ScrollView(.horizontal, showsIndicators: true) {
-                        Text(displayedCode)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundColor(theme.primaryText)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: true, vertical: true)
-                            .padding(10)
+                        SelectableRichTextView(
+                            attributedText: attr,
+                            renderKey: codeKey,
+                            accentColor: theme.accent,
+                            wrapsLines: false
+                        )
+                        .padding(10)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

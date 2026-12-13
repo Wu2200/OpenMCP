@@ -100,6 +100,34 @@ private struct ScrollToBottomFloatingButton: View {
     }
 }
 
+private struct LocateSelectedMenuButton: View {
+    let theme: AppThemePalette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: "scope")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("定位")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(theme.accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(theme.cardBackground)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(theme.accent.opacity(0.45), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(theme.isDark ? 0.28 : 0.08), radius: 5, x: 0, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 @MainActor
 private final class ChatWorkspaceObserver: ObservableObject {
     @Published private(set) var settings: OpenAISettings
@@ -152,6 +180,7 @@ struct ChatDetailView: View {
     @State private var layoutInspectorReport: String = ""
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
+    @State private var scrollToSelectedMenuTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
     @FocusState private var isInputFocused: Bool
 
@@ -289,6 +318,7 @@ struct ChatDetailView: View {
                                 editingTurnId: editingTurnId,
                                 selectedTurnId: selectedTurnId,
                                 scrollToBottomTrigger: scrollToBottomTrigger,
+                                scrollToSelectedMenuTrigger: scrollToSelectedMenuTrigger,
                                 streamingState: coordinator.streamingState,
                                 inspectorBridge: inspectorBridge,
                                 onAutoFollowChanged: { newFollow in
@@ -382,13 +412,21 @@ struct ChatDetailView: View {
                         .allowsHitTesting(false)
 
                         if !turns.isEmpty {
-                            ScrollToBottomFloatingButton(
-                                followState: scrollFollowState,
-                                theme: theme,
-                                action: {
-                                    requestScrollToBottom()
+                            VStack(alignment: .trailing, spacing: 8) {
+                                if selectedTurnId != nil {
+                                    LocateSelectedMenuButton(theme: theme) {
+                                        scrollToSelectedMenuTrigger &+= 1
+                                    }
                                 }
-                            )
+
+                                ScrollToBottomFloatingButton(
+                                    followState: scrollFollowState,
+                                    theme: theme,
+                                    action: {
+                                        requestScrollToBottom()
+                                    }
+                                )
+                            }
                             .padding(.trailing, 14)
                             .padding(.bottom, 8)
                         }

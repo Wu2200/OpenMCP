@@ -5,10 +5,19 @@ private struct ChatAttachmentPreviewerKey: EnvironmentKey {
     static let defaultValue: (ChatAttachment) -> Void = { _ in }
 }
 
+private struct ChatTextTapActionKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
 extension EnvironmentValues {
     var chatAttachmentPreviewer: (ChatAttachment) -> Void {
         get { self[ChatAttachmentPreviewerKey.self] }
         set { self[ChatAttachmentPreviewerKey.self] = newValue }
+    }
+
+    var chatTextTapAction: (() -> Void)? {
+        get { self[ChatTextTapActionKey.self] }
+        set { self[ChatTextTapActionKey.self] = newValue }
     }
 }
 
@@ -59,11 +68,31 @@ struct MarkdownListItem: Identifiable, Equatable {
     var text: String
 }
 
+enum MarkdownDisplaySegment: Identifiable {
+    case prose(id: Int, key: String, attr: NSAttributedString)
+    case blockquote(id: Int, key: String, attr: NSAttributedString)
+    case codeBlock(id: Int, language: String, code: String)
+    case table(id: Int, headers: [String], alignments: [HorizontalAlignment], rows: [[String]])
+    case divider(id: Int)
+
+    var id: Int {
+        switch self {
+        case .prose(let id, _, _): return id
+        case .blockquote(let id, _, _): return id
+        case .codeBlock(let id, _, _): return id
+        case .table(let id, _, _, _): return id
+        case .divider(let id): return id
+        }
+    }
+}
+
 final class MarkdownRenderCache {
     static let shared = MarkdownRenderCache()
 
     private let blockCache = NSCache<NSString, BlockBox>()
     private let attrCache = NSCache<NSString, AttrBox>()
+    private let nsAttrCache = NSCache<NSString, NSAttrBox>()
+    private let segmentCache = NSCache<NSString, SegmentBox>()
 
     private struct StreamingCheckpoint {
         let stablePrefix: String
@@ -94,9 +123,27 @@ final class MarkdownRenderCache {
         }
     }
 
+    final class NSAttrBox {
+        let attr: NSAttributedString
+        init(attr: NSAttributedString) {
+            self.attr = attr
+        }
+    }
+
+    final class SegmentBox {
+        let source: String
+        let segments: [MarkdownDisplaySegment]
+        init(source: String, segments: [MarkdownDisplaySegment]) {
+            self.source = source
+            self.segments = segments
+        }
+    }
+
     private init() {
         blockCache.countLimit = 240
         attrCache.countLimit = 1500
+        nsAttrCache.countLimit = 1500
+        segmentCache.countLimit = 240
     }
 
     func blocks(for content: String, isStreaming: Bool = false) -> [MarkdownBlock] {
@@ -118,39 +165,377 @@ final class MarkdownRenderCache {
     func prewarm(content: String, theme: AppThemePalette) {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, content.utf8.count <= 256_000 else { return }
-        let parsed = blocks(for: content, isStreaming: false)
-        for block in parsed {
-            switch block {
-            case .heading(_, let level, let text):
-                let size: CGFloat = level == 1 ? 19.0 : (level == 2 ? 17.0 : (level == 3 ? 15.8 : 15.0))
-                if MarkdownParser.mayNeedRichInlineParsing(text) {
-                    _ = richInline(for: text, fontSize: size, theme: theme)
-                }
-            case .paragraph(_, let text):
-                if MarkdownParser.mayNeedRichInlineParsing(text) {
-                    _ = richInline(for: text, fontSize: 15, theme: theme)
-                }
-            case .list(_, let items):
-                for item in items where MarkdownParser.mayNeedRichInlineParsing(item.text) {
-                    _ = richInline(for: item.text, fontSize: 15, theme: theme)
-                }
-            case .blockquote(_, let text):
-                if MarkdownParser.mayNeedRichInlineParsing(text) {
-                    _ = richInline(for: text, fontSize: 14, theme: theme)
-                }
-            case .table(_, let headers, _, let rows):
-                for h in headers where MarkdownParser.mayNeedRichInlineParsing(h) {
-                    _ = richInline(for: h, fontSize: 13, theme: theme)
+        let builtSegments = segments(for: content, theme: theme)
+        for segment in builtSegments {
+            if case .table(_, let headers, _, let rows) = segment {
+                for h in headers {
+                    _ = nsCellText(h, isHeader: true, alignment: .leading, theme: theme)
                 }
                 for row in rows {
-                    for cell in row where MarkdownParser.mayNeedRichInlineParsing(cell) {
-                        _ = richInline(for: cell, fontSize: 13.5, theme: theme)
+                    for cell in row {
+                        _ = nsCellText(cell, isHeader: false, alignment: .leading, theme: theme)
                     }
                 }
-            case .codeBlock, .divider:
+            }
+        }
+    }
+
+    func segments(for content: String, theme: AppThemePalette) -> [MarkdownDisplaySegment] {
+        let cacheKey = "\(theme.backgroundHex)|\(theme.accentHex)|\(content.utf8.count)|\(content.hashValue)" as NSString
+        if content.utf8.count <= 256_000,
+           let cached = segmentCache.object(forKey: cacheKey),
+           cached.source == content {
+            return cached.segments
+        }
+
+        let parsed = blocks(for: content, isStreaming: false)
+        var result: [MarkdownDisplaySegment] = []
+        result.reserveCapacity(parsed.count)
+
+        var proseBuffer: [MarkdownBlock] = []
+
+        func flushProse() {
+            guard !proseBuffer.isEmpty else { return }
+            let firstId = proseBuffer[0].id
+            let combined = buildProseAttributedString(from: proseBuffer, theme: theme)
+            let segKey = "prose|\(theme.backgroundHex)|\(theme.accentHex)|\(firstId)|\(combined.length)|\(combined.string.hashValue)"
+            result.append(.prose(id: firstId, key: segKey, attr: combined))
+            proseBuffer.removeAll(keepingCapacity: true)
+        }
+
+        for block in parsed {
+            switch block {
+            case .heading, .paragraph, .list:
+                proseBuffer.append(block)
+            case .blockquote(let id, let text):
+                flushProse()
+                let attr = nsRichInline(
+                    for: text,
+                    fontSize: 14,
+                    baseWeight: .regular,
+                    lineSpacing: 3.5,
+                    paragraphSpacing: 0,
+                    paragraphSpacingBefore: 0,
+                    firstLineHeadIndent: 0,
+                    headIndent: 0,
+                    theme: theme,
+                    isSecondary: true,
+                    alignment: .natural
+                )
+                let segKey = "bq|\(theme.backgroundHex)|\(theme.accentHex)|\(id)|\(attr.length)|\(text.hashValue)"
+                result.append(.blockquote(id: id, key: segKey, attr: attr))
+            case .codeBlock(let id, let language, let code):
+                flushProse()
+                result.append(.codeBlock(id: id, language: language, code: code))
+            case .table(let id, let headers, let alignments, let rows):
+                flushProse()
+                result.append(.table(id: id, headers: headers, alignments: alignments, rows: rows))
+            case .divider(let id):
+                flushProse()
+                result.append(.divider(id: id))
+            }
+        }
+        flushProse()
+
+        if content.utf8.count <= 256_000 {
+            segmentCache.setObject(SegmentBox(source: content, segments: result), forKey: cacheKey)
+        }
+        return result
+    }
+
+    private func buildProseAttributedString(from proseBlocks: [MarkdownBlock], theme: AppThemePalette) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let newline = NSAttributedString(string: "\n")
+
+        for (blockIdx, block) in proseBlocks.enumerated() {
+            let isFirst = (blockIdx == 0)
+            let isLast = (blockIdx == proseBlocks.count - 1)
+            if !isFirst {
+                out.append(newline)
+            }
+
+            switch block {
+            case .heading(_, let level, let text):
+                let size: CGFloat = {
+                    switch level {
+                    case 1: return 19.0
+                    case 2: return 17.0
+                    case 3: return 15.8
+                    default: return 15.0
+                    }
+                }()
+                let attr = nsRichInline(
+                    for: text,
+                    fontSize: size,
+                    baseWeight: .bold,
+                    lineSpacing: 2.5,
+                    paragraphSpacing: isLast ? 0 : 7,
+                    paragraphSpacingBefore: isFirst ? 0 : (level <= 2 ? 6 : 3),
+                    firstLineHeadIndent: 0,
+                    headIndent: 0,
+                    theme: theme,
+                    isSecondary: false,
+                    alignment: .natural
+                )
+                out.append(attr)
+
+            case .paragraph(_, let text):
+                let attr = nsRichInline(
+                    for: text,
+                    fontSize: 15,
+                    baseWeight: .regular,
+                    lineSpacing: 3.5,
+                    paragraphSpacing: isLast ? 0 : 8,
+                    paragraphSpacingBefore: 0,
+                    firstLineHeadIndent: 0,
+                    headIndent: 0,
+                    theme: theme,
+                    isSecondary: false,
+                    alignment: .natural
+                )
+                out.append(attr)
+
+            case .list(_, let items):
+                let minIndent = items.map(\.indent).min() ?? 0
+                for (itemIdx, item) in items.enumerated() {
+                    if itemIdx > 0 {
+                        out.append(newline)
+                    }
+                    let isLastItem = isLast && (itemIdx == items.count - 1)
+                    let normalizedIndent = max(0, min(item.indent - minIndent, 4))
+                    let baseLeft = CGFloat(normalizedIndent) * 14
+                    let markerText: String
+                    let markerFont: UIFont
+                    let markerColor: UIColor
+                    let markerWidth: CGFloat
+
+                    switch item.marker {
+                    case .bullet:
+                        markerText = (normalizedIndent == 0 ? "•  " : (normalizedIndent == 1 ? "◦  " : "▪  "))
+                        markerFont = .systemFont(ofSize: 14.5, weight: .bold)
+                        markerColor = UIColor(theme.primaryText)
+                        markerWidth = 15
+                    case .ordered(let num):
+                        markerText = "\(num) "
+                        markerFont = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+                        markerColor = UIColor(theme.primaryText)
+                        markerWidth = max(20, CGFloat(markerText.count) * 7.8)
+                    case .task(let checked):
+                        markerText = checked ? "☑ " : "☐ "
+                        markerFont = .systemFont(ofSize: 14.5, weight: .semibold)
+                        markerColor = checked ? UIColor(theme.accent) : UIColor(theme.secondaryText)
+                        markerWidth = 18
+                    }
+
+                    let itemParagraph = NSMutableParagraphStyle()
+                    itemParagraph.lineSpacing = 3.5
+                    itemParagraph.paragraphSpacing = isLastItem ? 0 : (itemIdx == items.count - 1 ? 8 : 4.5)
+                    itemParagraph.firstLineHeadIndent = baseLeft
+                    itemParagraph.headIndent = baseLeft + markerWidth
+
+                    let markerAttr = NSAttributedString(
+                        string: markerText,
+                        attributes: [
+                            .font: markerFont,
+                            .foregroundColor: markerColor,
+                            .paragraphStyle: itemParagraph
+                        ]
+                    )
+                    let bodyAttr = nsRichInline(
+                        for: item.text,
+                        fontSize: 15,
+                        baseWeight: .regular,
+                        lineSpacing: 3.5,
+                        paragraphSpacing: itemParagraph.paragraphSpacing,
+                        paragraphSpacingBefore: 0,
+                        firstLineHeadIndent: baseLeft,
+                        headIndent: baseLeft + markerWidth,
+                        theme: theme,
+                        isSecondary: false,
+                        alignment: .natural
+                    )
+                    out.append(markerAttr)
+                    out.append(bodyAttr)
+                }
+
+            case .blockquote, .codeBlock, .table, .divider:
                 break
             }
         }
+        return out
+    }
+
+    func nsPlainText(
+        _ text: String,
+        fontSize: CGFloat,
+        weight: UIFont.Weight = .regular,
+        lineSpacing: CGFloat = 3.5,
+        color: UIColor,
+        isMonospaced: Bool = false
+    ) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        let font: UIFont = isMonospaced
+            ? .monospacedSystemFont(ofSize: fontSize, weight: weight)
+            : .systemFont(ofSize: fontSize, weight: weight)
+        return NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: paragraph
+            ]
+        )
+    }
+
+    func nsCellText(
+        _ text: String,
+        isHeader: Bool,
+        alignment: HorizontalAlignment,
+        theme: AppThemePalette
+    ) -> NSAttributedString {
+        let fontSize: CGFloat = isHeader ? 13 : 13.5
+        let weight: UIFont.Weight = isHeader ? .semibold : .regular
+        let nsAlign: NSTextAlignment = {
+            switch alignment {
+            case .center: return .center
+            case .trailing: return .right
+            default: return .left
+            }
+        }()
+        return nsRichInline(
+            for: text,
+            fontSize: fontSize,
+            baseWeight: weight,
+            lineSpacing: 2.5,
+            paragraphSpacing: 0,
+            paragraphSpacingBefore: 0,
+            firstLineHeadIndent: 0,
+            headIndent: 0,
+            theme: theme,
+            isSecondary: false,
+            alignment: nsAlign
+        )
+    }
+
+    func nsRichInline(
+        for input: String,
+        fontSize: CGFloat,
+        baseWeight: UIFont.Weight,
+        lineSpacing: CGFloat,
+        paragraphSpacing: CGFloat,
+        paragraphSpacingBefore: CGFloat,
+        firstLineHeadIndent: CGFloat,
+        headIndent: CGFloat,
+        theme: AppThemePalette,
+        isSecondary: Bool,
+        alignment: NSTextAlignment
+    ) -> NSAttributedString {
+        let key = "\(theme.backgroundHex)|\(theme.accentHex)|\(Int(fontSize * 10))|\(Int(baseWeight.rawValue * 100))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(paragraphSpacingBefore * 10))|\(Int(firstLineHeadIndent))|\(Int(headIndent))|\(isSecondary ? 1 : 0)|\(alignment.rawValue)|\(input)" as NSString
+        if input.utf8.count < 24_000, let cached = nsAttrCache.object(forKey: key) {
+            return cached.attr
+        }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        paragraph.paragraphSpacing = paragraphSpacing
+        paragraph.paragraphSpacingBefore = paragraphSpacingBefore
+        paragraph.firstLineHeadIndent = firstLineHeadIndent
+        paragraph.headIndent = headIndent
+        paragraph.alignment = alignment
+
+        let baseColor = isSecondary ? UIColor(theme.secondaryText) : UIColor(theme.primaryText)
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: baseWeight)
+
+        guard MarkdownParser.mayNeedRichInlineParsing(input) else {
+            let plain = NSAttributedString(
+                string: input,
+                attributes: [
+                    .font: baseFont,
+                    .foregroundColor: baseColor,
+                    .paragraphStyle: paragraph
+                ]
+            )
+            if input.utf8.count < 24_000 {
+                nsAttrCache.setObject(NSAttrBox(attr: plain), forKey: key)
+            }
+            return plain
+        }
+
+        let prepared = MarkdownParser.enrichAutoLinksAndSpaces(input)
+        guard let mdAttr = try? AttributedString(
+            markdown: prepared,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) else {
+            let fallback = NSAttributedString(
+                string: input,
+                attributes: [
+                    .font: baseFont,
+                    .foregroundColor: baseColor,
+                    .paragraphStyle: paragraph
+                ]
+            )
+            if input.utf8.count < 24_000 {
+                nsAttrCache.setObject(NSAttrBox(attr: fallback), forKey: key)
+            }
+            return fallback
+        }
+
+        let result = NSMutableAttributedString()
+        let codeBg = UIColor(theme.elevatedBackground)
+        let codeFg = UIColor(theme.primaryText)
+        let codeFont = UIFont.monospacedSystemFont(ofSize: max(12.5, fontSize - 1.5), weight: .medium)
+        let linkFg = UIColor(theme.accent)
+        let boldFont = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+
+        for run in mdAttr.runs {
+            let segmentText = String(mdAttr[run.range].characters)
+            guard !segmentText.isEmpty else { continue }
+
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: baseColor,
+                .paragraphStyle: paragraph
+            ]
+
+            if let intent = run.inlinePresentationIntent {
+                if intent.contains(.code) {
+                    attrs[.font] = codeFont
+                    attrs[.backgroundColor] = codeBg
+                    attrs[.foregroundColor] = codeFg
+                } else {
+                    let isBold = intent.contains(.stronglyEmphasized) || baseWeight.rawValue >= UIFont.Weight.semibold.rawValue
+                    let isItalic = intent.contains(.emphasized)
+                    if isBold && isItalic {
+                        if let desc = boldFont.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]) {
+                            attrs[.font] = UIFont(descriptor: desc, size: fontSize)
+                        } else {
+                            attrs[.font] = boldFont
+                        }
+                    } else if isBold {
+                        attrs[.font] = boldFont
+                    } else if isItalic {
+                        attrs[.font] = UIFont.italicSystemFont(ofSize: fontSize)
+                    }
+                    if intent.contains(.strikethrough) {
+                        attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                }
+            }
+
+            if let url = run.link {
+                attrs[.link] = url
+                attrs[.foregroundColor] = linkFg
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+
+            result.append(NSAttributedString(string: segmentText, attributes: attrs))
+        }
+
+        if input.utf8.count < 24_000 {
+            nsAttrCache.setObject(NSAttrBox(attr: result), forKey: key)
+        }
+        return result
     }
 
     private func streamingBlocks(for raw: String) -> [MarkdownBlock] {
@@ -263,6 +648,128 @@ final class MarkdownRenderCache {
     }
 }
 
+final class SelectableUITextView: UITextView {
+    override var canBecomeFirstResponder: Bool { true }
+}
+
+struct SelectableRichTextView: UIViewRepresentable {
+    let attributedText: NSAttributedString
+    let renderKey: String
+    let accentColor: Color
+    var wrapsLines: Bool = true
+    var onTapBackground: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> SelectableUITextView {
+        let tv = SelectableUITextView(usingTextLayoutManager: false)
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        tv.textContainer.widthTracksTextView = wrapsLines
+        if !wrapsLines {
+            tv.textContainer.size = CGSize(width: CGFloat(100_000), height: CGFloat.greatestFiniteMagnitude)
+        }
+        tv.clipsToBounds = false
+        tv.delaysContentTouches = false
+        tv.delegate = context.coordinator
+        tv.tintColor = UIColor(accentColor)
+        tv.linkTextAttributes = [
+            .foregroundColor: UIColor(accentColor),
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.setContentHuggingPriority(.required, for: .vertical)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.numberOfTapsRequired = 1
+        tap.cancelsTouchesInView = true
+        tap.delegate = context.coordinator
+        tv.addGestureRecognizer(tap)
+
+        context.coordinator.textView = tv
+        context.coordinator.onTapBackground = onTapBackground
+        context.coordinator.lastRenderKey = renderKey
+        tv.attributedText = attributedText
+        return tv
+    }
+
+    func updateUIView(_ uiView: SelectableUITextView, context: Context) {
+        context.coordinator.onTapBackground = onTapBackground
+        uiView.tintColor = UIColor(accentColor)
+        uiView.linkTextAttributes = [
+            .foregroundColor: UIColor(accentColor),
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]
+        if context.coordinator.lastRenderKey != renderKey {
+            context.coordinator.lastRenderKey = renderKey
+            uiView.selectedTextRange = nil
+            uiView.attributedText = attributedText
+            uiView.invalidateIntrinsicContentSize()
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectableUITextView, context: Context) -> CGSize? {
+        if !wrapsLines {
+            let fitted = uiView.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+            return CGSize(width: max(1, ceil(fitted.width)), height: max(1, ceil(fitted.height)))
+        }
+        let targetWidth = proposal.width ?? uiView.bounds.width
+        guard targetWidth > 1 && targetWidth.isFinite else { return nil }
+        let fitted = uiView.sizeThatFits(CGSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude))
+        return CGSize(width: targetWidth, height: max(1, ceil(fitted.height)))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+        var lastRenderKey: String = ""
+        var onTapBackground: (() -> Void)?
+        weak var textView: SelectableUITextView?
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let tv = textView else { return }
+            if tv.selectedRange.length > 0 {
+                tv.selectedTextRange = nil
+                return
+            }
+            onTapBackground?()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let tv = textView else { return false }
+            if tv.selectedRange.length > 0 {
+                return true
+            }
+            guard onTapBackground != nil else { return false }
+            var point = touch.location(in: tv)
+            point.x -= tv.textContainerInset.left
+            point.y -= tv.textContainerInset.top
+            guard tv.attributedText.length > 0 else { return true }
+            let layoutManager = tv.layoutManager
+            let textContainer = tv.textContainer
+            var fraction: CGFloat = 0
+            let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceBetweenInsertionPoints: &fraction)
+            let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
+            if glyphRect.insetBy(dx: -4, dy: -4).contains(point) {
+                let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+                if charIndex < tv.attributedText.length,
+                   tv.attributedText.attribute(.link, at: charIndex, effectiveRange: nil) != nil {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+            true
+        }
+    }
+}
+
 private struct MarkdownLinkCopyContextMenu: ViewModifier {
     let urls: [URL]
 
@@ -296,25 +803,85 @@ struct MarkdownDocumentView: View {
     var isStreaming: Bool = false
     var diagnosticIDPrefix: String? = nil
 
+    @Environment(\.chatTextTapAction) private var onTextTap
+
     var body: some View {
-        let blocks = MarkdownRenderCache.shared.blocks(for: content, isStreaming: isStreaming)
-        let lastBlockId = blocks.last?.id
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
-                MarkdownBlockItemView(
-                    block: block,
-                    theme: theme,
-                    contentWidth: contentWidth,
-                    isStreaming: isStreaming,
-                    isTrailingStreamingBlock: isStreaming && (block.id == lastBlockId)
-                )
-                .equatable()
-                .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownBlock|\($0)|\(block.id)|\(block.diagnosticType)" }))
+        if isStreaming {
+            let blocks = MarkdownRenderCache.shared.blocks(for: content, isStreaming: true)
+            let lastBlockId = blocks.last?.id
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(blocks) { block in
+                    MarkdownBlockItemView(
+                        block: block,
+                        theme: theme,
+                        contentWidth: contentWidth,
+                        isStreaming: true,
+                        isTrailingStreamingBlock: (block.id == lastBlockId)
+                    )
+                    .equatable()
+                    .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownBlock|\($0)|\(block.id)|\(block.diagnosticType)" }))
+                }
+                .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownBlocksGroup|\($0)" }))
             }
-            .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownBlocksGroup|\($0)" }))
+            .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownStack|\($0)" }))
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let segments = MarkdownRenderCache.shared.segments(for: content, theme: theme)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(segments) { segment in
+                    switch segment {
+                    case .prose(_, let key, let attr):
+                        SelectableRichTextView(
+                            attributedText: attr,
+                            renderKey: key,
+                            accentColor: theme.accent,
+                            wrapsLines: true,
+                            onTapBackground: onTextTap
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    case .blockquote(_, let key, let attr):
+                        SelectableRichTextView(
+                            attributedText: attr,
+                            renderKey: key,
+                            accentColor: theme.accent,
+                            wrapsLines: true,
+                            onTapBackground: onTextTap
+                        )
+                        .padding(.leading, 12)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(theme.elevatedBackground.opacity(0.6))
+                        .overlay(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(theme.accent.opacity(0.8))
+                                .frame(width: 3.5)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    case .codeBlock(_, let language, let code):
+                        CodeBlockCard(
+                            language: language,
+                            code: code,
+                            theme: theme,
+                            cardWidth: contentWidth,
+                            isStreaming: false
+                        )
+
+                    case .table(_, let headers, let alignments, let rows):
+                        MarkdownTableView(headers: headers, alignments: alignments, rows: rows, theme: theme, tableMaxWidth: contentWidth)
+
+                    case .divider:
+                        Rectangle()
+                            .fill(theme.border)
+                            .frame(height: 1)
+                            .padding(.vertical, 2)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownStack|\($0)" }))
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -711,7 +1278,7 @@ struct MarkdownTableView: View {
             widths.append(calculated)
         }
 
-        let availableWidth = tableMaxWidth ?? max(240, UIScreen.main.bounds.width - 78)
+        let availableWidth = tableMaxWidth ?? max(240, UIScreen.main.bounds.width - 40)
         let total = widths.reduce(0, +)
         if total > 0 && total < availableWidth {
             let scale = availableWidth / total
@@ -784,36 +1351,18 @@ struct MarkdownTableView: View {
 
     @ViewBuilder
     private func cellContent(text: String, isHeader: Bool, alignment: HorizontalAlignment) -> some View {
-        let fontSize: CGFloat = isHeader ? 13 : 13.5
-        if !MarkdownParser.mayNeedRichInlineParsing(text) {
-            Text(text)
-                .font(.system(size: fontSize, weight: isHeader ? .semibold : .regular))
-                .foregroundColor(theme.primaryText)
-                .multilineTextAlignment(textAlignment(for: alignment))
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            let rich = MarkdownRenderCache.shared.richInline(for: text, fontSize: fontSize, theme: theme)
-            Text(rich.attr)
-                .font(.system(size: fontSize, weight: isHeader ? .semibold : .regular))
-                .foregroundColor(theme.primaryText)
-                .tint(theme.accent)
-                .multilineTextAlignment(textAlignment(for: alignment))
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .modifier(MarkdownLinkCopyContextMenu(urls: rich.urls))
-        }
+        let attr = MarkdownRenderCache.shared.nsCellText(text, isHeader: isHeader, alignment: alignment, theme: theme)
+        let key = "tbl|\(theme.backgroundHex)|\(theme.accentHex)|\(isHeader ? 1 : 0)|\(text.hashValue)|\(text.utf8.count)"
+        SelectableRichTextView(
+            attributedText: attr,
+            renderKey: key,
+            accentColor: theme.accent,
+            wrapsLines: true
+        )
+        .frame(maxWidth: .infinity, alignment: frameAlignment(for: alignment))
     }
 
     private func frameAlignment(for align: HorizontalAlignment) -> Alignment {
-        switch align {
-        case .center: return .center
-        case .trailing: return .trailing
-        default: return .leading
-        }
-    }
-
-    private func textAlignment(for align: HorizontalAlignment) -> TextAlignment {
         switch align {
         case .center: return .center
         case .trailing: return .trailing
