@@ -20,7 +20,7 @@ final class StreamingTurnState: ObservableObject {
     private var drainTimer: Timer? = nil
     private var currentTimerInterval: TimeInterval = 0
 
-    private static let normalTickInterval: TimeInterval = 0.036
+    private static let normalTickInterval: TimeInterval = 0.022
     private static let scrollingTickInterval: TimeInterval = 0.085
 
     func begin(messageId: String) {
@@ -43,7 +43,6 @@ final class StreamingTurnState: ObservableObject {
 
     func setDisplayPaused(_ paused: Bool) {}
 
-    /// 手指拖动或惯性滑行时暂停 UI 文本刷新（网络流继续实时写入 targetText 绝不丢字），滑动停稳后平滑追赶，确保滑动期间 0 主线程重排
     func setUserScrolling(_ scrolling: Bool) {
         guard isUserScrolling != scrolling else { return }
         isUserScrolling = scrolling
@@ -60,7 +59,7 @@ final class StreamingTurnState: ObservableObject {
         guard !isUserScrolling else { return }
 
         if displayedTextUTF8Count == 0 && !newText.isEmpty {
-            let (initialSlice, byteCount) = Self.safeUTF8Prefix(of: newText, targetBytes: 54)
+            let (initialSlice, byteCount) = Self.advancePrefix(of: newText, currentUTF8Count: 0, characters: 1)
             displayedTextUTF8Count = byteCount
             commitDisplayed(text: initialSlice, reasoning: nil, streamingReasoning: false)
         } else if isStreamingReasoning {
@@ -76,8 +75,9 @@ final class StreamingTurnState: ObservableObject {
 
         let stillOnlyReasoning = targetText.isEmpty && !newReasoning.isEmpty
         if displayedReasoningUTF8Count == 0 && !newReasoning.isEmpty {
-            displayedReasoningUTF8Count = newReasoning.utf8.count
-            commitDisplayed(text: nil, reasoning: newReasoning, streamingReasoning: stillOnlyReasoning)
+            let (initialSlice, byteCount) = Self.advancePrefix(of: newReasoning, currentUTF8Count: 0, characters: 2)
+            displayedReasoningUTF8Count = byteCount
+            commitDisplayed(text: nil, reasoning: initialSlice, streamingReasoning: stillOnlyReasoning)
         }
         ensureDrainTimer()
     }
@@ -106,8 +106,31 @@ final class StreamingTurnState: ObservableObject {
 
         let targetReasoningBytes = targetReasoning.utf8.count
         if displayedReasoningUTF8Count != targetReasoningBytes {
-            displayedReasoningUTF8Count = targetReasoningBytes
-            nextReasoning = targetReasoning
+            if targetReasoningBytes < displayedReasoningUTF8Count {
+                displayedReasoningUTF8Count = targetReasoningBytes
+                nextReasoning = targetReasoning
+            } else {
+                let remaining = targetReasoningBytes - displayedReasoningUTF8Count
+                let stepChars: Int
+                if isStreamComplete {
+                    stepChars = max(6, remaining / 18)
+                } else if remaining > 900 {
+                    stepChars = min(24, max(8, remaining / 60))
+                } else if remaining > 300 {
+                    stepChars = 6
+                } else if remaining > 90 {
+                    stepChars = 3
+                } else {
+                    stepChars = 2
+                }
+                let (slice, actualBytes) = Self.advancePrefix(
+                    of: targetReasoning,
+                    currentUTF8Count: displayedReasoningUTF8Count,
+                    characters: stepChars
+                )
+                displayedReasoningUTF8Count = actualBytes
+                nextReasoning = slice
+            }
         }
 
         let targetTextBytes = targetText.utf8.count
@@ -117,22 +140,25 @@ final class StreamingTurnState: ObservableObject {
                 nextText = targetText
             } else {
                 let remainingBytes = targetTextBytes - displayedTextUTF8Count
-                let stepBytes: Int
+                let stepChars: Int
                 if isStreamComplete {
-                    stepBytes = max(96, (remainingBytes + 1) / 2)
+                    stepChars = max(3, remainingBytes / 24)
+                } else if remainingBytes > 1500 {
+                    stepChars = min(24, max(8, remainingBytes / 80))
                 } else if remainingBytes > 600 {
-                    stepBytes = max(140, remainingBytes / 3)
+                    stepChars = 8
                 } else if remainingBytes > 240 {
-                    stepBytes = max(72, remainingBytes / 3)
+                    stepChars = 4
                 } else if remainingBytes > 90 {
-                    stepBytes = max(36, remainingBytes / 3)
-                } else if remainingBytes > 24 {
-                    stepBytes = 20
+                    stepChars = 2
                 } else {
-                    stepBytes = remainingBytes
+                    stepChars = 1
                 }
-                let desiredBytes = min(targetTextBytes, displayedTextUTF8Count + stepBytes)
-                let (slice, actualBytes) = Self.safeUTF8Prefix(of: targetText, targetBytes: desiredBytes)
+                let (slice, actualBytes) = Self.advancePrefix(
+                    of: targetText,
+                    currentUTF8Count: displayedTextUTF8Count,
+                    characters: stepChars
+                )
                 displayedTextUTF8Count = actualBytes
                 nextText = slice
             }
@@ -146,6 +172,39 @@ final class StreamingTurnState: ObservableObject {
         if displayedTextUTF8Count == targetTextBytes && displayedReasoningUTF8Count == targetReasoningBytes {
             stopDrainTimer()
         }
+    }
+
+    private static func advancePrefix(of text: String, currentUTF8Count: Int, characters count: Int) -> (String, Int) {
+        let utf8 = text.utf8
+        let total = utf8.count
+        guard currentUTF8Count < total else {
+            return (text, total)
+        }
+        guard count > 0 else {
+            return safeUTF8Prefix(of: text, targetBytes: currentUTF8Count)
+        }
+
+        let startIndex: String.Index
+        if currentUTF8Count <= 0 {
+            startIndex = text.startIndex
+        } else {
+            var utf8Index = utf8.index(utf8.startIndex, offsetBy: currentUTF8Count)
+            while utf8Index < utf8.endIndex && (utf8[utf8Index] & 0xC0) == 0x80 {
+                utf8Index = utf8.index(after: utf8Index)
+            }
+            if let aligned = utf8Index.samePosition(in: text) {
+                startIndex = aligned
+            } else {
+                return (text, total)
+            }
+        }
+
+        let endIndex = text.index(startIndex, offsetBy: count, limitedBy: text.endIndex) ?? text.endIndex
+        if endIndex >= text.endIndex {
+            return (text, total)
+        }
+        let slice = String(text[..<endIndex])
+        return (slice, slice.utf8.count)
     }
 
     private static func safeUTF8Prefix(of text: String, targetBytes: Int) -> (String, Int) {
@@ -194,6 +253,33 @@ final class StreamingTurnState: ObservableObject {
 
     func prepareForContinuation() {
         isStreamComplete = false
+    }
+
+    func drainToCompletion(with finalText: String, finalReasoning: String? = nil) async {
+        targetText = finalText
+        if let finalReasoning = finalReasoning {
+            targetReasoning = finalReasoning
+        }
+        isStreamComplete = true
+
+        let targetTextBytes = targetText.utf8.count
+        let targetReasoningBytes = targetReasoning.utf8.count
+        if displayedTextUTF8Count != targetTextBytes || displayedReasoningUTF8Count != targetReasoningBytes {
+            if !isUserScrolling {
+                ensureDrainTimer()
+            }
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.45
+            while CFAbsoluteTimeGetCurrent() < deadline {
+                if Task.isCancelled || isUserScrolling {
+                    break
+                }
+                if displayedTextUTF8Count == targetTextBytes && displayedReasoningUTF8Count == targetReasoningBytes {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+        finishImmediate(with: finalText, finalReasoning: finalReasoning)
     }
 
     func finishImmediate(with finalText: String, finalReasoning: String? = nil) {
@@ -642,7 +728,15 @@ class AgentCoordinator: ObservableObject {
                 }
 
                 let finalText = content ?? ""
-                streamingState.finishImmediate(with: finalText, finalReasoning: reasoning)
+                if let calls = toolCalls, !calls.isEmpty {
+                    streamingState.finishImmediate(with: finalText, finalReasoning: reasoning)
+                } else {
+                    await streamingState.drainToCompletion(with: finalText, finalReasoning: reasoning)
+                }
+
+                if isCancelledByUser || Task.isCancelled {
+                    return
+                }
 
                 conversation.messages[msgIndex].content = finalText
                 conversation.messages[msgIndex].reasoningContent = reasoning
