@@ -81,12 +81,13 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var statusColor: Color {
         if hasError { return .orange }
-        return theme.accent
+        if anyExecuting || isStreamingReasoning { return theme.accent }
+        return theme.secondaryText
     }
 
     private var statusIconName: String {
         if hasError { return "exclamationmark.triangle.fill" }
-        if hasTools && !hasReasoning { return "checkmark.circle.fill" }
+        if hasTools && !hasReasoning { return "wrench.and.screwdriver" }
         if hasReasoning && !hasTools { return "brain.head.profile" }
         return "sparkles"
     }
@@ -113,214 +114,180 @@ struct AssistantProcessFoldView: View, Equatable {
         if foundNonWhitespace {
             return tail[tail.startIndex..<lineEnd].trimmingCharacters(in: .whitespaces)
         }
-        return "正在深度思考..."
+        return ""
     }
 
     private var headlineText: String {
         if let latest = latestCall {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
             if latest.isExecuting {
-                return "正在调用: \(cleanName)"
+                return "正在调用 \(cleanName)"
             }
             if latest.error != nil {
-                return "调用异常: \(cleanName)"
+                return "调用异常 · \(cleanName)"
             }
             if isStreamingReasoning {
                 return "深度思考中"
             }
             if hasReasoning {
-                return "思考与工具 · \(cleanName)"
+                return "已思考并调用 \(toolCalls.count) 次工具 · \(cleanName)"
             }
             if toolCalls.count == 1 {
-                return "已调用工具: \(cleanName)"
+                return "已调用 \(cleanName)"
             }
-            return "最新完成: \(cleanName)"
+            return "已调用 \(toolCalls.count) 次工具 · \(cleanName)"
         }
         return isStreamingReasoning ? "深度思考中" : "已深度思考"
     }
 
-    private var subtextLine: String {
-        if let latest = latestCall {
-            if latest.isExecuting {
-                let base = "工具进度 \(completedCount)/\(toolCalls.count)"
-                return hasReasoning ? "\(base) · 含深度思考" : "\(base) · 点击展开"
-            }
-            if let err = latest.error {
-                return "异常: \(err)"
-            }
-            if isStreamingReasoning {
-                return "已调用 \(toolCalls.count) 次工具 · \(reasoningPreviewLine)"
-            }
-            if hasReasoning {
-                return "已深度思考 · 共调用 \(toolCalls.count) 次工具"
-            }
-            return "工具执行成功 · 共调用 \(toolCalls.count) 次"
-        }
-        return reasoningPreviewLine
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 6) {
             Button(action: onToggleExpanded) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     if anyExecuting {
                         ProgressView()
-                            .scaleEffect(0.66)
+                            .scaleEffect(0.62)
                             .tint(theme.accent)
-                            .frame(width: 16, height: 16)
+                            .frame(width: 14, height: 14)
                     } else {
                         Image(systemName: statusIconName)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(statusColor)
-                            .frame(width: 16, height: 16)
+                            .frame(width: 14, height: 14)
                     }
 
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        HStack(spacing: 5) {
-                            Text(headlineText)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(theme.primaryText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                    Text(headlineText)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor((anyExecuting || isStreamingReasoning) ? theme.primaryText : theme.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                            if isStreamingReasoning && !anyExecuting {
-                                ReasoningElapsedBadge(startDate: startDate, theme: theme)
-                            }
-                        }
+                    if isStreamingReasoning && !anyExecuting {
+                        ReasoningElapsedBadge(startDate: startDate, theme: theme)
+                    }
 
-                        if !isExpanded {
-                            Text(subtextLine)
-                                .font(.system(size: 11))
+                    if !isExpanded && !hasTools && hasReasoning {
+                        let preview = reasoningPreviewLine
+                        if !preview.isEmpty {
+                            Text(preview)
+                                .font(.system(size: 11.5))
                                 .foregroundColor(theme.mutedText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
                     }
 
-                    Spacer(minLength: 4)
-
                     if hasTools {
                         Text("\(completedCount)/\(toolCalls.count)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundColor(statusColor)
+                            .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundColor(hasError ? .orange : theme.mutedText)
+                            .fixedSize()
                     }
 
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(theme.mutedText)
+
+                    Spacer(minLength: 0)
                 }
-                .frame(minHeight: 32)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .frame(minHeight: 24)
+                .padding(.vertical, 2)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 0) {
-                    if hasReasoning {
-                        Rectangle()
-                            .fill(theme.border.opacity(0.75))
-                            .frame(height: 1)
+                HStack(alignment: .top, spacing: 10) {
+                    Rectangle()
+                        .fill(theme.border.opacity(0.85))
+                        .frame(width: 1.5)
+                        .padding(.leading, 6)
 
-                        let displayReasoning = reasoningText.count > 12000
-                            ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
-                            : reasoningText
-                        let maxWindowHeight = min(210, max(120, UIScreen.main.bounds.height * 0.25))
-                        let attr = MarkdownRenderCache.shared.nsPlainText(
-                            displayReasoning,
-                            fontSize: 12.5,
-                            weight: .regular,
-                            lineSpacing: 3,
-                            color: UIColor(theme.secondaryText)
-                        )
-                        let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
+                    VStack(alignment: .leading, spacing: 10) {
+                        if hasReasoning {
+                            let displayReasoning = reasoningText.count > 12000
+                                ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
+                                : reasoningText
+                            let maxWindowHeight = min(195, max(110, UIScreen.main.bounds.height * 0.24))
+                            let attr = MarkdownRenderCache.shared.nsPlainText(
+                                displayReasoning,
+                                fontSize: 12.5,
+                                weight: .regular,
+                                lineSpacing: 3,
+                                color: UIColor(theme.secondaryText)
+                            )
+                            let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            if hasTools {
-                                Text("深度思考")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(theme.secondaryText)
-                                    .padding(.horizontal, 10)
-                                    .padding(.top, 7)
-                            }
-
-                            ScrollView(.vertical, showsIndicators: true) {
-                                SelectableRichTextView(
-                                    attributedText: attr,
-                                    renderKey: renderKey,
-                                    accentColor: theme.accent,
-                                    wrapsLines: true
-                                )
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, hasTools ? 4 : 8)
-                            }
-                            .frame(height: maxWindowHeight)
-                        }
-                    }
-
-                    if hasTools {
-                        Rectangle()
-                            .fill(theme.border.opacity(0.75))
-                            .frame(height: 1)
-
-                        let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, toolCalls.count - 4)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            if hasReasoning {
-                                Text("工具调用 · \(toolCalls.count) 次")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(theme.secondaryText)
-                            }
-
-                            if isShowingAllCalls && toolCalls.count > 4 {
-                                Button(action: onToggleShowAll) {
-                                    Label("收起至最近 4 次工具调用", systemImage: "arrow.down")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundColor(theme.accent)
+                            VStack(alignment: .leading, spacing: 4) {
+                                if hasTools {
+                                    Text("深度思考")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(theme.mutedText)
                                 }
-                                .buttonStyle(.plain)
-                            }
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                ForEach(firstDisplayedIndex..<toolCalls.count, id: \.self) { index in
-                                    ToolCallCardView(
-                                        toolCall: toolCalls[index],
-                                        theme: theme,
-                                        stepNumber: index + 1,
-                                        isExpanded: expandedCallIndices.contains(index),
-                                        onToggleExpanded: { onToggleCall(index) }
+                                ScrollView(.vertical, showsIndicators: true) {
+                                    SelectableRichTextView(
+                                        attributedText: attr,
+                                        renderKey: renderKey,
+                                        accentColor: theme.accent,
+                                        wrapsLines: true
                                     )
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                            }
-
-                            if !isShowingAllCalls && firstDisplayedIndex > 0 {
-                                Button(action: onToggleShowAll) {
-                                    Label("显示全部 \(toolCalls.count) 次工具调用", systemImage: "arrow.up")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundColor(theme.accent)
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.top, 2)
+                                .frame(height: maxWindowHeight)
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+
+                        if hasTools {
+                            let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, toolCalls.count - 4)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                if hasReasoning {
+                                    Text("工具调用 · \(toolCalls.count) 次")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(theme.mutedText)
+                                }
+
+                                if isShowingAllCalls && toolCalls.count > 4 {
+                                    Button(action: onToggleShowAll) {
+                                        Label("收起至最近 4 次工具调用", systemImage: "arrow.down")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(theme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(firstDisplayedIndex..<toolCalls.count, id: \.self) { index in
+                                        ToolCallCardView(
+                                            toolCall: toolCalls[index],
+                                            theme: theme,
+                                            stepNumber: index + 1,
+                                            isExpanded: expandedCallIndices.contains(index),
+                                            onToggleExpanded: { onToggleCall(index) }
+                                        )
+                                    }
+                                }
+
+                                if !isShowingAllCalls && firstDisplayedIndex > 0 {
+                                    Button(action: onToggleShowAll) {
+                                        Label("显示全部 \(toolCalls.count) 次工具调用", systemImage: "arrow.up")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(theme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.top, 2)
+                                }
+                            }
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 2)
                 }
                 .transition(.identity)
             }
         }
         .frame(width: width, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(theme.elevatedBackground.opacity(0.62))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .stroke(theme.border, lineWidth: 1)
-        )
         .animation(nil, value: isExpanded)
         .animation(nil, value: isShowingAllCalls)
         .transaction { transaction in
