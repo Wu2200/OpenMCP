@@ -13,22 +13,20 @@ final class StreamingTurnState: ObservableObject {
 
     private var targetText: String = ""
     private var targetReasoning: String = ""
-    private var displayedTextUTF8Count: Int = 0
-    private var displayedReasoningUTF8Count: Int = 0
+    private var lastCommittedTextUTF8Count: Int = 0
+    private var lastCommittedReasoningUTF8Count: Int = 0
     private var isStreamComplete: Bool = false
     private var isUserScrolling: Bool = false
-    private var drainTimer: Timer? = nil
-    private var currentTimerInterval: TimeInterval = 0
+    private var flushTimer: Timer? = nil
 
-    private static let normalTickInterval: TimeInterval = 0.022
-    private static let scrollingTickInterval: TimeInterval = 0.085
+    private static let chunkFlushInterval: TimeInterval = 0.095
 
     func begin(messageId: String) {
-        stopDrainTimer()
+        stopFlushTimer()
         targetText = ""
         targetReasoning = ""
-        displayedTextUTF8Count = 0
-        displayedReasoningUTF8Count = 0
+        lastCommittedTextUTF8Count = 0
+        lastCommittedReasoningUTF8Count = 0
         isStreamComplete = false
 
         var transaction = Transaction()
@@ -47,9 +45,9 @@ final class StreamingTurnState: ObservableObject {
         guard isUserScrolling != scrolling else { return }
         isUserScrolling = scrolling
         if scrolling {
-            stopDrainTimer()
-        } else if displayedTextUTF8Count != targetText.utf8.count || displayedReasoningUTF8Count != targetReasoning.utf8.count {
-            ensureDrainTimer()
+            stopFlushTimer()
+        } else if lastCommittedTextUTF8Count != targetText.utf8.count || lastCommittedReasoningUTF8Count != targetReasoning.utf8.count {
+            flushAccumulatedChunks()
         }
     }
 
@@ -58,14 +56,14 @@ final class StreamingTurnState: ObservableObject {
         targetText = newText
         guard !isUserScrolling else { return }
 
-        if displayedTextUTF8Count == 0 && !newText.isEmpty {
-            let (initialSlice, byteCount) = Self.advancePrefix(of: newText, currentUTF8Count: 0, characters: 1)
-            displayedTextUTF8Count = byteCount
-            commitDisplayed(text: initialSlice, reasoning: nil, streamingReasoning: false)
-        } else if isStreamingReasoning {
+        if lastCommittedTextUTF8Count == 0 && !newText.isEmpty {
+            flushAccumulatedChunks()
+            return
+        }
+        if isStreamingReasoning {
             commitDisplayed(text: nil, reasoning: nil, streamingReasoning: false)
         }
-        ensureDrainTimer()
+        ensureFlushTimer()
     }
 
     func pushPartialReasoning(_ newReasoning: String) {
@@ -73,166 +71,54 @@ final class StreamingTurnState: ObservableObject {
         targetReasoning = newReasoning
         guard !isUserScrolling else { return }
 
-        let stillOnlyReasoning = targetText.isEmpty && !newReasoning.isEmpty
-        if displayedReasoningUTF8Count == 0 && !newReasoning.isEmpty {
-            let (initialSlice, byteCount) = Self.advancePrefix(of: newReasoning, currentUTF8Count: 0, characters: 2)
-            displayedReasoningUTF8Count = byteCount
-            commitDisplayed(text: nil, reasoning: initialSlice, streamingReasoning: stillOnlyReasoning)
+        if lastCommittedReasoningUTF8Count == 0 && !newReasoning.isEmpty {
+            flushAccumulatedChunks()
+            return
         }
-        ensureDrainTimer()
+        ensureFlushTimer()
     }
 
-    private func ensureDrainTimer() {
-        guard !isUserScrolling, drainTimer == nil else { return }
-        currentTimerInterval = Self.normalTickInterval
-        let timer = Timer(timeInterval: Self.normalTickInterval, repeats: true) { [weak self] _ in
+    private func ensureFlushTimer() {
+        guard !isUserScrolling, flushTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.chunkFlushInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.tickDrain()
+                self?.tickFlush()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
-        drainTimer = timer
+        flushTimer = timer
     }
 
-    private func stopDrainTimer() {
-        drainTimer?.invalidate()
-        drainTimer = nil
-        currentTimerInterval = 0
+    private func stopFlushTimer() {
+        flushTimer?.invalidate()
+        flushTimer = nil
     }
 
-    private func tickDrain() {
-        var nextText: String? = nil
-        var nextReasoning: String? = nil
-
-        let targetReasoningBytes = targetReasoning.utf8.count
-        if displayedReasoningUTF8Count != targetReasoningBytes {
-            if targetReasoningBytes < displayedReasoningUTF8Count {
-                displayedReasoningUTF8Count = targetReasoningBytes
-                nextReasoning = targetReasoning
-            } else {
-                let remaining = targetReasoningBytes - displayedReasoningUTF8Count
-                let stepChars: Int
-                if isStreamComplete {
-                    stepChars = max(6, remaining / 18)
-                } else if remaining > 900 {
-                    stepChars = min(24, max(8, remaining / 60))
-                } else if remaining > 300 {
-                    stepChars = 6
-                } else if remaining > 90 {
-                    stepChars = 3
-                } else {
-                    stepChars = 2
-                }
-                let (slice, actualBytes) = Self.advancePrefix(
-                    of: targetReasoning,
-                    currentUTF8Count: displayedReasoningUTF8Count,
-                    characters: stepChars
-                )
-                displayedReasoningUTF8Count = actualBytes
-                nextReasoning = slice
-            }
+    private func tickFlush() {
+        flushAccumulatedChunks()
+        if lastCommittedTextUTF8Count == targetText.utf8.count && lastCommittedReasoningUTF8Count == targetReasoning.utf8.count {
+            stopFlushTimer()
         }
+    }
 
+    private func flushAccumulatedChunks() {
         let targetTextBytes = targetText.utf8.count
-        if displayedTextUTF8Count != targetTextBytes {
-            if targetTextBytes < displayedTextUTF8Count {
-                displayedTextUTF8Count = targetTextBytes
-                nextText = targetText
-            } else {
-                let remainingBytes = targetTextBytes - displayedTextUTF8Count
-                let stepChars: Int
-                if isStreamComplete {
-                    stepChars = max(3, remainingBytes / 24)
-                } else if remainingBytes > 1500 {
-                    stepChars = min(24, max(8, remainingBytes / 80))
-                } else if remainingBytes > 600 {
-                    stepChars = 8
-                } else if remainingBytes > 240 {
-                    stepChars = 4
-                } else if remainingBytes > 90 {
-                    stepChars = 2
-                } else {
-                    stepChars = 1
-                }
-                let (slice, actualBytes) = Self.advancePrefix(
-                    of: targetText,
-                    currentUTF8Count: displayedTextUTF8Count,
-                    characters: stepChars
-                )
-                displayedTextUTF8Count = actualBytes
-                nextText = slice
-            }
+        let targetReasoningBytes = targetReasoning.utf8.count
+
+        let nextText: String? = (lastCommittedTextUTF8Count != targetTextBytes) ? targetText : nil
+        let nextReasoning: String? = (lastCommittedReasoningUTF8Count != targetReasoningBytes) ? targetReasoning : nil
+
+        if nextText != nil {
+            lastCommittedTextUTF8Count = targetTextBytes
+        }
+        if nextReasoning != nil {
+            lastCommittedReasoningUTF8Count = targetReasoningBytes
         }
 
         let nextStreamingReasoning = (targetTextBytes == 0 && targetReasoningBytes > 0 && !isStreamComplete)
         if nextText != nil || nextReasoning != nil || isStreamingReasoning != nextStreamingReasoning {
             commitDisplayed(text: nextText, reasoning: nextReasoning, streamingReasoning: nextStreamingReasoning)
         }
-
-        if displayedTextUTF8Count == targetTextBytes && displayedReasoningUTF8Count == targetReasoningBytes {
-            stopDrainTimer()
-        }
-    }
-
-    private static func advancePrefix(of text: String, currentUTF8Count: Int, characters count: Int) -> (String, Int) {
-        let utf8 = text.utf8
-        let total = utf8.count
-        guard currentUTF8Count < total else {
-            return (text, total)
-        }
-        guard count > 0 else {
-            return safeUTF8Prefix(of: text, targetBytes: currentUTF8Count)
-        }
-
-        let startIndex: String.Index
-        if currentUTF8Count <= 0 {
-            startIndex = text.startIndex
-        } else {
-            var utf8Index = utf8.index(utf8.startIndex, offsetBy: currentUTF8Count)
-            while utf8Index < utf8.endIndex && (utf8[utf8Index] & 0xC0) == 0x80 {
-                utf8Index = utf8.index(after: utf8Index)
-            }
-            if let aligned = utf8Index.samePosition(in: text) {
-                startIndex = aligned
-            } else {
-                return (text, total)
-            }
-        }
-
-        let endIndex = text.index(startIndex, offsetBy: count, limitedBy: text.endIndex) ?? text.endIndex
-        if endIndex >= text.endIndex {
-            return (text, total)
-        }
-        let slice = String(text[..<endIndex])
-        return (slice, slice.utf8.count)
-    }
-
-    private static func safeUTF8Prefix(of text: String, targetBytes: Int) -> (String, Int) {
-        let utf8 = text.utf8
-        let total = utf8.count
-        guard targetBytes < total else {
-            return (text, total)
-        }
-        guard targetBytes > 0 else {
-            return ("", 0)
-        }
-
-        var utf8Index = utf8.index(utf8.startIndex, offsetBy: targetBytes)
-        while utf8Index < utf8.endIndex && (utf8[utf8Index] & 0xC0) == 0x80 {
-            utf8Index = utf8.index(after: utf8Index)
-        }
-
-        guard let scalarIndex = utf8Index.samePosition(in: text), scalarIndex < text.endIndex else {
-            return (text, total)
-        }
-
-        let composedRange = text.rangeOfComposedCharacterSequence(at: scalarIndex)
-        let alignedIndex = composedRange.lowerBound < scalarIndex ? composedRange.upperBound : scalarIndex
-        if alignedIndex >= text.endIndex {
-            return (text, total)
-        }
-        let slice = String(text[..<alignedIndex])
-        return (slice, slice.utf8.count)
     }
 
     private func commitDisplayed(text: String?, reasoning: String?, streamingReasoning: Bool?) {
@@ -255,51 +141,24 @@ final class StreamingTurnState: ObservableObject {
         isStreamComplete = false
     }
 
-    func drainToCompletion(with finalText: String, finalReasoning: String? = nil) async {
-        targetText = finalText
-        if let finalReasoning = finalReasoning {
-            targetReasoning = finalReasoning
-        }
-        isStreamComplete = true
-
-        let targetTextBytes = targetText.utf8.count
-        let targetReasoningBytes = targetReasoning.utf8.count
-        if displayedTextUTF8Count != targetTextBytes || displayedReasoningUTF8Count != targetReasoningBytes {
-            if !isUserScrolling {
-                ensureDrainTimer()
-            }
-            let deadline = CFAbsoluteTimeGetCurrent() + 0.45
-            while CFAbsoluteTimeGetCurrent() < deadline {
-                if Task.isCancelled || isUserScrolling {
-                    break
-                }
-                if displayedTextUTF8Count == targetTextBytes && displayedReasoningUTF8Count == targetReasoningBytes {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 25_000_000)
-            }
-        }
-        finishImmediate(with: finalText, finalReasoning: finalReasoning)
-    }
-
     func finishImmediate(with finalText: String, finalReasoning: String? = nil) {
-        stopDrainTimer()
+        stopFlushTimer()
         targetText = finalText
-        displayedTextUTF8Count = finalText.utf8.count
+        lastCommittedTextUTF8Count = finalText.utf8.count
         if let finalReasoning = finalReasoning {
             targetReasoning = finalReasoning
-            displayedReasoningUTF8Count = finalReasoning.utf8.count
+            lastCommittedReasoningUTF8Count = finalReasoning.utf8.count
         }
         isStreamComplete = true
         commitDisplayed(text: finalText, reasoning: finalReasoning, streamingReasoning: false)
     }
 
     func reset() {
-        stopDrainTimer()
+        stopFlushTimer()
         targetText = ""
         targetReasoning = ""
-        displayedTextUTF8Count = 0
-        displayedReasoningUTF8Count = 0
+        lastCommittedTextUTF8Count = 0
+        lastCommittedReasoningUTF8Count = 0
         isStreamComplete = false
         isUserScrolling = false
 
@@ -728,15 +587,7 @@ class AgentCoordinator: ObservableObject {
                 }
 
                 let finalText = content ?? ""
-                if let calls = toolCalls, !calls.isEmpty {
-                    streamingState.finishImmediate(with: finalText, finalReasoning: reasoning)
-                } else {
-                    await streamingState.drainToCompletion(with: finalText, finalReasoning: reasoning)
-                }
-
-                if isCancelledByUser || Task.isCancelled {
-                    return
-                }
+                streamingState.finishImmediate(with: finalText, finalReasoning: reasoning)
 
                 conversation.messages[msgIndex].content = finalText
                 conversation.messages[msgIndex].reasoningContent = reasoning
