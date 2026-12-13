@@ -521,7 +521,7 @@ class OpenAIService {
                 accumulatedReasoning += rPiece
                 let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = now - lastReasoningYieldTime
-                if wasEmpty || elapsed >= 0.06 {
+                if wasEmpty || elapsed >= 0.03 {
                     lastReasoningYieldTime = now
                     lastFlushedReasoningLength = accumulatedReasoning.count
                     await onReasoningUpdate?(accumulatedReasoning)
@@ -533,7 +533,7 @@ class OpenAIService {
                 accumulatedContent += piece
                 let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = now - lastYieldTime
-                if wasEmpty || elapsed >= 0.06 {
+                if wasEmpty || elapsed >= 0.03 {
                     lastYieldTime = now
                     lastFlushedLength = accumulatedContent.count
                     await onPartialUpdate?(accumulatedContent)
