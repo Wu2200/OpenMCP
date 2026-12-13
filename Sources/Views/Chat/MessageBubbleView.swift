@@ -24,28 +24,12 @@ struct TurnActionButtonsView: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            actionIconButton(
-                systemName: "arrow.clockwise",
-                accessibilityLabel: "重试",
-                tint: isGenerating ? theme.mutedText : theme.secondaryText,
-                isDisabled: isGenerating,
-                action: onRetry
-            )
-
-            actionIconButton(
-                systemName: "pencil",
-                accessibilityLabel: "编辑",
-                tint: isGenerating ? theme.mutedText : theme.secondaryText,
-                isDisabled: isGenerating,
-                action: onEdit
-            )
-
+        HStack(spacing: 12) {
             if hasCopyTarget {
                 actionIconButton(
                     systemName: isCopied ? "checkmark" : "doc.on.doc",
                     accessibilityLabel: isCopied ? "已复制" : "复制",
-                    tint: isCopied ? theme.accent : theme.secondaryText,
+                    tint: isCopied ? theme.accent : theme.secondaryText.opacity(0.82),
                     isDisabled: false
                 ) {
                     UIPasteboard.general.string = copyText
@@ -57,9 +41,25 @@ struct TurnActionButtonsView: View, Equatable {
             }
 
             actionIconButton(
+                systemName: "arrow.clockwise",
+                accessibilityLabel: "重试",
+                tint: isGenerating ? theme.mutedText.opacity(0.45) : theme.secondaryText.opacity(0.82),
+                isDisabled: isGenerating,
+                action: onRetry
+            )
+
+            actionIconButton(
+                systemName: "pencil",
+                accessibilityLabel: "编辑",
+                tint: isGenerating ? theme.mutedText.opacity(0.45) : theme.secondaryText.opacity(0.82),
+                isDisabled: isGenerating,
+                action: onEdit
+            )
+
+            actionIconButton(
                 systemName: "trash",
                 accessibilityLabel: "删除",
-                tint: isGenerating ? theme.mutedText : Color.red.opacity(0.78),
+                tint: isGenerating ? theme.mutedText.opacity(0.45) : theme.secondaryText.opacity(0.72),
                 isDisabled: isGenerating,
                 action: onDelete
             )
@@ -82,14 +82,10 @@ struct TurnActionButtonsView: View, Equatable {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 13, weight: .regular))
                 .foregroundColor(tint)
-                .frame(width: 28, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(theme.elevatedBackground.opacity(0.55))
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
