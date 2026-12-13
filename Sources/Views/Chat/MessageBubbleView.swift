@@ -81,6 +81,7 @@ struct ReasoningFoldCardView: View, Equatable {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(theme.mutedText)
                 }
+                .frame(minHeight: 20)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .contentShape(Rectangle())
@@ -117,6 +118,9 @@ struct ReasoningFoldCardView: View, Equatable {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+        .transaction { transaction in
+            transaction.animation = nil
+        }
     }
 }
 
@@ -560,9 +564,9 @@ struct MessageBubbleView: View, Equatable {
             .buttonStyle(.plain)
             .disabled(isGenerating)
 
-            Divider()
-                .frame(height: 12)
-                .overlay(theme.border)
+            Rectangle()
+                .fill(theme.border)
+                .frame(width: 1, height: 12)
 
             Button {
                 guard !isGenerating else { return }
@@ -590,9 +594,9 @@ struct MessageBubbleView: View, Equatable {
             .disabled(isGenerating)
 
             if !copyTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Divider()
-                    .frame(height: 12)
-                    .overlay(theme.border)
+                Rectangle()
+                    .fill(theme.border)
+                    .frame(width: 1, height: 12)
 
                 Button {
                     UIPasteboard.general.string = copyTarget
@@ -615,9 +619,9 @@ struct MessageBubbleView: View, Equatable {
                 .buttonStyle(.plain)
             }
 
-            Divider()
-                .frame(height: 12)
-                .overlay(theme.border)
+            Rectangle()
+                .fill(theme.border)
+                .frame(width: 1, height: 12)
 
             Button {
                 guard !isGenerating else { return }
@@ -639,6 +643,7 @@ struct MessageBubbleView: View, Equatable {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
+        .fixedSize(horizontal: false, vertical: true)
         .background(theme.cardBackground)
         .clipShape(Capsule())
         .overlay(
@@ -646,6 +651,9 @@ struct MessageBubbleView: View, Equatable {
                 .stroke(theme.border, lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(theme.isDark ? 0.22 : 0.05), radius: 5, x: 0, y: 2)
+        .transaction { transaction in
+            transaction.animation = nil
+        }
     }
 
     private func editEditorBox(allowResend: Bool) -> some View {
