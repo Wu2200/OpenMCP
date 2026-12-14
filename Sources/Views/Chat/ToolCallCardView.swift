@@ -114,6 +114,10 @@ struct AssistantProcessFoldView: View, Equatable {
         toolCalls.contains { $0.error != nil }
     }
 
+    private var shouldShowHeaderError: Bool {
+        !isLiveGenerating && hasError && !hasBodyText
+    }
+
     private var isWaitingNextStep: Bool {
         isLiveGenerating && !anyExecuting && !isStreamingReasoning && !hasBodyText
     }
@@ -126,7 +130,7 @@ struct AssistantProcessFoldView: View, Equatable {
         if anyExecuting { return theme.accent }
         if isStreamingReasoning || isWaitingNextStep { return theme.accent }
         if isLiveGenerating && !hasTools && !hasReasoning { return theme.accent }
-        if hasError { return .orange }
+        if shouldShowHeaderError { return .orange }
         return theme.secondaryText
     }
 
@@ -135,7 +139,7 @@ struct AssistantProcessFoldView: View, Equatable {
         if isStreamingReasoning { return "brain.head.profile" }
         if isWaitingNextStep { return "sparkles" }
         if isLiveGenerating && !hasTools && !hasReasoning { return "sparkles" }
-        if hasError { return "exclamationmark.triangle.fill" }
+        if shouldShowHeaderError { return "exclamationmark.triangle.fill" }
         if hasTools && hasReasoning { return "sparkles" }
         if hasTools { return "wrench.and.screwdriver" }
         if hasReasoning { return "brain.head.profile" }
@@ -163,7 +167,7 @@ struct AssistantProcessFoldView: View, Equatable {
         }
         if let latest = latestCall {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
-            if hasError {
+            if shouldShowHeaderError {
                 return toolCalls.count == 1 ? "调用异常 · \(cleanName)" : "工具调用异常 · \(toolCalls.count) 次"
             }
             if hasReasoning {
