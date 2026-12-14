@@ -402,7 +402,7 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, let reasoningContent, _, _, _, _):
+        case .assistantProcess(_, let toolCalls, let reasoningContent, let steps, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if toolCalls.isEmpty && !hasReasoning {
                 return 26
@@ -410,14 +410,18 @@ private final class ChatRowHeightCache {
             if !foldState.isProcessExpanded {
                 return 32
             }
-            var total: CGFloat = 36
-            if hasReasoning {
-                total += min(480, max(60, CGFloat(reasoningContent.count) * 0.25))
+            if toolCalls.isEmpty && hasReasoning && steps.filter({ !$0.trimmedReasoning.isEmpty }).count <= 1 {
+                return 36 + min(480, max(60, CGFloat(reasoningContent.count) * 0.25))
             }
-            if !toolCalls.isEmpty {
-                total += CGFloat(toolCalls.count) * 28
-                total += CGFloat(foldState.expandedToolCallIndices.count) * 115
+            let reasoningStepCount = max(hasReasoning ? 1 : 0, steps.filter { !$0.trimmedReasoning.isEmpty }.count)
+            let totalEntries = toolCalls.count + reasoningStepCount
+            let displayedEntries = foldState.isShowingAllToolCalls ? totalEntries : min(4, totalEntries)
+            var total: CGFloat = 36 + CGFloat(displayedEntries) * 28
+            if totalEntries > 4 {
+                total += 22
             }
+            total += CGFloat(foldState.expandedToolCallIndices.count) * 115
+            total += CGFloat(foldState.expandedReasoningIds.count) * 120
             return total
 
         case .assistantProse(_, _, let text, let topInset, let bottomInset):
@@ -655,7 +659,9 @@ private struct ChatRowHostedView: View {
     let onDismissLivePreview: (String) -> Void
     let onToggleShowAllTools: (String) -> Void
     let onToggleToolCall: (String, Int) -> Void
+    let onToggleReasoning: (String, String) -> Void
     let onInspectLiveToolCall: (String, Int) -> Void
+    let onInspectLiveReasoning: (String, String) -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
@@ -694,7 +700,9 @@ private struct ChatRowHostedView: View {
                     onDismissLivePreview: { onDismissLivePreview(turn.id) },
                     onToggleShowAllTools: { onToggleShowAllTools(turn.id) },
                     onToggleToolCall: { idx in onToggleToolCall(turn.id, idx) },
+                    onToggleReasoning: { rid in onToggleReasoning(turn.id, rid) },
                     onInspectLiveToolCall: { idx in onInspectLiveToolCall(turn.id, idx) },
+                    onInspectLiveReasoning: { rid in onInspectLiveReasoning(turn.id, rid) },
                     streamingState: streamingState
                 )
 
@@ -725,9 +733,11 @@ private struct ChatRowHostedView: View {
                     isExpanded: foldState.isProcessExpanded,
                     isShowingAllCalls: foldState.isShowingAllToolCalls,
                     expandedCallIndices: foldState.expandedToolCallIndices,
+                    expandedReasoningIds: foldState.expandedReasoningIds,
                     onToggleExpanded: { onToggleProcess(turnId) },
                     onToggleShowAll: { onToggleShowAllTools(turnId) },
-                    onToggleCall: { idx in onToggleToolCall(turnId, idx) }
+                    onToggleCall: { idx in onToggleToolCall(turnId, idx) },
+                    onToggleReasoning: { rid in onToggleReasoning(turnId, rid) }
                 )
                 .equatable()
                 .frame(width: rowAvailableWidth, alignment: .center)
@@ -2021,10 +2031,25 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     }
                 }
             },
+            onToggleReasoning: { [weak self] turnId, reasoningId in
+                self?.performFoldUpdate(forTurnId: turnId) { state in
+                    if state.expandedReasoningIds.contains(reasoningId) {
+                        state.expandedReasoningIds.remove(reasoningId)
+                    } else {
+                        state.expandedReasoningIds.insert(reasoningId)
+                    }
+                }
+            },
             onInspectLiveToolCall: { [weak self] turnId, callIndex in
                 self?.performFoldUpdate(forTurnId: turnId) { state in
                     state.isProcessExpanded = true
                     state.expandedToolCallIndices.insert(callIndex)
+                }
+            },
+            onInspectLiveReasoning: { [weak self] turnId, reasoningId in
+                self?.performFoldUpdate(forTurnId: turnId) { state in
+                    state.isProcessExpanded = true
+                    state.expandedReasoningIds.insert(reasoningId)
                 }
             },
             onPreviewAttachment: { [weak self] att in self?.onPreviewAttachment?(att) },
