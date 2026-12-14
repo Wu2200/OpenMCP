@@ -299,11 +299,9 @@ struct AssistantProcessFoldView: View, Equatable {
                             let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, toolCalls.count - 4)
 
                             VStack(alignment: .leading, spacing: 4) {
-                                if hasReasoning {
-                                    Text("工具调用 · \(toolCalls.count) 次")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(theme.mutedText)
-                                }
+                                Text("工具调用 · \(toolCalls.count) 次")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(theme.mutedText)
 
                                 if isShowingAllCalls && toolCalls.count > 4 {
                                     Button(action: onToggleShowAll) {
@@ -359,8 +357,8 @@ struct AssistantProcessFoldView: View, Equatable {
     private var livePreviewSection: some View {
         let previewStart = max(0, toolCalls.count - 3)
         let tailText = liveReasoningTail
-        let showReasoningSnippet = !tailText.isEmpty && (!hasTools || isStreamingReasoning)
-        let hasHiddenHistory = toolCalls.count > 3 || (hasReasoning && (!showReasoningSnippet || reasoningText.count > 160))
+        let showReasoningSnippet = !tailText.isEmpty
+        let hasHiddenHistory = toolCalls.count > 3 || (hasReasoning && reasoningText.count > 160)
 
         return HStack(alignment: .top, spacing: 10) {
             Rectangle()
@@ -368,19 +366,31 @@ struct AssistantProcessFoldView: View, Equatable {
                 .frame(width: 1.5)
                 .padding(.leading, 6)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 if showReasoningSnippet {
-                    Text(tailText)
-                        .font(.system(size: 12))
-                        .foregroundColor(theme.secondaryText.opacity(0.9))
-                        .lineSpacing(2.5)
-                        .lineLimit(4)
-                        .truncationMode(.head)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        if hasTools {
+                            Text("深度思考")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(theme.mutedText)
+                        }
+
+                        Text(tailText)
+                            .font(.system(size: 12))
+                            .foregroundColor(theme.secondaryText.opacity(0.92))
+                            .lineSpacing(2.5)
+                            .lineLimit(4)
+                            .truncationMode(.head)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
 
                 if hasTools {
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("工具调用 · \(toolCalls.count) 次")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(theme.mutedText)
+
                         ForEach(previewStart..<toolCalls.count, id: \.self) { index in
                             let call = toolCalls[index]
                             let isLatest = (index == toolCalls.count - 1)
