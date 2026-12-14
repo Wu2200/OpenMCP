@@ -39,13 +39,85 @@ final class LocalWorkspaceManager: ObservableObject {
 
     @Published private(set) var files: [WorkspaceFileItem] = []
 
+    private final class MetadataCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasPopulated = false
+        private var entries: [String: (lineCount: Int, fileSize: Int)] = [:]
+
+        func update(from items: [WorkspaceFileItem]) {
+            var next: [String: (lineCount: Int, fileSize: Int)] = [:]
+            next.reserveCapacity(items.count)
+            for item in items {
+                next[item.relativePath] = (item.lineCount, item.fileSize)
+            }
+            lock.lock()
+            entries = next
+            hasPopulated = true
+            lock.unlock()
+        }
+
+        func lookup(_ relativePath: String) -> (populated: Bool, entry: (lineCount: Int, fileSize: Int)?) {
+            lock.lock()
+            let result = (hasPopulated, entries[relativePath])
+            lock.unlock()
+            return result
+        }
+    }
+
+    nonisolated static var workspaceRootURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("Workspace", isDirectory: true)
+    }
+
+    private static let metadataCache = MetadataCacheBox()
+
     let rootURL: URL
+    private var foregroundObserver: NSObjectProtocol?
 
     private init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        self.rootURL = docs.appendingPathComponent("Workspace", isDirectory: true)
+        self.rootURL = Self.workspaceRootURL
         ensureRootDirectory()
         refreshFiles()
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                LocalWorkspaceManager.shared.refreshFiles()
+            }
+        }
+    }
+
+    nonisolated static func formatByteSize(_ byteCount: Int) -> String {
+        if byteCount < 1024 {
+            return "\(byteCount) B"
+        } else if byteCount < 1024 * 1024 {
+            return String(format: "%.1f KB", Double(byteCount) / 1024.0)
+        } else {
+            return String(format: "%.2f MB", Double(byteCount) / (1024.0 * 1024.0))
+        }
+    }
+
+    nonisolated static func liveSummaryText(for relativePath: String, fallback: String) -> String {
+        guard let normalized = try? normalizeRelativePath(relativePath) else {
+            return fallback
+        }
+        let snapshot = metadataCache.lookup(normalized)
+
+        if snapshot.populated {
+            if let cached = snapshot.entry {
+                return "本地文件 · \(cached.lineCount) 行 · \(formatByteSize(cached.fileSize))"
+            }
+            return "本地文件（已移除）"
+        }
+
+        if let url = try? resolvedURL(for: normalized),
+           FileManager.default.fileExists(atPath: url.path),
+           let data = try? Data(contentsOf: url) {
+            return "本地文件 · \(countLines(in: data)) 行 · \(formatByteSize(data.count))"
+        }
+        return fallback
     }
 
     private func ensureRootDirectory() {
@@ -101,10 +173,11 @@ final class LocalWorkspaceManager: ObservableObject {
             }
             return $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
         }
+        Self.metadataCache.update(from: collected)
         files = collected
     }
 
-    static func countLines(in data: Data) -> Int {
+    nonisolated static func countLines(in data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
         var lines = 1
         for byte in data where byte == 0x0A {
@@ -116,7 +189,7 @@ final class LocalWorkspaceManager: ObservableObject {
         return lines
     }
 
-    static func countLines(in text: String) -> Int {
+    nonisolated static func countLines(in text: String) -> Int {
         guard !text.isEmpty else { return 0 }
         var lines = 1
         for byte in text.utf8 where byte == 0x0A {
@@ -128,7 +201,7 @@ final class LocalWorkspaceManager: ObservableObject {
         return lines
     }
 
-    func normalizeRelativePath(_ rawPath: String) throws -> String {
+    nonisolated static func normalizeRelativePath(_ rawPath: String) throws -> String {
         let trimmed = rawPath
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")
@@ -157,9 +230,10 @@ final class LocalWorkspaceManager: ObservableObject {
         return parts.joined(separator: "/")
     }
 
-    private func resolvedURL(for normalizedPath: String) throws -> URL {
-        let candidate = rootURL.appendingPathComponent(normalizedPath, isDirectory: false).standardizedFileURL
-        let rootPath = rootURL.standardizedFileURL.path
+    nonisolated static func resolvedURL(for normalizedPath: String) throws -> URL {
+        let root = workspaceRootURL
+        let candidate = root.appendingPathComponent(normalizedPath, isDirectory: false).standardizedFileURL
+        let rootPath = root.standardizedFileURL.path
         guard candidate.path.hasPrefix(rootPath + "/") else {
             throw NSError(
                 domain: "LocalWorkspace",
@@ -168,6 +242,14 @@ final class LocalWorkspaceManager: ObservableObject {
             )
         }
         return candidate
+    }
+
+    func normalizeRelativePath(_ rawPath: String) throws -> String {
+        try Self.normalizeRelativePath(rawPath)
+    }
+
+    private func resolvedURL(for normalizedPath: String) throws -> URL {
+        try Self.resolvedURL(for: normalizedPath)
     }
 
     func item(for relativePath: String) -> WorkspaceFileItem? {
@@ -222,6 +304,20 @@ final class LocalWorkspaceManager: ObservableObject {
             lineCount: Self.countLines(in: data),
             updatedAt: Date()
         )
+    }
+
+    @discardableResult
+    func saveImportedFile(preferredName: String, content: String) throws -> WorkspaceFileItem {
+        let normalized = try normalizeRelativePath(preferredName)
+        refreshFiles()
+        if let existing = item(for: normalized) {
+            if readRawText(relativePath: normalized) == content {
+                return existing
+            }
+            let uniquePath = uniqueSuggestedPath(preferredName: normalized)
+            return try saveFile(relativePath: uniquePath, content: content)
+        }
+        return try saveFile(relativePath: normalized, content: content)
     }
 
     func deleteFile(relativePath: String) throws {
@@ -476,11 +572,12 @@ final class LocalWorkspaceManager: ObservableObject {
         let extra = files.count > 40 ? "\n- ... 另有 \(files.count - 40) 个文件可通过 workspace_list_files 查看" : ""
         return """
         [本地工作区文件]
-        以下文件已保存在应用本地工作区，可通过 workspace_read_file / workspace_search_files / workspace_edit_file / workspace_write_file 直接读取与原地修改：
+        以下文件已保存在应用本地工作区，可通过 workspace_list_files / workspace_read_file / workspace_search_files / workspace_edit_file / workspace_write_file / workspace_delete_file 直接管理与原地修改：
         \(listed.joined(separator: "\n"))\(extra)
         本地文件工作规范：
-        1. 用户上传或引用本地工作区文件时，请按需读取并直接调用 workspace_edit_file / workspace_write_file 原地修改该文件；
-        2. 修改完成后，只需用中文简要说明改了哪些位置与原因，不要在回复中重复贴出修改后的完整脚本。
+        1. 你无法直接访问用户设备 Shell 或外部沙盒，用户上传或引用本地工作区文件时，请通过 workspace_read_file 按需读取，并优先使用 workspace_edit_file 原地局部修改；
+        2. 修改完成后，只需在回复中简述修改摘要（改动位置、行数、原因），不要重复贴出完整脚本；
+        3. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
         """
     }
 
@@ -589,7 +686,7 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": writeFileName,
-                "description": "在本地工作区创建新文件或整文件覆写保存脚本/文档。",
+                "description": "在本地工作区创建新文件；若目标文件已存在且确需整文件覆盖，必须显式传入 overwrite=true（局部修改请优先使用 workspace_edit_file）。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -600,6 +697,10 @@ enum LocalWorkspaceTools {
                         "content": [
                             "type": "string",
                             "description": "完整的文件文本内容"
+                        ],
+                        "overwrite": [
+                            "type": "boolean",
+                            "description": "可选，目标文件已存在时必须传入 true 才允许整文件覆盖；默认 false"
                         ]
                     ],
                     "required": ["path", "content"]
@@ -647,16 +748,20 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": deleteFileName,
-                "description": "从本地工作区删除指定文件。",
+                "description": "从本地工作区删除指定文件（破坏性操作，仅在用户明确要求删除时调用并传入 confirm=true）。",
                 "parameters": [
                     "type": "object",
                     "properties": [
                         "path": [
                             "type": "string",
                             "description": "要删除的文件相对路径"
+                        ],
+                        "confirm": [
+                            "type": "boolean",
+                            "description": "必须传入 true 才执行删除；默认禁止静默删除"
                         ]
                     ],
-                    "required": ["path"]
+                    "required": ["path", "confirm"]
                 ]
             ]
         ]
@@ -711,8 +816,17 @@ enum LocalWorkspaceTools {
             case writeFileName:
                 let path = (args["path"] as? String) ?? ""
                 let content = (args["content"] as? String) ?? ""
-                let saved = try manager.saveFile(relativePath: path, content: content)
-                return ("已保存到本地工作区：\(saved.relativePath)（\(saved.lineCount) 行，\(saved.formattedByteSize)）。", nil)
+                let overwrite = (args["overwrite"] as? Bool) ?? false
+                let normalized = try manager.normalizeRelativePath(path)
+                manager.refreshFiles()
+                let existed = manager.item(for: normalized) != nil
+                if existed && !overwrite {
+                    let msg = "目标文件 \(normalized) 已存在。为避免默认静默覆盖，局部修改请改用 \(editFileName)；如确需整文件覆盖，请显式传入 overwrite=true。"
+                    return ("Error: \(msg)", msg)
+                }
+                let saved = try manager.saveFile(relativePath: normalized, content: content)
+                let verb = existed ? "已覆盖写入本地工作区文件" : "已创建本地工作区文件"
+                return ("\(verb)：\(saved.relativePath)（\(saved.lineCount) 行，\(saved.formattedByteSize)）。", nil)
 
             case editFileName:
                 let path = (args["path"] as? String) ?? ""
@@ -733,8 +847,14 @@ enum LocalWorkspaceTools {
 
             case deleteFileName:
                 let path = (args["path"] as? String) ?? ""
-                try manager.deleteFile(relativePath: path)
-                return ("已删除本地工作区文件：\(path)。", nil)
+                let confirmed = (args["confirm"] as? Bool) ?? false
+                guard confirmed else {
+                    let msg = "删除本地文件属于破坏性操作，默认禁止静默删除。请先向用户确认，或在用户明确要求删除后传入 confirm=true。"
+                    return ("Error: \(msg)", msg)
+                }
+                let normalized = try manager.normalizeRelativePath(path)
+                try manager.deleteFile(relativePath: normalized)
+                return ("已删除本地工作区文件：\(normalized)。", nil)
 
             default:
                 let err = "未知本地文件工具: \(name)"
