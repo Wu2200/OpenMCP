@@ -1,6 +1,85 @@
 import Foundation
 import UIKit
 
+enum WorkspaceLinkCodec {
+    static let scheme = "openmcp-workspace"
+
+    static func url(for relativePath: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "file"
+        components.queryItems = [URLQueryItem(name: "path", value: relativePath)]
+        return components.url
+    }
+
+    static func relativePath(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == scheme else { return nil }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        return components?.queryItems?.first(where: { $0.name == "path" })?.value
+    }
+}
+
+private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
+    static let shared = WorkspaceMetadataCacheBox()
+
+    struct Entry {
+        let relativePath: String
+        let name: String
+        let lineCount: Int
+        let fileSize: Int
+    }
+
+    private let lock = NSLock()
+    private var hasPopulated = false
+    private var version: Int = 0
+    private var entriesByPath: [String: Entry] = [:]
+    private var orderedEntries: [Entry] = []
+
+    func update(from items: [WorkspaceFileItem]) {
+        var nextMap: [String: Entry] = [:]
+        nextMap.reserveCapacity(items.count)
+        var nextList: [Entry] = []
+        nextList.reserveCapacity(items.count)
+        for item in items {
+            let entry = Entry(
+                relativePath: item.relativePath,
+                name: item.name,
+                lineCount: item.lineCount,
+                fileSize: item.fileSize
+            )
+            nextMap[item.relativePath] = entry
+            nextList.append(entry)
+        }
+        lock.lock()
+        entriesByPath = nextMap
+        orderedEntries = nextList
+        hasPopulated = true
+        version &+= 1
+        lock.unlock()
+    }
+
+    func lookup(_ relativePath: String) -> (populated: Bool, entry: Entry?) {
+        lock.lock()
+        let result = (hasPopulated, entriesByPath[relativePath])
+        lock.unlock()
+        return result
+    }
+
+    func allEntries() -> [Entry] {
+        lock.lock()
+        let result = orderedEntries
+        lock.unlock()
+        return result
+    }
+
+    func currentVersion() -> Int {
+        lock.lock()
+        let v = version
+        lock.unlock()
+        return v
+    }
+}
+
 struct WorkspaceFileItem: Identifiable, Equatable, Hashable {
     var id: String { relativePath }
     let name: String
@@ -39,37 +118,10 @@ final class LocalWorkspaceManager: ObservableObject {
 
     @Published private(set) var files: [WorkspaceFileItem] = []
 
-    private final class MetadataCacheBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var hasPopulated = false
-        private var entries: [String: (lineCount: Int, fileSize: Int)] = [:]
-
-        func update(from items: [WorkspaceFileItem]) {
-            var next: [String: (lineCount: Int, fileSize: Int)] = [:]
-            next.reserveCapacity(items.count)
-            for item in items {
-                next[item.relativePath] = (item.lineCount, item.fileSize)
-            }
-            lock.lock()
-            entries = next
-            hasPopulated = true
-            lock.unlock()
-        }
-
-        func lookup(_ relativePath: String) -> (populated: Bool, entry: (lineCount: Int, fileSize: Int)?) {
-            lock.lock()
-            let result = (hasPopulated, entries[relativePath])
-            lock.unlock()
-            return result
-        }
-    }
-
     nonisolated static var workspaceRootURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent("Workspace", isDirectory: true)
     }
-
-    private static let metadataCache = MetadataCacheBox()
 
     let rootURL: URL
     private var foregroundObserver: NSObjectProtocol?
@@ -103,7 +155,7 @@ final class LocalWorkspaceManager: ObservableObject {
         guard let normalized = try? normalizeRelativePath(relativePath) else {
             return fallback
         }
-        let snapshot = metadataCache.lookup(normalized)
+        let snapshot = WorkspaceMetadataCacheBox.shared.lookup(normalized)
 
         if snapshot.populated {
             if let cached = snapshot.entry {
@@ -118,6 +170,53 @@ final class LocalWorkspaceManager: ObservableObject {
             return "本地文件 · \(countLines(in: data)) 行 · \(formatByteSize(data.count))"
         }
         return fallback
+    }
+
+    nonisolated static func workspaceVersion() -> Int {
+        WorkspaceMetadataCacheBox.shared.currentVersion()
+    }
+
+    nonisolated static func cachedRelativePaths() -> [String] {
+        WorkspaceMetadataCacheBox.shared.allEntries().map(\.relativePath)
+    }
+
+    nonisolated static func resolveMentionedWorkspacePath(_ rawToken: String) -> String? {
+        var token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return nil }
+        if token.hasPrefix("./") {
+            token = String(token.dropFirst(2))
+        }
+        guard let normalized = try? normalizeRelativePath(token) else { return nil }
+        let entries = WorkspaceMetadataCacheBox.shared.allEntries()
+        if let exact = entries.first(where: { $0.relativePath == normalized }) {
+            return exact.relativePath
+        }
+        let nameMatches = entries.filter { $0.name == normalized }
+        if nameMatches.count == 1 {
+            return nameMatches[0].relativePath
+        }
+        return nil
+    }
+
+    nonisolated static func workspaceLinkSearchTerms() -> [(term: String, relativePath: String)] {
+        let entries = WorkspaceMetadataCacheBox.shared.allEntries()
+        guard !entries.isEmpty else { return [] }
+        var nameCounts: [String: Int] = [:]
+        for entry in entries {
+            nameCounts[entry.name, default: 0] += 1
+        }
+        var pairs: [(term: String, relativePath: String)] = []
+        var seenTerms = Set<String>()
+        for entry in entries {
+            if seenTerms.insert(entry.relativePath).inserted {
+                pairs.append((entry.relativePath, entry.relativePath))
+            }
+            if nameCounts[entry.name] == 1, seenTerms.insert(entry.name).inserted {
+                pairs.append((entry.name, entry.relativePath))
+            }
+        }
+        pairs.sort { $0.term.count > $1.term.count }
+        return pairs
     }
 
     private func ensureRootDirectory() {
@@ -173,7 +272,7 @@ final class LocalWorkspaceManager: ObservableObject {
             }
             return $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
         }
-        Self.metadataCache.update(from: collected)
+        WorkspaceMetadataCacheBox.shared.update(from: collected)
         files = collected
     }
 
