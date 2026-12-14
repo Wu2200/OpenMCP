@@ -30,11 +30,31 @@ private struct LiveTurnElapsedBadge: View {
     }
 }
 
+private struct InlineThinkingDots: View {
+    let color: Color
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.14)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { index in
+                    let wave = (sin(t * 3.0 - Double(index) * 0.85) + 1.0) * 0.5
+                    Circle()
+                        .fill(color.opacity(0.32 + 0.58 * wave))
+                        .frame(width: 3.5, height: 3.5)
+                }
+            }
+        }
+    }
+}
+
 struct AssistantProcessFoldView: View, Equatable {
     let toolCalls: [ToolCallItem]
     let reasoningText: String
     let isStreamingReasoning: Bool
     var isLiveGenerating: Bool = false
+    var liveStatusText: String = ""
+    var hasBodyText: Bool = true
     var totalDurationSeconds: TimeInterval? = nil
     let startDate: Date
     let theme: AppThemePalette
@@ -51,6 +71,8 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.reasoningText == rhs.reasoningText &&
         lhs.isStreamingReasoning == rhs.isStreamingReasoning &&
         lhs.isLiveGenerating == rhs.isLiveGenerating &&
+        lhs.liveStatusText == rhs.liveStatusText &&
+        lhs.hasBodyText == rhs.hasBodyText &&
         lhs.totalDurationSeconds == rhs.totalDurationSeconds &&
         lhs.startDate == rhs.startDate &&
         lhs.theme == rhs.theme &&
@@ -84,73 +106,70 @@ struct AssistantProcessFoldView: View, Equatable {
     }
 
     private var hasError: Bool {
-        latestCall?.error != nil
+        toolCalls.contains { $0.error != nil }
+    }
+
+    private var isWaitingNextStep: Bool {
+        isLiveGenerating && !anyExecuting && !isStreamingReasoning && !hasBodyText
+    }
+
+    private var isActivePhase: Bool {
+        anyExecuting || isStreamingReasoning || isWaitingNextStep || (isLiveGenerating && !hasTools && !hasReasoning)
     }
 
     private var statusColor: Color {
+        if anyExecuting { return theme.accent }
+        if isStreamingReasoning || isWaitingNextStep { return theme.accent }
+        if isLiveGenerating && !hasTools && !hasReasoning { return theme.accent }
         if hasError { return .orange }
-        if anyExecuting || isStreamingReasoning { return theme.accent }
         return theme.secondaryText
     }
 
     private var statusIconName: String {
-        if hasError { return "exclamationmark.triangle.fill" }
         if anyExecuting { return "wrench.and.screwdriver.fill" }
-        if isStreamingReasoning { return "sparkles" }
+        if isStreamingReasoning { return "brain.head.profile" }
+        if isWaitingNextStep { return "sparkles" }
+        if isLiveGenerating && !hasTools && !hasReasoning { return "sparkles" }
+        if hasError { return "exclamationmark.triangle.fill" }
+        if hasTools && hasReasoning { return "sparkles" }
         if hasTools { return "wrench.and.screwdriver" }
         if hasReasoning { return "brain.head.profile" }
         return "sparkles"
     }
 
-    private var reasoningPreviewLine: String {
-        let tail = reasoningText.suffix(240)
-        var idx = tail.endIndex
-        var lineEnd = tail.endIndex
-        var foundNonWhitespace = false
-
-        while idx > tail.startIndex {
-            let prev = tail.index(before: idx)
-            let ch = tail[prev]
-            if ch == "\n" || ch == "\r" {
-                if foundNonWhitespace {
-                    return tail[idx..<lineEnd].trimmingCharacters(in: .whitespaces)
-                }
-                lineEnd = prev
-            } else if !ch.isWhitespace {
-                foundNonWhitespace = true
-            }
-            idx = prev
-        }
-        if foundNonWhitespace {
-            return tail[tail.startIndex..<lineEnd].trimmingCharacters(in: .whitespaces)
-        }
-        return ""
+    private var showAnimatedDots: Bool {
+        isLiveGenerating && (isStreamingReasoning || isWaitingNextStep || (!hasTools && !hasReasoning))
     }
 
     private var headlineText: String {
-        if let latest = latestCall {
+        if anyExecuting, let latest = latestCall {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
-            if latest.isExecuting {
-                return "正在调用 \(cleanName)"
-            }
-            if latest.error != nil {
-                return "调用异常 · \(cleanName)"
-            }
-            if isStreamingReasoning {
-                return "深度思考中"
-            }
-            if hasReasoning {
-                return "已思考并调用 \(toolCalls.count) 次工具 · \(cleanName)"
-            }
-            if toolCalls.count == 1 {
-                return "已调用 \(cleanName)"
-            }
-            return "已调用 \(toolCalls.count) 次工具 · \(cleanName)"
+            return "正在调用 \(cleanName)"
+        }
+        if isStreamingReasoning {
+            return "深度思考中"
+        }
+        if isWaitingNextStep {
+            let trimmed = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "思考中" : trimmed
         }
         if isLiveGenerating && !hasTools && !hasReasoning {
             return "回复中"
         }
-        return isStreamingReasoning ? "深度思考中" : "已深度思考"
+        if let latest = latestCall {
+            let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
+            if hasError {
+                return toolCalls.count == 1 ? "调用异常 · \(cleanName)" : "工具调用异常 · \(toolCalls.count) 次"
+            }
+            if hasReasoning {
+                return "已思考 · 调用 \(toolCalls.count) 次工具"
+            }
+            if toolCalls.count == 1 {
+                return "已调用 \(cleanName)"
+            }
+            return "已调用 \(toolCalls.count) 次工具"
+        }
+        return "已深度思考"
     }
 
     private var hasExpandableContent: Bool {
@@ -273,29 +292,22 @@ struct AssistantProcessFoldView: View, Equatable {
                 Image(systemName: statusIconName)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(statusColor)
-                    .frame(width: 14, height: 14)
+                    .frame(width: 15, height: 15)
 
                 Text(headlineText)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor((anyExecuting || isStreamingReasoning) ? theme.primaryText : theme.secondaryText)
+                    .foregroundColor(isActivePhase ? theme.primaryText : theme.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if !isExpanded && !hasTools && hasReasoning {
-                    let preview = reasoningPreviewLine
-                    if !preview.isEmpty {
-                        Text(preview)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(theme.mutedText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-
-                if hasTools {
+                if showAnimatedDots {
+                    InlineThinkingDots(color: theme.accent)
+                        .fixedSize()
+                        .layoutPriority(1)
+                } else if anyExecuting && hasTools {
                     Text("\(completedCount)/\(toolCalls.count)")
                         .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
-                        .foregroundColor(hasError ? .orange : theme.mutedText)
+                        .foregroundColor(theme.mutedText)
                         .fixedSize()
                         .layoutPriority(1)
                 }
@@ -303,7 +315,7 @@ struct AssistantProcessFoldView: View, Equatable {
                 if hasExpandableContent {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(theme.mutedText)
+                        .foregroundColor(theme.mutedText.opacity(0.85))
                         .fixedSize()
                         .layoutPriority(1)
                 }
@@ -413,7 +425,7 @@ struct ToolCallCardView: View {
 
                     Spacer(minLength: 4)
 
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundColor(theme.mutedText)
                 }
