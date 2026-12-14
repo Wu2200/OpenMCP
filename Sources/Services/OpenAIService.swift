@@ -1396,7 +1396,14 @@ class OpenAIService {
                         }
                     }
                 case .file:
-                    if let text = att.textContent, !text.isEmpty {
+                    if let wp = att.workspacePath, !wp.isEmpty {
+                        let block = "[本地工作区文件: \(wp) | \(att.metadataSummary)]\n提示：该文件已保存在本地工作区，请使用 workspace_read_file 按需读取，并使用 workspace_edit_file / workspace_write_file 直接原地修改，无需在回复中重复发送完整脚本。"
+                        if combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            combinedText = block
+                        } else {
+                            combinedText += "\n\n" + block
+                        }
+                    } else if let text = att.textContent, !text.isEmpty {
                         let block = "--- 文件: \(att.fileName) ---\n\(text)\n--- 文件结束 ---"
                         if combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             combinedText = block
