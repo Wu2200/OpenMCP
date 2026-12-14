@@ -8,6 +8,7 @@ struct ThinkingStatusView: View {
     let statusText: String
     let startDate: Date
     let theme: AppThemePalette
+    var width: CGFloat? = nil
     var isPaused: Bool = false
 
     var body: some View {
@@ -20,28 +21,41 @@ struct ThinkingStatusView: View {
                 }
             }
         }
+        .frame(width: width, alignment: .leading)
     }
 
     private func statusContent(elapsed: TimeInterval) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.accent)
+                .frame(width: 14, height: 14)
+
             Text(statusText.isEmpty ? "思考中" : statusText)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(theme.primaryText)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 3.5) {
                 ForEach(0..<3, id: \.self) { index in
                     let wave = (sin(elapsed * 2.0 - Double(index) * 0.8) + 1.0) * 0.5
                     Circle()
                         .fill(theme.accent.opacity(0.42 + 0.43 * wave))
-                        .frame(width: 5, height: 5)
+                        .frame(width: 4, height: 4)
                 }
             }
 
-            Text(Self.formatElapsed(elapsed))
-                .font(.system(size: 13, weight: .medium, design: .rounded).monospacedDigit())
-                .foregroundColor(theme.secondaryText)
+            Spacer(minLength: 8)
+
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.system(size: 10.5, weight: .regular))
+                Text(Self.formatElapsed(elapsed))
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+            }
+            .foregroundColor(theme.mutedText)
+            .fixedSize()
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(height: 26)
     }
 
     static func formatElapsed(_ seconds: TimeInterval) -> String {
