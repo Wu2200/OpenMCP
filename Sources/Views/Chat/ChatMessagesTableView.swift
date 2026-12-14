@@ -19,10 +19,15 @@ enum ChatListRowItem: Identifiable, Equatable {
         isEditing: Bool,
         isGeneratingGlobal: Bool
     )
-    case streamingAssistantTurn(
+    case streamingProcess(
         turn: MessageDisplayTurn,
         statusText: String,
-        thinkingStartTime: Date?
+        thinkingStartTime: Date?,
+        hasBodyText: Bool,
+        liveReasoning: String,
+        isStreamingReasoning: Bool,
+        liveReasoningStartTime: Date?,
+        liveReasoningDuration: TimeInterval?
     )
     case editingAssistantTurn(
         turn: MessageDisplayTurn
@@ -41,14 +46,16 @@ enum ChatListRowItem: Identifiable, Equatable {
         turnId: String,
         text: CachedNSAttributedText,
         topInset: CGFloat,
-        bottomInset: CGFloat
+        bottomInset: CGFloat,
+        isStreamingTrailing: Bool
     )
     case assistantBlockquote(
         id: String,
         turnId: String,
         text: CachedNSAttributedText,
         topInset: CGFloat,
-        bottomInset: CGFloat
+        bottomInset: CGFloat,
+        isStreamingTrailing: Bool
     )
     case assistantCode(
         id: String,
@@ -56,7 +63,8 @@ enum ChatListRowItem: Identifiable, Equatable {
         language: String,
         code: String,
         topInset: CGFloat,
-        bottomInset: CGFloat
+        bottomInset: CGFloat,
+        isStreaming: Bool
     )
     case assistantTable(
         id: String,
@@ -84,17 +92,17 @@ enum ChatListRowItem: Identifiable, Equatable {
         switch self {
         case .userTurn(let turn, _, _):
             return "turn_\(turn.id)"
-        case .streamingAssistantTurn(let turn, _, _):
-            return "stream_\(turn.id)"
+        case .streamingProcess(let turn, _, _, _, _, _, _, _):
+            return "sproc_\(turn.id)"
         case .editingAssistantTurn(let turn):
             return "edit_\(turn.id)"
         case .assistantProcess(let turnId, _, _, _, _, _, _):
             return "proc_\(turnId)"
-        case .assistantProse(let id, _, _, _, _):
+        case .assistantProse(let id, _, _, _, _, _):
             return id
-        case .assistantBlockquote(let id, _, _, _, _):
+        case .assistantBlockquote(let id, _, _, _, _, _):
             return id
-        case .assistantCode(let id, _, _, _, _, _):
+        case .assistantCode(let id, _, _, _, _, _, _):
             return id
         case .assistantTable(let id, _, _, _, _, _, _):
             return id
@@ -113,17 +121,17 @@ enum ChatListRowItem: Identifiable, Equatable {
         switch self {
         case .userTurn(let turn, _, _):
             return turn.id
-        case .streamingAssistantTurn(let turn, _, _):
+        case .streamingProcess(let turn, _, _, _, _, _, _, _):
             return turn.id
         case .editingAssistantTurn(let turn):
             return turn.id
         case .assistantProcess(let turnId, _, _, _, _, _, _):
             return turnId
-        case .assistantProse(_, let turnId, _, _, _):
+        case .assistantProse(_, let turnId, _, _, _, _):
             return turnId
-        case .assistantBlockquote(_, let turnId, _, _, _):
+        case .assistantBlockquote(_, let turnId, _, _, _, _):
             return turnId
-        case .assistantCode(_, let turnId, _, _, _, _):
+        case .assistantCode(_, let turnId, _, _, _, _, _):
             return turnId
         case .assistantTable(_, let turnId, _, _, _, _, _):
             return turnId
@@ -169,11 +177,17 @@ enum ChatListRowBuilder {
 
             let isLastAssistant = (index == turns.count - 1)
             if isGenerating && isLastAssistant {
+                let hasBody = !turn.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 items.append(
-                    .streamingAssistantTurn(
+                    .streamingProcess(
                         turn: turn,
                         statusText: statusText,
-                        thinkingStartTime: thinkingStartTime
+                        thinkingStartTime: thinkingStartTime,
+                        hasBodyText: hasBody,
+                        liveReasoning: turn.reasoningContent,
+                        isStreamingReasoning: false,
+                        liveReasoningStartTime: nil,
+                        liveReasoningDuration: nil
                     )
                 )
                 continue
@@ -211,7 +225,8 @@ enum ChatListRowBuilder {
                             turnId: turn.id,
                             text: text,
                             topInset: topInset,
-                            bottomInset: bottomInset
+                            bottomInset: bottomInset,
+                            isStreamingTrailing: false
                         )
                     )
                 case .blockquote(_, let text):
@@ -221,7 +236,8 @@ enum ChatListRowBuilder {
                             turnId: turn.id,
                             text: text,
                             topInset: topInset,
-                            bottomInset: bottomInset
+                            bottomInset: bottomInset,
+                            isStreamingTrailing: false
                         )
                     )
                 case .codeBlock(_, let language, let code):
@@ -232,7 +248,8 @@ enum ChatListRowBuilder {
                             language: language,
                             code: code,
                             topInset: topInset,
-                            bottomInset: bottomInset
+                            bottomInset: bottomInset,
+                            isStreaming: false
                         )
                     )
                 case .table(_, let headers, let alignments, let rows):
@@ -308,7 +325,7 @@ private enum ChatCellReuseKind {
     static func identifier(for item: ChatListRowItem) -> String {
         switch item {
         case .userTurn: return userTurn
-        case .streamingAssistantTurn: return streamingAssistant
+        case .streamingProcess: return streamingAssistant
         case .editingAssistantTurn: return editingAssistant
         case .assistantProcess: return assistantProcess
         case .assistantProse: return assistantProse
