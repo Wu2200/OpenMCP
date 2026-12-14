@@ -523,7 +523,9 @@ private final class StreamingTextRevealDriver: NSObject {
             baseAttr = nil
             previousPlain = ""
             tv.selectedTextRange = nil
+            tv.contentOffset = .zero
             tv.attributedText = target
+            tv.invalidateIntrinsicContentSize()
             return
         }
 
@@ -550,10 +552,14 @@ private final class StreamingTextRevealDriver: NSObject {
             stopDisplayLink()
             dirtyStart = Int.max
             tv.selectedTextRange = nil
+            tv.contentOffset = .zero
             tv.attributedText = target
+            tv.invalidateIntrinsicContentSize()
         } else {
             tv.selectedTextRange = nil
+            tv.contentOffset = .zero
             tv.attributedText = renderedAttributedString(base: target, at: CACurrentMediaTime())
+            tv.invalidateIntrinsicContentSize()
             startDisplayLinkIfNeeded()
         }
     }
@@ -706,18 +712,22 @@ private final class ChatProseTableViewCell: UITableViewCell {
         textView.isEditable = false
         textView.isSelectable = true
         textView.isScrollEnabled = false
+        textView.contentInsetAdjustmentBehavior = .never
+        textView.contentInset = .zero
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
         textView.delaysContentTouches = false
+        textView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        textView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         revealDriver.textView = textView
 
         contentView.addSubview(textView)
         topConstraint = textView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4)
         bottomConstraint = textView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4)
-        bottomConstraint.priority = UILayoutPriority(750)
+        bottomConstraint.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
             topConstraint,
@@ -734,6 +744,8 @@ private final class ChatProseTableViewCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         revealDriver.reset()
+        textView.selectedTextRange = nil
+        textView.contentOffset = .zero
     }
 
     func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool) {
@@ -743,6 +755,7 @@ private final class ChatProseTableViewCell: UITableViewCell {
         if abs(bottomConstraint.constant + bottomInset) > 0.2 {
             bottomConstraint.constant = -bottomInset
         }
+        textView.contentOffset = .zero
         let accent = UIColor(theme.accent)
         textView.tintColor = accent
         textView.linkTextAttributes = [
@@ -781,12 +794,16 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
         textView.isEditable = false
         textView.isSelectable = true
         textView.isScrollEnabled = false
+        textView.contentInsetAdjustmentBehavior = .never
+        textView.contentInset = .zero
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
         textView.delaysContentTouches = false
+        textView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        textView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         revealDriver.textView = textView
 
         contentView.addSubview(cardView)
@@ -795,7 +812,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
 
         topConstraint = cardView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4)
         bottomConstraint = cardView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4)
-        bottomConstraint.priority = UILayoutPriority(750)
+        bottomConstraint.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
             topConstraint,
@@ -822,6 +839,8 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         revealDriver.reset()
+        textView.selectedTextRange = nil
+        textView.contentOffset = .zero
     }
 
     func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool) {
@@ -831,6 +850,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
         if abs(bottomConstraint.constant + bottomInset) > 0.2 {
             bottomConstraint.constant = -bottomInset
         }
+        textView.contentOffset = .zero
         let accent = UIColor(theme.accent)
         cardView.backgroundColor = UIColor(theme.elevatedBackground).withAlphaComponent(0.6)
         accentBar.backgroundColor = accent.withAlphaComponent(0.8)
@@ -2061,6 +2081,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             UIView.performWithoutAnimation {
                 isApplyingBatchLayout = true
                 defer { isApplyingBatchLayout = false }
+                tableView.beginUpdates()
                 for i in 0..<oldIds.count where oldRows[i] != newRows[i] {
                     let ip = IndexPath(row: i, section: 0)
                     if let cell = tableView.cellForRow(at: ip) {
@@ -2071,6 +2092,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     }
                 }
                 tableView.insertRows(at: insertedPaths, with: .none)
+                tableView.endUpdates()
                 tableView.layoutIfNeeded()
                 if !isGenerating && autoFollowOutput && !isUserInteracting {
                     scrollToBottomImmediate()
