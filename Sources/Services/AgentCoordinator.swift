@@ -215,47 +215,6 @@ final class GenerationActivityTracker: ObservableObject {
     }
 }
 
-final class ContextTokenStore: ObservableObject {
-    static let shared = ContextTokenStore()
-
-    struct Entry: Codable, Equatable {
-        var count: Int
-    }
-
-    @Published private(set) var entries: [String: Entry]
-
-    private let storageKey = "OpenMCP_ContextTokenEntries_v2"
-
-    private init() {
-        UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries")
-        UserDefaults.standard.removeObject(forKey: "OpenMCP_MeasuredToolTokens")
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) {
-            entries = decoded
-        } else {
-            entries = [:]
-        }
-    }
-
-    func set(_ count: Int, for conversationId: String) {
-        let entry = Entry(count: max(0, count))
-        guard entries[conversationId] != entry else { return }
-        entries[conversationId] = entry
-        persist()
-    }
-
-    func remove(_ conversationId: String) {
-        guard entries.removeValue(forKey: conversationId) != nil else { return }
-        persist()
-    }
-
-    private func persist() {
-        if let data = try? JSONEncoder().encode(entries) {
-            UserDefaults.standard.set(data, forKey: storageKey)
-        }
-    }
-}
-
 @MainActor
 class AgentCoordinator: ObservableObject {
     @Published var isGenerating: Bool = false {
@@ -280,6 +239,7 @@ class AgentCoordinator: ObservableObject {
     private var activeTurnPrompt: String? = nil
     private var currentRunGeneratedMessageIds: Set<String> = []
     private var isCancelledByUser: Bool = false
+    private var lastContextStreamUpdateTime: CFAbsoluteTime = 0
     private static var activeCoordinators: [String: AgentCoordinator] = [:]
 
     static func coordinator(for conversationId: String) -> AgentCoordinator {
@@ -410,11 +370,15 @@ class AgentCoordinator: ObservableObject {
             if let convId = convId, !idsToDelete.isEmpty {
                 DataStorage.shared.deleteMessageTurn(conversationId: convId, messageIds: Array(idsToDelete))
             }
+            if let convId = convId {
+                ContextTokenStore.shared.endLiveSession(conversationId: convId)
+            }
             isGenerating = false
             thinkingStartTime = nil
             statusText = ""
             errorMessage = nil
         }
+        lastContextStreamUpdateTime = 0
         releaseAfterGeneration(convId)
         activeConversationId = nil
         activeTurnId = nil
@@ -532,6 +496,7 @@ class AgentCoordinator: ObservableObject {
         let turnPrompt = String(rawPromptText.replacingOccurrences(of: "\n", with: " ").prefix(48))
 
         isCancelledByUser = false
+        lastContextStreamUpdateTime = 0
         activeConversationId = conversationId
         activeTurnId = turnId
         activeTurnPrompt = turnPrompt
@@ -601,6 +566,15 @@ class AgentCoordinator: ObservableObject {
                             self.statusText = "输出中"
                         }
                         self.streamingState.pushPartialText(partialText)
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - self.lastContextStreamUpdateTime >= 0.2 {
+                            self.lastContextStreamUpdateTime = now
+                            ContextTokenStore.shared.updateStreamingOutput(
+                                conversationId: conversationId,
+                                settings: effectiveSettings,
+                                partialText: partialText
+                            )
+                        }
                     },
                     onReasoningUpdate: { [weak self] partialReasoning in
                         guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
@@ -609,8 +583,34 @@ class AgentCoordinator: ObservableObject {
                         }
                         self.streamingState.pushPartialReasoning(partialReasoning)
                     },
-                    onContextTokenCount: { count in
-                        ContextTokenStore.shared.set(count, for: conversationId)
+                    onContextTokenEvent: { [weak self] event in
+                        guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
+                        switch event {
+                        case .requestPrepared(let estimatedInput, let schemaTokens, let inputBudget, let contextWindow, let didPrune):
+                            self.lastContextStreamUpdateTime = CFAbsoluteTimeGetCurrent()
+                            ContextTokenStore.shared.handleRequestPrepared(
+                                conversationId: conversationId,
+                                settings: effectiveSettings,
+                                estimatedInputTokens: estimatedInput,
+                                toolSchemaTokens: schemaTokens,
+                                inputBudgetTokens: inputBudget,
+                                contextWindowTokens: contextWindow,
+                                didPrune: didPrune
+                            )
+                        case .usageReceived(let promptTokens, let sentEstimated, let outputContent, let outputReasoning, let outputToolCalls, let completionTokens):
+                            ContextTokenStore.shared.handleUsageReceived(
+                                conversationId: conversationId,
+                                conversation: conversation,
+                                settings: effectiveSettings,
+                                servers: servers,
+                                promptTokens: promptTokens,
+                                sentEstimatedInputTokens: sentEstimated,
+                                outputContent: outputContent,
+                                outputReasoning: outputReasoning,
+                                outputToolCalls: outputToolCalls,
+                                serverCompletionTokens: completionTokens
+                            )
+                        }
                     }
                 )
 
@@ -627,6 +627,11 @@ class AgentCoordinator: ObservableObject {
                     conversation.messages[msgIndex].reasoningDuration = streamingState.currentStepReasoningDuration
                 }
                 DataStorage.shared.updateConversation(conversation, persistImmediately: false)
+                ContextTokenStore.shared.updateStreamingOutput(
+                    conversationId: conversationId,
+                    settings: effectiveSettings,
+                    partialText: finalText
+                )
 
                 if let calls = toolCalls, !calls.isEmpty {
                     let requestAssistantMessage = ChatMessage(
@@ -793,6 +798,22 @@ class AgentCoordinator: ObservableObject {
                         conversation.messages.append(toolMsg)
                         requestResultsByCallId[call.id] = toolMsg
                         DataStorage.shared.updateConversation(conversation, persistImmediately: false)
+                        let nextToolsPreview: [[String: Any]]? = {
+                            guard !availableMCPTools.isEmpty else { return nil }
+                            var tools = selectedMCPTools
+                            if useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds {
+                                tools.append(MCPToolDiscovery.definition)
+                            }
+                            return tools.isEmpty ? nil : tools
+                        }()
+                        ContextTokenStore.shared.refreshBaseline(
+                            conversation: conversation,
+                            settings: settings,
+                            servers: servers,
+                            overrideTools: nextToolsPreview,
+                            overrideExtraNotice: toolCatalogNotice,
+                            persistChanges: false
+                        )
                     }
 
                     requestMessages.append(requestAssistantMessage)
@@ -838,6 +859,15 @@ class AgentCoordinator: ObservableObject {
                                     self.statusText = "输出中"
                                 }
                                 self.streamingState.pushPartialText(partialText)
+                                let now = CFAbsoluteTimeGetCurrent()
+                                if now - self.lastContextStreamUpdateTime >= 0.2 {
+                                    self.lastContextStreamUpdateTime = now
+                                    ContextTokenStore.shared.updateStreamingOutput(
+                                        conversationId: conversationId,
+                                        settings: effectiveSettings,
+                                        partialText: partialText
+                                    )
+                                }
                             },
                             onReasoningUpdate: { [weak self] partialReasoning in
                                 guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
@@ -845,6 +875,35 @@ class AgentCoordinator: ObservableObject {
                                     self.statusText = "深度思考中"
                                 }
                                 self.streamingState.pushPartialReasoning(partialReasoning)
+                            },
+                            onContextTokenEvent: { [weak self] event in
+                                guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
+                                switch event {
+                                case .requestPrepared(let estimatedInput, let schemaTokens, let inputBudget, let contextWindow, let didPrune):
+                                    self.lastContextStreamUpdateTime = CFAbsoluteTimeGetCurrent()
+                                    ContextTokenStore.shared.handleRequestPrepared(
+                                        conversationId: conversationId,
+                                        settings: effectiveSettings,
+                                        estimatedInputTokens: estimatedInput,
+                                        toolSchemaTokens: schemaTokens,
+                                        inputBudgetTokens: inputBudget,
+                                        contextWindowTokens: contextWindow,
+                                        didPrune: didPrune
+                                    )
+                                case .usageReceived(let promptTokens, let sentEstimated, let outputContent, let outputReasoning, let outputToolCalls, let completionTokens):
+                                    ContextTokenStore.shared.handleUsageReceived(
+                                        conversationId: conversationId,
+                                        conversation: conversation,
+                                        settings: effectiveSettings,
+                                        servers: servers,
+                                        promptTokens: promptTokens,
+                                        sentEstimatedInputTokens: sentEstimated,
+                                        outputContent: outputContent,
+                                        outputReasoning: outputReasoning,
+                                        outputToolCalls: outputToolCalls,
+                                        serverCompletionTokens: completionTokens
+                                    )
+                                }
                             }
                         ), let recText = recovered.content, !recText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             let combinedReasoning = recovered.reasoning ?? reasoning
@@ -880,6 +939,12 @@ class AgentCoordinator: ObservableObject {
         }
 
         if !isCancelledByUser && !Task.isCancelled {
+            ContextTokenStore.shared.endLiveSession(conversationId: conversationId)
+            ContextTokenStore.shared.refreshBaseline(
+                conversation: conversation,
+                settings: settings,
+                servers: servers
+            )
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
