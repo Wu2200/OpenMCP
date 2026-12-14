@@ -78,7 +78,7 @@ final class ContextTokenStore: ObservableObject {
     private var exactAnchors: [String: ExactAnchor] = [:]
     private var liveBaselines: [String: LiveRequestBaseline] = [:]
     private var cachedToolContext: CachedToolContext? = nil
-    private var pendingPersistWorkItem: DispatchWorkItem? = nil
+    private var pendingPersistTask: Task<Void, Never>? = nil
 
     private init() {
         UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries")
@@ -421,16 +421,16 @@ final class ContextTokenStore: ObservableObject {
     }
 
     private func schedulePersist() {
-        pendingPersistWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
+        pendingPersistTask?.cancel()
+        pendingPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
             self?.persistNow()
         }
-        pendingPersistWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
     }
 
     private func persistNow() {
-        pendingPersistWorkItem = nil
+        pendingPersistTask = nil
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: entriesStorageKey)
         }
