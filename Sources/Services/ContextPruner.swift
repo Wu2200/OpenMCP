@@ -426,7 +426,7 @@ enum ContextPruner {
         return tokens
     }
 
-    private static func turnRanges(in messages: [ChatMessage]) -> [Range<Int>] {
+    static func turnRanges(in messages: [ChatMessage]) -> [Range<Int>] {
         guard !messages.isEmpty else { return [] }
         var starts = messages.indices.filter { messages[$0].role == .user }
         if starts.isEmpty {
@@ -440,6 +440,76 @@ enum ContextPruner {
             let end = offset + 1 < starts.count ? starts[offset + 1] : messages.count
             return start..<end
         }
+    }
+
+    static func compactionTranscript(for messages: [ChatMessage], inputBudgetTokens: Int) -> String {
+        var toolNameByCallId: [String: String] = [:]
+        for msg in messages {
+            for call in msg.toolCalls ?? [] {
+                toolNameByCallId[call.id] = call.name
+            }
+        }
+
+        let perToolCharLimit = max(1_200, min(6_000, inputBudgetTokens / 4))
+        var blocks: [String] = []
+        blocks.reserveCapacity(messages.count)
+
+        for msg in messages {
+            switch msg.role {
+            case .user:
+                var body = serializedText(for: msg).trimmingCharacters(in: .whitespacesAndNewlines)
+                let imageNames = (msg.attachments ?? [])
+                    .filter { $0.kind == .image }
+                    .map(\.fileName)
+                if !imageNames.isEmpty {
+                    let imageLine = "[图片附件: \(imageNames.joined(separator: ", "))]"
+                    body = body.isEmpty ? imageLine : "\(body)\n\(imageLine)"
+                }
+                if !body.isEmpty {
+                    blocks.append("[用户]\n\(body)")
+                }
+
+            case .assistant:
+                var parts: [String] = []
+                let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    parts.append(trimmed)
+                }
+                if let calls = msg.toolCalls, !calls.isEmpty {
+                    let callLines = calls.map { call -> String in
+                        let args = call.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let compactArgs = args.count > 400 ? String(args.prefix(400)) + "…" : args
+                        return "- 调用工具 \(call.name): \(compactArgs)"
+                    }
+                    parts.append(callLines.joined(separator: "\n"))
+                }
+                if !parts.isEmpty {
+                    blocks.append("[助手]\n\(parts.joined(separator: "\n"))")
+                }
+
+            case .tool:
+                let raw = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else { continue }
+                let toolLabel = msg.toolCallId.flatMap { toolNameByCallId[$0] } ?? "tool"
+                let condensed: String
+                if raw.count > perToolCharLimit {
+                    let head = perToolCharLimit * 2 / 3
+                    let tail = perToolCharLimit - head
+                    condensed = String(raw.prefix(head)) + "\n…[中间输出已省略]…\n" + String(raw.suffix(tail))
+                } else {
+                    condensed = raw
+                }
+                blocks.append("[工具结果: \(toolLabel)]\n\(condensed)")
+
+            case .system:
+                let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    blocks.append("[系统]\n\(trimmed)")
+                }
+            }
+        }
+
+        return blocks.joined(separator: "\n\n")
     }
 
     private static func bestFittingText(
