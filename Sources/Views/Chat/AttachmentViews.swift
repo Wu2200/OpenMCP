@@ -312,6 +312,7 @@ struct NativeCodeTextView: UIViewRepresentable {
 
 struct AttachmentFilePreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var workspace = LocalWorkspaceManager.shared
     let attachment: ChatAttachment
     let theme: AppThemePalette
     @State private var isCopied: Bool = false
@@ -320,11 +321,23 @@ struct AttachmentFilePreviewSheet: View {
     @State private var searchQuery: String = ""
 
     private var fullText: String {
-        if let wp = attachment.workspacePath,
-           let live = LocalWorkspaceManager.shared.readRawText(relativePath: wp) {
-            return live
+        if let wp = attachment.workspacePath, !wp.isEmpty {
+            if let live = workspace.readRawText(relativePath: wp) {
+                return live
+            }
+            return "（本地工作区文件「\(wp)」不存在或已被删除）"
         }
         return attachment.textContent ?? "（该文件为二进制或无文本内容）"
+    }
+
+    private var liveSummaryLabel: String {
+        if let wp = attachment.workspacePath, !wp.isEmpty {
+            if let item = workspace.item(for: wp) {
+                return "本地文件 · \(item.metadataSummary)"
+            }
+            return "本地文件（已移除）"
+        }
+        return attachment.metadataSummary
     }
 
     private var canSaveToWorkspace: Bool {
@@ -349,7 +362,7 @@ struct AttachmentFilePreviewSheet: View {
 
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
-                        Label(attachment.metadataSummary, systemImage: attachment.iconName)
+                        Label(liveSummaryLabel, systemImage: attachment.iconName)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(theme.secondaryText)
                             .lineLimit(1)
@@ -721,7 +734,7 @@ enum AttachmentProcessor {
             let joined = pagesText.joined(separator: "\n\n")
             if !joined.isEmpty {
                 let targetName = fileName.lowercased().hasSuffix(".txt") ? fileName : "\(fileName).txt"
-                if let saved = try? LocalWorkspaceManager.shared.saveFile(relativePath: targetName, content: joined) {
+                if let saved = try? LocalWorkspaceManager.shared.saveImportedFile(preferredName: targetName, content: joined) {
                     return ChatAttachment.makeWorkspaceAttachment(from: saved)
                 }
             }
@@ -735,7 +748,7 @@ enum AttachmentProcessor {
         }
 
         if let decoded = LocalWorkspaceManager.decodeText(from: data) {
-            if let saved = try? LocalWorkspaceManager.shared.saveFile(relativePath: fileName, content: decoded) {
+            if let saved = try? LocalWorkspaceManager.shared.saveImportedFile(preferredName: fileName, content: decoded) {
                 return ChatAttachment.makeWorkspaceAttachment(from: saved)
             }
             let capped = decoded.count > 120_000 ? String(decoded.prefix(120_000)) + "\n...(文件内容过长已截断)..." : decoded
