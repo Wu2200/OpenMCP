@@ -125,4 +125,5 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
     var toolCalls: [ToolCallItem]?
     var toolCallId: String?
     var createdAt: Date = Date()
+    var generationDuration: TimeInterval? = nil
 }
