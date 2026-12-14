@@ -465,6 +465,9 @@ struct ChatDetailView: View {
         .sheet(isPresented: $showingContextSheet) {
             ContextTokenDetailSheet(
                 conversationId: conversationId,
+                coordinator: coordinator,
+                settings: workspace.settings,
+                servers: workspace.servers,
                 theme: theme
             )
         }
@@ -646,7 +649,7 @@ struct ChatDetailView: View {
 
     private func composerDock(viewportWidth: CGFloat) -> some View {
         let hasInput = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
-        let canSend = hasInput && !coordinator.isGenerating
+        let canSend = hasInput && !coordinator.isGenerating && !coordinator.isCompacting
 
         return VStack(alignment: .leading, spacing: 8) {
             if !pendingAttachments.isEmpty {
@@ -1136,96 +1139,236 @@ private struct ContextTokenBadge: View {
 private struct ContextTokenDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store = ContextTokenStore.shared
+    @ObservedObject var storage = DataStorage.shared
+    @ObservedObject var coordinator: AgentCoordinator
     let conversationId: String
+    let settings: OpenAISettings
+    let servers: [MCPServer]
     let theme: AppThemePalette
+
+    @State private var showingCompactConfirm = false
+
+    private var currentMessages: [ChatMessage] {
+        storage.conversations.first(where: { $0.id == conversationId })?.messages ?? []
+    }
+
+    private var canCompact: Bool {
+        AgentCoordinator.canCompactConversation(currentMessages)
+    }
+
+    private var compactDisabledReason: String? {
+        if coordinator.isGenerating {
+            return "正在输出回复，请等待当前生成完成后再进行大总结。"
+        }
+        if !canCompact {
+            return currentMessages.count < 2
+                ? "当前对话内容较少，暂不需要大总结。"
+                : "当前对话已是压缩摘要状态，暂无新增对话内容。"
+        }
+        return nil
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 theme.background.ignoresSafeArea()
 
-                if let entry = store.entries[conversationId] {
-                    let limit = max(1, entry.contextWindowTokens)
-                    let ratio = min(1.0, Double(entry.count) / Double(limit))
-                    let percentText = String(format: "%.1f%%", ratio * 100)
-
+                ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text("\(entry.count.formatted())")
-                                    .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
-                                    .foregroundColor(theme.primaryText)
-                                Text("/ \(entry.contextWindowTokens.formatted()) tokens (\(percentText))")
-                                    .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
-                                    .foregroundColor(theme.secondaryText)
-                                Spacer()
-                            }
+                        if let entry = store.entries[conversationId] {
+                            let limit = max(1, entry.contextWindowTokens)
+                            let ratio = min(1.0, Double(entry.count) / Double(limit))
+                            let percentText = String(format: "%.1f%%", ratio * 100)
 
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(theme.elevatedBackground)
-                                    Capsule()
-                                        .fill(ratio >= 0.92 ? Color.red : (ratio >= 0.75 || entry.didPrune ? Color.orange : theme.accent))
-                                        .frame(width: max(4, geo.size.width * ratio))
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text("\(entry.count.formatted())")
+                                        .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
+                                        .foregroundColor(theme.primaryText)
+                                    Text("/ \(entry.contextWindowTokens.formatted()) tokens (\(percentText))")
+                                        .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
+                                        .foregroundColor(theme.secondaryText)
+                                    Spacer()
+                                }
+
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(theme.elevatedBackground)
+                                        Capsule()
+                                            .fill(ratio >= 0.92 ? Color.red : (ratio >= 0.75 || entry.didPrune ? Color.orange : theme.accent))
+                                            .frame(width: max(4, geo.size.width * ratio))
+                                    }
+                                }
+                                .frame(height: 6)
+
+                                HStack(spacing: 6) {
+                                    Image(systemName: entry.isEstimated ? "waveform.path.ecg" : "checkmark.seal.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(entry.isEstimated ? theme.secondaryText : theme.accent)
+                                    Text(entry.isEstimated ? "本地实时估算" : "已通过服务端 usage 校准")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(theme.secondaryText)
+                                    if abs(entry.calibrationRatio - 1.0) >= 0.02 {
+                                        Text(String(format: "· 校准系数 %.2fx", entry.calibrationRatio))
+                                            .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                            .foregroundColor(theme.mutedText)
+                                    }
                                 }
                             }
-                            .frame(height: 6)
+                            .padding(14)
+                            .background(theme.cardBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(theme.border, lineWidth: 1)
+                            )
 
-                            HStack(spacing: 6) {
-                                Image(systemName: entry.isEstimated ? "waveform.path.ecg" : "checkmark.seal.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(entry.isEstimated ? theme.secondaryText : theme.accent)
-                                Text(entry.isEstimated ? "本地实时估算" : "已通过服务端 usage 校准")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(theme.secondaryText)
-                                if abs(entry.calibrationRatio - 1.0) >= 0.02 {
-                                    Text(String(format: "· 校准系数 %.2fx", entry.calibrationRatio))
-                                        .font(.system(size: 11, design: .rounded).monospacedDigit())
-                                        .foregroundColor(theme.mutedText)
+                            VStack(spacing: 10) {
+                                detailRow(title: "系统提示词与工具定义", value: "\(entry.systemAndToolsTokens.formatted()) tokens")
+                                if entry.toolSchemaTokens > 0 {
+                                    detailRow(title: "其中工具参数 Schema", value: "\(entry.toolSchemaTokens.formatted()) tokens", muted: true)
                                 }
+                                detailRow(title: "对话历史与当前输出", value: "\(entry.historyTokens.formatted()) tokens")
+                                if entry.draftTokens > 0 {
+                                    detailRow(title: "当前输入草稿与附件", value: "\(entry.draftTokens.formatted()) tokens")
+                                }
+                                detailRow(title: "单次输入预算上限", value: "\(entry.inputBudgetTokens.formatted()) tokens", muted: true)
+                            }
+                            .padding(14)
+                            .background(theme.cardBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(theme.border, lineWidth: 1)
+                            )
+
+                            if entry.didPrune {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "scissors")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(.orange)
+                                    Text("已接近或超出单次输入预算，发送时将自动压缩早期工具结果或省略较早轮次。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.orange)
+                                }
+                                .padding(.horizontal, 4)
                             }
                         }
-                        .padding(14)
-                        .background(theme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(theme.border, lineWidth: 1)
-                        )
 
-                        VStack(spacing: 10) {
-                            detailRow(title: "系统提示词与工具定义", value: "\(entry.systemAndToolsTokens.formatted()) tokens")
-                            if entry.toolSchemaTokens > 0 {
-                                detailRow(title: "其中工具参数 Schema", value: "\(entry.toolSchemaTokens.formatted()) tokens", muted: true)
-                            }
-                            detailRow(title: "对话历史与当前输出", value: "\(entry.historyTokens.formatted()) tokens")
-                            if entry.draftTokens > 0 {
-                                detailRow(title: "当前输入草稿与附件", value: "\(entry.draftTokens.formatted()) tokens")
-                            }
-                            detailRow(title: "单次输入预算上限", value: "\(entry.inputBudgetTokens.formatted()) tokens", muted: true)
-                        }
-                        .padding(14)
-                        .background(theme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(theme.border, lineWidth: 1)
-                        )
-
-                        if entry.didPrune {
+                        VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
-                                Image(systemName: "scissors")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(.orange)
-                                Text("已接近或超出单次输入预算，发送时将自动压缩早期工具结果或省略较早轮次。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.orange)
+                                Image(systemName: "rectangle.compress.vertical")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(theme.accent)
+                                Text("对话压缩")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(theme.primaryText)
+                                Spacer()
+                                Text("\(currentMessages.count) 条消息")
+                                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+                                    .foregroundColor(theme.mutedText)
                             }
-                            .padding(.horizontal, 4)
-                        }
 
-                        Spacer(minLength: 0)
+                            Text("调用当前模型将历史对话提炼为结构化摘要，保留核心结论与上下文并大幅减少 Token 占用。")
+                                .font(.system(size: 12))
+                                .foregroundColor(theme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if let notice = coordinator.lastCompactionNotice {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(theme.accent)
+                                    Text(notice)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(theme.accent)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(theme.accent.opacity(0.1))
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+
+                            if let err = coordinator.compactionError {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.orange)
+                                    Text(err)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.orange)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.orange.opacity(0.1))
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+
+                            if coordinator.isCompacting {
+                                HStack(spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                        Text("正在压缩总结")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundColor(.white)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(theme.accent.opacity(0.85))
+                                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                                    Button {
+                                        coordinator.cancelCompaction()
+                                    } label: {
+                                        Text("取消")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundColor(theme.secondaryText)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            .background(theme.elevatedBackground)
+                                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            } else {
+                                let isDisabled = coordinator.isGenerating || !canCompact
+                                Button {
+                                    showingCompactConfirm = true
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "sparkles.rectangle.stack")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                        Text("大总结")
+                                            .font(.system(size: 14, weight: .semibold))
+                                    }
+                                    .foregroundColor(isDisabled ? theme.mutedText : .white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10.5)
+                                    .background(isDisabled ? theme.elevatedBackground : theme.accent)
+                                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isDisabled)
+                            }
+
+                            if let disabledReason = compactDisabledReason, !coordinator.isCompacting {
+                                Text(disabledReason)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(theme.mutedText)
+                            }
+                        }
+                        .padding(14)
+                        .background(theme.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(theme.border, lineWidth: 1)
+                        )
                     }
                     .padding(16)
                 }
@@ -1239,8 +1382,20 @@ private struct ContextTokenDetailSheet: View {
                     }
                 }
             }
+            .alert("确认执行大总结？", isPresented: $showingCompactConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("开始压缩") {
+                    coordinator.startCompactConversation(
+                        conversationId: conversationId,
+                        settings: settings,
+                        servers: servers
+                    )
+                }
+            } message: {
+                Text("将使用当前模型把较早对话总结为结构化摘要并替换原记录，以释放上下文空间。")
+            }
         }
-        .presentationDetents([.height(340), .medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
