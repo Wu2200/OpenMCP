@@ -201,6 +201,9 @@ enum ContextPruner {
         for index in messages.indices.reversed() {
             let message = messages[index]
             if message.role == .tool,
+               hasSubstantiveAssistantTextAfter,
+               message.content.count > 400 {
+                let compacted = String(message.content.prefix(180))
                     + "\n…\n"
                     + String(message.content.suffix(100))
                     + "\n"
