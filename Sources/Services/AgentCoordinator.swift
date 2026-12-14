@@ -235,7 +235,7 @@ final class ContextTokenStore: ObservableObject {
 class AgentCoordinator: ObservableObject {
     @Published var isGenerating: Bool = false {
         didSet {
-            publishActivity(isGenerating ? (statusText.isEmpty ? "思考中" : statusText) : nil)
+            publishActivity(isGenerating ? (statusText.isEmpty ? "等待响应" : statusText) : nil)
         }
     }
     @Published var statusText: String = "" {
@@ -514,7 +514,7 @@ class AgentCoordinator: ObservableObject {
         errorMessage = nil
         isGenerating = true
         thinkingStartTime = turnStartDate
-        statusText = "思考中"
+        statusText = "等待响应"
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableMCPTools = prepared.tools
@@ -572,15 +572,15 @@ class AgentCoordinator: ObservableObject {
                     stepIndex: stepIndex,
                     onPartialUpdate: { [weak self] partialText in
                         guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
-                        if !partialText.isEmpty {
-                            self.publishActivity("输出中")
+                        if !partialText.isEmpty && self.statusText != "输出中" {
+                            self.statusText = "输出中"
                         }
                         self.streamingState.pushPartialText(partialText)
                     },
                     onReasoningUpdate: { [weak self] partialReasoning in
                         guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
-                        if !partialReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.publishActivity("深度思考中")
+                        if !partialReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && self.statusText != "深度思考中" {
+                            self.statusText = "深度思考中"
                         }
                         self.streamingState.pushPartialReasoning(partialReasoning)
                     },
@@ -793,7 +793,7 @@ class AgentCoordinator: ObservableObject {
                         currentRunGeneratedMessageIds.remove(placeholderMsg.id)
                     }
                     DataStorage.shared.updateConversation(conversation, persistImmediately: true)
-                    statusText = "思考中"
+                    statusText = "等待响应"
                 } else {
                     if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && stepIndex > 1 {
                         statusText = "生成总结中"
@@ -817,12 +817,15 @@ class AgentCoordinator: ObservableObject {
                             stepIndex: stepIndex + 1,
                             onPartialUpdate: { [weak self] partialText in
                                 guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
+                                if !partialText.isEmpty && self.statusText != "输出中" {
+                                    self.statusText = "输出中"
+                                }
                                 self.streamingState.pushPartialText(partialText)
                             },
                             onReasoningUpdate: { [weak self] partialReasoning in
                                 guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
-                                if !partialReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    self.publishActivity("深度思考中")
+                                if !partialReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && self.statusText != "深度思考中" {
+                                    self.statusText = "深度思考中"
                                 }
                                 self.streamingState.pushPartialReasoning(partialReasoning)
                             }
