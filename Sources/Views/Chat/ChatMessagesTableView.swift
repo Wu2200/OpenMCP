@@ -213,7 +213,7 @@ enum ChatListRowBuilder {
             }
 
             for (segIdx, seg) in segments.enumerated() {
-                let topInset: CGFloat = (segIdx == 0) ? (showTopProcessBar ? 7 : 4) : 4
+                let topInset: CGFloat = (segIdx == 0) ? (showTopProcessBar ? 4 : 3) : 4
                 let bottomInset: CGFloat = (segIdx == segments.count - 1) ? 3 : 4
                 let segRowId = "seg_\(turn.id)_\(seg.id)_\(segIdx)"
 
@@ -1739,7 +1739,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 let segments = MarkdownRenderCache.shared.streamingSegments(for: currentText, theme: theme)
                 for (segIdx, seg) in segments.enumerated() {
                     let isLastSeg = (segIdx == segments.count - 1)
-                    let topInset: CGFloat = (segIdx == 0) ? 7 : 4
+                    let topInset: CGFloat = 4
                     let bottomInset: CGFloat = isLastSeg ? 6 : 4
                     let segRowId = "sseg_\(turn.id)_\(seg.kindTag)_\(seg.id)"
 
@@ -1867,7 +1867,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func verticalInsets(for item: ChatListRowItem) -> (top: CGFloat, bottom: CGFloat) {
         switch item {
         case .assistantProcess, .streamingProcess:
-            return (4, 5)
+            return (4, 3)
         case .assistantProse(_, _, _, let top, let bottom, _),
              .assistantBlockquote(_, _, _, let top, let bottom, _),
              .assistantCode(_, _, _, _, let top, let bottom, _),
