@@ -221,6 +221,8 @@ struct ActiveStreamingAssistantView: View {
                     reasoningText: currentReasoning,
                     isStreamingReasoning: isCurrentlyStreamingReasoning,
                     isLiveGenerating: true,
+                    liveStatusText: statusText,
+                    hasBodyText: !trimmedText.isEmpty,
                     totalDurationSeconds: nil,
                     startDate: thinkingStartTime ?? turn.createdAt,
                     theme: theme,
@@ -242,18 +244,6 @@ struct ActiveStreamingAssistantView: View {
                         isStreaming: true
                     )
                     .frame(width: innerContentWidth, alignment: .leading)
-                } else if trimmedReasoning.isEmpty {
-                    let anyExecuting = turn.toolCalls.contains(where: { $0.isExecuting })
-                    if !anyExecuting {
-                        ThinkingStatusView(
-                            statusText: statusText,
-                            startDate: thinkingStartTime ?? turn.createdAt,
-                            theme: theme,
-                            width: innerContentWidth,
-                            isPaused: false
-                        )
-                        .padding(.top, 2)
-                    }
                 }
             }
             .padding(.horizontal, 4)
