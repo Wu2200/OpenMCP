@@ -4,6 +4,61 @@ import PhotosUI
 import UniformTypeIdentifiers
 import PDFKit
 
+struct ShimmeringStatusText: View {
+    let text: String
+    let font: Font
+    let baseColor: Color
+    let highlightColor: Color
+    let peakColor: Color
+    let isDark: Bool
+    let isAnimating: Bool
+
+    var body: some View {
+        if isAnimating {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { context in
+                let period: TimeInterval = 1.45
+                let elapsed = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period)
+                let progress = min(1.0, max(0.0, elapsed / period))
+
+                label
+                    .foregroundColor(baseColor.opacity(isDark ? 0.50 : 0.68))
+                    .overlay {
+                        GeometryReader { geo in
+                            let w = max(1, geo.size.width)
+                            let bandWidth = max(56, w * 0.62)
+                            let startX = -bandWidth + (w + bandWidth) * CGFloat(progress)
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: highlightColor.opacity(0.85), location: 0.28),
+                                    .init(color: peakColor, location: 0.50),
+                                    .init(color: highlightColor.opacity(0.85), location: 0.72),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: bandWidth, height: geo.size.height)
+                            .offset(x: startX)
+                        }
+                        .allowsHitTesting(false)
+                        .mask(label)
+                    }
+            }
+        } else {
+            label
+                .foregroundColor(baseColor)
+        }
+    }
+
+    private var label: some View {
+        Text(text)
+            .font(font)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+}
+
 struct ThinkingStatusView: View {
     let statusText: String
     let startDate: Date
@@ -12,50 +67,47 @@ struct ThinkingStatusView: View {
     var isPaused: Bool = false
 
     var body: some View {
-        Group {
-            if isPaused {
-                statusContent(elapsed: max(0, Date().timeIntervalSince(startDate)))
-            } else {
-                TimelineView(.periodic(from: .now, by: 0.1)) { context in
-                    statusContent(elapsed: max(0, context.date.timeIntervalSince(startDate)))
-                }
-            }
-        }
-        .frame(width: width, alignment: .leading)
-    }
-
-    private func statusContent(elapsed: TimeInterval) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "sparkles")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(theme.accent)
                 .frame(width: 15, height: 15)
 
-            Text(statusText.isEmpty ? "等待响应" : statusText)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(theme.primaryText)
-
-            HStack(spacing: 3) {
-                ForEach(0..<3, id: \.self) { index in
-                    let wave = (sin(elapsed * 3.0 - Double(index) * 0.85) + 1.0) * 0.5
-                    Circle()
-                        .fill(theme.accent.opacity(0.32 + 0.58 * wave))
-                        .frame(width: 3.5, height: 3.5)
-                }
-            }
+            ShimmeringStatusText(
+                text: statusText.isEmpty ? "等待响应" : statusText,
+                font: .system(size: 12.5, weight: .medium),
+                baseColor: theme.primaryText,
+                highlightColor: theme.accent,
+                peakColor: theme.isDark ? .white : .white.opacity(0.95),
+                isDark: theme.isDark,
+                isAnimating: !isPaused
+            )
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 3) {
-                Image(systemName: "clock")
-                    .font(.system(size: 10.5, weight: .regular))
-                Text(Self.formatElapsed(elapsed))
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+            Group {
+                if isPaused {
+                    elapsedBadge(elapsed: max(0, Date().timeIntervalSince(startDate)))
+                } else {
+                    TimelineView(.periodic(from: .now, by: 0.1)) { context in
+                        elapsedBadge(elapsed: max(0, context.date.timeIntervalSince(startDate)))
+                    }
+                }
             }
-            .foregroundColor(theme.mutedText)
             .fixedSize()
         }
         .frame(height: 26)
+        .frame(width: width, alignment: .leading)
+    }
+
+    private func elapsedBadge(elapsed: TimeInterval) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "clock")
+                .font(.system(size: 10.5, weight: .regular))
+            Text(Self.formatElapsed(elapsed))
+                .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+        }
+        .foregroundColor(theme.mutedText)
     }
 
     static func formatElapsed(_ seconds: TimeInterval) -> String {
