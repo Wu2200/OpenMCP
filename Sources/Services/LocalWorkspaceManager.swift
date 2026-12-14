@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 struct WorkspaceFileItem: Identifiable, Equatable, Hashable {
     var id: String { relativePath }
@@ -9,13 +10,7 @@ struct WorkspaceFileItem: Identifiable, Equatable, Hashable {
     let updatedAt: Date
 
     var formattedByteSize: String {
-        if fileSize < 1024 {
-            return "\(fileSize) B"
-        } else if fileSize < 1024 * 1024 {
-            return String(format: "%.1f KB", Double(fileSize) / 1024.0)
-        } else {
-            return String(format: "%.2f MB", Double(fileSize) / (1024.0 * 1024.0))
-        }
+        LocalWorkspaceManager.formatByteSize(fileSize)
     }
 
     var metadataSummary: String {
