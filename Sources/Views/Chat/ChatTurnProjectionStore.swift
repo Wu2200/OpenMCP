@@ -93,6 +93,11 @@ final class ChatTurnProjectionStore: ObservableObject {
                         mix(c.isExecuting ? 1 : 0)
                         mix(UInt64(c.result?.utf8.count ?? 0))
                         mix(c.error != nil ? 2 : 0)
+                        if let d = c.durationSeconds {
+                            mix(UInt64(max(0, Int(round(d * 10)))))
+                        } else {
+                            mix(UInt64.max)
+                        }
                     }
                 }
             }
@@ -214,6 +219,7 @@ final class ChatTurnProjectionStore: ObservableObject {
             result: nil,
             isExecuting: call.isExecuting,
             error: call.error,
+            durationSeconds: call.durationSeconds,
             extraContentJSON: nil,
             thoughtSignature: nil
         )
@@ -251,7 +257,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                     id: message.id,
                     content: message.content,
                     reasoningContent: message.reasoningContent ?? "",
-                    toolCalls: []
+                    toolCalls: displayToolCalls
                 )
 
                 if let lastIndex = turns.indices.last, turns[lastIndex].role == .assistant {
