@@ -685,8 +685,10 @@ class AgentCoordinator: ObservableObject {
                                     rawName: mapping.originalToolName,
                                     argumentsJSON: call.arguments
                                 )
+                                let duration = CFAbsoluteTimeGetCurrent() - callStart
                                 executingCalls[i].result = toolOutput
-                                let callElapsed = String(format: "%.2fs", CFAbsoluteTimeGetCurrent() - callStart)
+                                executingCalls[i].durationSeconds = duration
+                                let callElapsed = String(format: "%.2fs", duration)
                                 AppLogManager.shared.logToolCall(
                                     conversationId: conversationId,
                                     conversationTitle: conversation.title,
@@ -705,11 +707,13 @@ class AgentCoordinator: ObservableObject {
                                 if isCancelledByUser || Task.isCancelled || error is CancellationError {
                                     return
                                 }
-                                let callElapsed = String(format: "%.2fs", CFAbsoluteTimeGetCurrent() - callStart)
+                                let duration = CFAbsoluteTimeGetCurrent() - callStart
+                                let callElapsed = String(format: "%.2fs", duration)
                                 let errStr = "Error: \(error.localizedDescription)"
                                 toolOutput = errStr
                                 executingCalls[i].error = error.localizedDescription
                                 executingCalls[i].result = errStr
+                                executingCalls[i].durationSeconds = duration
                                 AppLogManager.shared.logToolCall(
                                     conversationId: conversationId,
                                     conversationTitle: conversation.title,
