@@ -1360,6 +1360,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private let tableView = UITableView(frame: .zero, style: .plain)
 
     private var conversationId: String = ""
+    private var baseRows: [ChatListRowItem] = []
     private var rows: [ChatListRowItem] = []
     private var theme: AppThemePalette = SoftThemePreset.warmOat.palette
     private var isGenerating: Bool = false
@@ -1499,28 +1500,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return
         }
 
-        let now = CACurrentMediaTime()
-        if now - lastStreamingBatchLayoutTime >= 0.032 {
-            let lastIp = IndexPath(row: rows.count - 1, section: 0)
-            if let cell = tableView.cellForRow(at: lastIp) as? ChatHostingTableViewCell {
-                cell.invalidateActiveMeasurement()
-                let targetHeight = cell.measuredCellHeight(availableWidth: rowAvailableWidth)
-                if abs(cell.bounds.height - targetHeight) > 0.5 {
-                    lastStreamingBatchLayoutTime = now
-                    isApplyingBatchLayout = true
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    UIView.performWithoutAnimation {
-                        tableView.beginUpdates()
-                        tableView.endUpdates()
-                        tableView.layoutIfNeeded()
-                    }
-                    CATransaction.commit()
-                    isApplyingBatchLayout = false
-                }
-            }
-        }
-
         let targetY = exactBottomOffset()
         let currentY = tableView.contentOffset.y
         let gap = targetY - currentY
@@ -1535,59 +1514,248 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func scheduleStreamingAutoFollowPass() {
-        guard isGenerating, !isUserInteracting else { return }
-        guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
-        if !autoFollowOutput {
-            let now = CACurrentMediaTime()
-            if now - lastStreamingBatchLayoutTime >= 0.12 {
-                lastStreamingBatchLayoutTime = now
-                scheduleCellHeightPass(forceImmediate: false)
-            }
-            return
+        guard isGenerating else { return }
+        guard didPerformInitialPlacement, tableView.window != nil else { return }
+        if autoFollowOutput && !isUserInteracting {
+            updateAutoScrollDisplayLinkState()
         }
-        updateAutoScrollDisplayLinkState()
         guard !hasScheduledStreamingFollow else { return }
         hasScheduledStreamingFollow = true
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.hasScheduledStreamingFollow = false
-            guard self.isGenerating, self.autoFollowOutput, !self.isUserInteracting, !self.rows.isEmpty else { return }
+            guard self.isGenerating else { return }
             self.performStreamingFollowSync()
         }
     }
 
     private func performStreamingFollowSync() {
-        guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
-        let lastIp = IndexPath(row: rows.count - 1, section: 0)
-        let now = CACurrentMediaTime()
+        guard didPerformInitialPlacement, tableView.window != nil else { return }
+        let expanded = expandStreamingRows(from: baseRows)
+        if expanded != rows {
+            applyRowDiff(from: rows, to: expanded)
+        }
+        updateAutoScrollDisplayLinkState()
+    }
 
-        if let cell = tableView.cellForRow(at: lastIp) as? ChatHostingTableViewCell {
-            cell.invalidateActiveMeasurement()
-            let targetHeight = cell.measuredCellHeight(availableWidth: rowAvailableWidth)
-            if abs(cell.bounds.height - targetHeight) > 0.5,
-               now - lastStreamingBatchLayoutTime >= 0.032 {
-                lastStreamingBatchLayoutTime = now
-                isApplyingBatchLayout = true
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                UIView.performWithoutAnimation {
-                    tableView.beginUpdates()
-                    tableView.endUpdates()
-                    tableView.layoutIfNeeded()
+    private static func mergedContent(turn: MessageDisplayTurn, activeId: String?, liveText: String) -> String {
+        let liveTrimmed = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !turn.steps.isEmpty else {
+            return liveTrimmed.isEmpty ? turn.content : liveText
+        }
+        var parts: [String] = []
+        var matchedActive = false
+        for step in turn.steps {
+            if step.id == activeId {
+                matchedActive = true
+                let chosen = liveTrimmed.isEmpty ? step.content : liveText
+                if !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    parts.append(chosen)
                 }
-                CATransaction.commit()
-                isApplyingBatchLayout = false
+            } else if !step.trimmedContent.isEmpty {
+                parts.append(step.content)
             }
-        } else if now - lastStreamingBatchLayoutTime >= 0.032 {
-            lastStreamingBatchLayoutTime = now
-            isProgrammaticOffsetChange = true
-            tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
-            tableView.layoutIfNeeded()
-            isProgrammaticOffsetChange = false
+        }
+        if !matchedActive && !liveTrimmed.isEmpty {
+            parts.append(liveText)
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private static func mergedReasoning(turn: MessageDisplayTurn, activeId: String?, liveReasoning: String) -> String {
+        let liveTrimmed = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !turn.steps.isEmpty else {
+            return liveTrimmed.isEmpty ? turn.reasoningContent : liveTrimmed
+        }
+        var parts: [String] = []
+        var matchedActive = false
+        for step in turn.steps {
+            if step.id == activeId {
+                matchedActive = true
+                let chosen = liveTrimmed.isEmpty ? step.trimmedReasoning : liveTrimmed
+                if !chosen.isEmpty {
+                    parts.append(chosen)
+                }
+            } else if !step.trimmedReasoning.isEmpty {
+                parts.append(step.trimmedReasoning)
+            }
+        }
+        if !matchedActive && !liveTrimmed.isEmpty {
+            parts.append(liveTrimmed)
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private static func liveSteps(
+        turn: MessageDisplayTurn,
+        activeId: String?,
+        liveReasoning: String,
+        liveReasoningDuration: TimeInterval?
+    ) -> [AssistantTurnStep] {
+        let liveTrimmed = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        if turn.steps.isEmpty {
+            if liveTrimmed.isEmpty && turn.toolCalls.isEmpty {
+                return []
+            }
+            return [
+                AssistantTurnStep(
+                    id: activeId ?? turn.id,
+                    content: "",
+                    reasoningContent: liveReasoning,
+                    reasoningDurationSeconds: liveReasoningDuration,
+                    toolCalls: turn.toolCalls
+                )
+            ]
+        }
+        var matchedActive = false
+        var result = turn.steps.map { step -> AssistantTurnStep in
+            if step.id == activeId {
+                matchedActive = true
+                var updated = step
+                if !liveTrimmed.isEmpty {
+                    updated.reasoningContent = liveReasoning
+                }
+                if let dur = liveReasoningDuration {
+                    updated.reasoningDurationSeconds = dur
+                }
+                return updated
+            }
+            return step
+        }
+        if !matchedActive && !liveTrimmed.isEmpty {
+            result.append(
+                AssistantTurnStep(
+                    id: activeId ?? "live_\(turn.steps.count)",
+                    content: "",
+                    reasoningContent: liveReasoning,
+                    reasoningDurationSeconds: liveReasoningDuration,
+                    toolCalls: []
+                )
+            )
+        }
+        return result
+    }
+
+    private func expandStreamingRows(from sourceRows: [ChatListRowItem]) -> [ChatListRowItem] {
+        guard isGenerating, let streaming = streamingState else {
+            return sourceRows
+        }
+        guard sourceRows.contains(where: {
+            if case .streamingProcess = $0 { return true }
+            return false
+        }) else {
+            return sourceRows
         }
 
-        updateAutoScrollDisplayLinkState()
+        var result: [ChatListRowItem] = []
+        result.reserveCapacity(sourceRows.count + 8)
+
+        for item in sourceRows {
+            guard case .streamingProcess(let turn, let statusText, let thinkingStartTime, _, _, _, _, _) = item else {
+                result.append(item)
+                continue
+            }
+
+            let activeId = streaming.activeMessageId
+            let currentText = Self.mergedContent(turn: turn, activeId: activeId, liveText: streaming.displayedText)
+            let currentReasoning = Self.mergedReasoning(turn: turn, activeId: activeId, liveReasoning: streaming.displayedReasoning)
+            let currentSteps = Self.liveSteps(
+                turn: turn,
+                activeId: activeId,
+                liveReasoning: streaming.displayedReasoning,
+                liveReasoningDuration: streaming.currentStepReasoningDuration
+            )
+            let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedReasoning = currentReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasBodyText = !trimmedText.isEmpty
+            let isCurrentlyStreamingReasoning = streaming.isStreamingReasoning || (trimmedText.isEmpty && !trimmedReasoning.isEmpty)
+
+            var updatedTurn = turn
+            updatedTurn.steps = currentSteps
+
+            result.append(
+                .streamingProcess(
+                    turn: updatedTurn,
+                    statusText: statusText,
+                    thinkingStartTime: thinkingStartTime,
+                    hasBodyText: hasBodyText,
+                    liveReasoning: currentReasoning,
+                    isStreamingReasoning: isCurrentlyStreamingReasoning,
+                    liveReasoningStartTime: isCurrentlyStreamingReasoning ? streaming.activeReasoningStartTime : nil,
+                    liveReasoningDuration: streaming.currentStepReasoningDuration
+                )
+            )
+
+            if hasBodyText {
+                let segments = MarkdownRenderCache.shared.streamingSegments(for: currentText, theme: theme)
+                for (segIdx, seg) in segments.enumerated() {
+                    let isLastSeg = (segIdx == segments.count - 1)
+                    let topInset: CGFloat = 4
+                    let bottomInset: CGFloat = isLastSeg ? 6 : 4
+                    let segRowId = "sseg_\(turn.id)_\(seg.kindTag)_\(seg.id)"
+
+                    switch seg {
+                    case .prose(_, let text):
+                        result.append(
+                            .assistantProse(
+                                id: segRowId,
+                                turnId: turn.id,
+                                text: text,
+                                topInset: topInset,
+                                bottomInset: bottomInset,
+                                isStreamingTrailing: isLastSeg
+                            )
+                        )
+                    case .blockquote(_, let text):
+                        result.append(
+                            .assistantBlockquote(
+                                id: segRowId,
+                                turnId: turn.id,
+                                text: text,
+                                topInset: topInset,
+                                bottomInset: bottomInset,
+                                isStreamingTrailing: isLastSeg
+                            )
+                        )
+                    case .codeBlock(_, let language, let code):
+                        result.append(
+                            .assistantCode(
+                                id: segRowId,
+                                turnId: turn.id,
+                                language: language,
+                                code: code,
+                                topInset: topInset,
+                                bottomInset: bottomInset,
+                                isStreaming: isLastSeg
+                            )
+                        )
+                    case .table(_, let headers, let alignments, let rows):
+                        result.append(
+                            .assistantTable(
+                                id: segRowId,
+                                turnId: turn.id,
+                                headers: headers,
+                                alignments: alignments,
+                                rows: rows,
+                                topInset: topInset,
+                                bottomInset: bottomInset
+                            )
+                        )
+                    case .divider:
+                        result.append(
+                            .assistantDivider(
+                                id: segRowId,
+                                turnId: turn.id,
+                                topInset: topInset,
+                                bottomInset: bottomInset
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return result
     }
 
     private func prewarmMarkdownRows(_ indices: [Int]) {
@@ -1623,19 +1791,20 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         switch item {
         case .userTurn(_, let isEditing, _):
             return isEditing ? "1" : "0"
-        case .streamingAssistantTurn:
-            return "stream"
+        case .streamingProcess(let turn, let statusText, _, let hasBodyText, let liveReasoning, let isStreamingReasoning, _, _):
+            let durBucket = turn.steps.compactMap(\.reasoningDurationSeconds).map { Int(round($0 * 10)) }.reduce(0, +)
+            return "\(foldState(for: turn.id).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(isStreamingReasoning ? 1 : 0)|\(liveReasoning.utf8.count)|\(turn.toolCalls.count)|\(durBucket)|\(statusText)"
         case .editingAssistantTurn:
             return "edit"
         case .assistantProcess(let turnId, _, _, _, let hasBodyText, _, let totalDurationSeconds):
             let dur = totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
             return "\(foldState(for: turnId).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(dur)"
-        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+        case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
             return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
-        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
             return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
-        case .assistantCode(let id, _, _, let code, let topInset, let bottomInset):
-            return "\(id)|\(code.utf8.count)|\(Int(topInset))|\(Int(bottomInset))"
+        case .assistantCode(let id, _, _, let code, let topInset, let bottomInset, let isStreaming):
+            return "\(id)|\(code.utf8.count)|\(Int(topInset))|\(Int(bottomInset))|\(isStreaming ? 1 : 0)"
         case .assistantTable(let id, _, _, _, let rows, let topInset, let bottomInset):
             return "\(id)|\(rows.count)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantDivider(let id, _, let topInset, let bottomInset):
@@ -1649,17 +1818,17 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func verticalInsets(for item: ChatListRowItem) -> (top: CGFloat, bottom: CGFloat) {
         switch item {
-        case .assistantProcess:
+        case .assistantProcess, .streamingProcess:
             return (4, 2)
-        case .assistantProse(_, _, _, let top, let bottom),
-             .assistantBlockquote(_, _, _, let top, let bottom),
-             .assistantCode(_, _, _, _, let top, let bottom),
+        case .assistantProse(_, _, _, let top, let bottom, _),
+             .assistantBlockquote(_, _, _, let top, let bottom, _),
+             .assistantCode(_, _, _, _, let top, let bottom, _),
              .assistantTable(_, _, _, _, _, let top, let bottom),
              .assistantDivider(_, _, let top, let bottom):
             return (top, bottom)
         case .assistantActions:
             return (2, 6)
-        case .userTurn, .streamingAssistantTurn, .editingAssistantTurn, .generatingStatus, .errorBanner:
+        case .userTurn, .editingAssistantTurn, .generatingStatus, .errorBanner:
             return (6, 6)
         }
     }
@@ -1678,7 +1847,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         guard let rowIndex = rows.firstIndex(where: { row in
             switch row {
             case .assistantProcess(let tid, _, _, _, _, _, _): return tid == turnId
-            case .streamingAssistantTurn(let turn, _, _): return turn.id == turnId
+            case .streamingProcess(let turn, _, _, _, _, _, _, _): return turn.id == turnId
             default: return false
             }
         }) else { return }
@@ -1816,13 +1985,15 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
         if isInitialMount {
-            self.rows = props.rows
+            self.baseRows = props.rows
+            self.rows = expandStreamingRows(from: props.rows)
             return
         }
 
         if conversationSwitched {
             self.prewarmedRowIds.removeAll(keepingCapacity: true)
-            self.rows = props.rows
+            self.baseRows = props.rows
+            self.rows = expandStreamingRows(from: props.rows)
             didPerformInitialPlacement = false
             if tableView.bounds.width > 40 && tableView.bounds.height > 40 {
                 didPerformInitialPlacement = true
@@ -1833,7 +2004,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return
         }
 
-        applyRowDiff(from: previousRows, to: props.rows)
+        self.baseRows = props.rows
+        let nextRows = expandStreamingRows(from: props.rows)
+        applyRowDiff(from: previousRows, to: nextRows)
 
         if triggerChanged {
             scrollToBottomRequestedByUser()
@@ -1866,9 +2039,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                                 hostingCell.forceSyncLayout(availableWidth: rowAvailableWidth)
                                 needsHeightBatch = true
                             }
-                        } else if abs(cell.bounds.height - exactCellHeight(for: newRows[i])) > 1.0 {
+                        } else if abs(cell.bounds.height - exactCellHeight(for: newRows[i])) > 0.5 {
                             needsHeightBatch = true
                         }
+                    } else if abs(exactCellHeight(for: oldRows[i]) - exactCellHeight(for: newRows[i])) > 0.5 {
+                        needsHeightBatch = true
                     }
                 }
                 isApplyingBatchLayout = false
@@ -1897,11 +2072,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 }
                 tableView.insertRows(at: insertedPaths, with: .none)
                 tableView.layoutIfNeeded()
-                if autoFollowOutput && !isUserInteracting {
+                if !isGenerating && autoFollowOutput && !isUserInteracting {
                     scrollToBottomImmediate()
                 }
             }
             CATransaction.commit()
+            updateAutoScrollDisplayLinkState()
             return
         }
 
@@ -2172,7 +2348,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             }
 
             if shouldPinBottom {
-                scrollToBottomImmediate()
+                if forceRevealLastRow || !isGenerating {
+                    scrollToBottomImmediate()
+                }
             } else if let anchorIP, let oldScreenTop = anchorOldScreenTop, anchorIP.row < rows.count {
                 let newMinY = tableView.rectForRow(at: anchorIP).minY
                 let targetY = newMinY - oldScreenTop
@@ -2186,9 +2364,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func exactCellHeight(for item: ChatListRowItem) -> CGFloat {
         switch item {
-        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+        case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
             return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: proseTextWidth) + topInset + bottomInset
-        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
             return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: blockquoteTextWidth) + 14 + topInset + bottomInset
         case .assistantDivider(_, _, let topInset, let bottomInset):
             return 1 + topInset + bottomInset + 4
@@ -2208,7 +2386,14 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 return cached
             }
             return UITableView.automaticDimension
-        case .streamingAssistantTurn:
+        case .streamingProcess(let turn, _, _, let hasBodyText, let liveReasoning, _, _, _):
+            let hasProcess = !turn.toolCalls.isEmpty || !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !hasProcess {
+                return 32
+            }
+            if hasBodyText && !foldState(for: turn.id).isProcessExpanded {
+                return 32
+            }
             return UITableView.automaticDimension
         case .userTurn(_, let isEditing, _):
             if isEditing {
@@ -2234,13 +2419,13 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
     private func configureAnyCell(_ cell: UITableViewCell, with item: ChatListRowItem) {
         switch item {
-        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+        case .assistantProse(_, _, let text, let topInset, let bottomInset, let isStreamingTrailing):
             if let proseCell = cell as? ChatProseTableViewCell {
-                proseCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset)
+                proseCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset, isStreamingTrailing: isStreamingTrailing)
             }
-        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, let isStreamingTrailing):
             if let bqCell = cell as? ChatBlockquoteTableViewCell {
-                bqCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset)
+                bqCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset, isStreamingTrailing: isStreamingTrailing)
             }
         case .assistantDivider(_, _, let topInset, let bottomInset):
             if let divCell = cell as? ChatDividerTableViewCell {
@@ -2377,7 +2562,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         let isActiveRow: Bool = {
             switch item {
-            case .streamingAssistantTurn: return true
+            case .streamingProcess: return true
+            case .assistantCode(_, _, _, _, _, _, let isStreaming): return isStreaming
             case .userTurn(_, let isEditing, _): return isEditing
             case .editingAssistantTurn: return true
             default: return false
