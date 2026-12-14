@@ -612,7 +612,7 @@ struct ChatDetailView: View {
 
     private func openWorkspaceFile(_ rawPath: String) {
         let manager = LocalWorkspaceManager.shared
-        manager.reloadFiles()
+        manager.refreshFiles()
         if let file = manager.item(for: rawPath) {
             dismissKeyboard()
             openingWorkspaceFile = file
