@@ -827,6 +827,7 @@ struct MarkdownDocumentView: View {
             }
             .modifier(ChatLayoutProbe(identifier: diagnosticIDPrefix.map { "markdownStack|\($0)" }))
             .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
         } else {
             let segments = MarkdownRenderCache.shared.segments(for: content, theme: theme)
             VStack(alignment: .leading, spacing: 10) {
@@ -1046,6 +1047,7 @@ private struct StreamingSoftRevealText: View {
                 .font(.system(size: fontSize, weight: weight))
                 .tint(accentColor)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear {
             let count = totalCount
