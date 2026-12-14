@@ -652,8 +652,10 @@ private struct ChatRowHostedView: View {
     let onDeleteTurn: (MessageDisplayTurn) -> Void
     let onRetryLastFromError: () -> Void
     let onToggleProcess: (String) -> Void
+    let onDismissLivePreview: (String) -> Void
     let onToggleShowAllTools: (String) -> Void
     let onToggleToolCall: (String, Int) -> Void
+    let onInspectLiveToolCall: (String, Int) -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
@@ -689,8 +691,10 @@ private struct ChatRowHostedView: View {
                     thinkingStartTime: thinkingStartTime,
                     foldState: foldState,
                     onToggleProcess: { onToggleProcess(turn.id) },
+                    onDismissLivePreview: { onDismissLivePreview(turn.id) },
                     onToggleShowAllTools: { onToggleShowAllTools(turn.id) },
                     onToggleToolCall: { idx in onToggleToolCall(turn.id, idx) },
+                    onInspectLiveToolCall: { idx in onInspectLiveToolCall(turn.id, idx) },
                     streamingState: streamingState
                 )
 
@@ -1988,9 +1992,17 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             onToggleProcess: { [weak self] turnId in
                 self?.performFoldUpdate(forTurnId: turnId) { state in
                     if state.isProcessExpanded {
+                        state.isProcessExpanded = false
                         state.isShowingAllToolCalls = false
+                        state.isLivePreviewDismissed = true
+                    } else {
+                        state.isProcessExpanded = true
                     }
-                    state.isProcessExpanded.toggle()
+                }
+            },
+            onDismissLivePreview: { [weak self] turnId in
+                self?.performFoldUpdate(forTurnId: turnId) { state in
+                    state.isLivePreviewDismissed = true
                 }
             },
             onToggleShowAllTools: { [weak self] turnId in
@@ -2005,6 +2017,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     } else {
                         state.expandedToolCallIndices.insert(callIndex)
                     }
+                }
+            },
+            onInspectLiveToolCall: { [weak self] turnId, callIndex in
+                self?.performFoldUpdate(forTurnId: turnId) { state in
+                    state.isProcessExpanded = true
+                    state.expandedToolCallIndices.insert(callIndex)
                 }
             },
             onPreviewAttachment: { [weak self] att in self?.onPreviewAttachment?(att) },
