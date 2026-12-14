@@ -195,10 +195,51 @@ struct ActiveStreamingAssistantView: View {
         return parts.joined(separator: "\n\n")
     }
 
+    private func liveSteps(activeId: String?, liveReasoning: String) -> [AssistantTurnStep] {
+        let liveTrimmed = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        if turn.steps.isEmpty {
+            if liveTrimmed.isEmpty && turn.toolCalls.isEmpty {
+                return []
+            }
+            return [
+                AssistantTurnStep(
+                    id: activeId ?? turn.id,
+                    content: "",
+                    reasoningContent: liveReasoning,
+                    toolCalls: turn.toolCalls
+                )
+            ]
+        }
+        var matchedActive = false
+        var result = turn.steps.map { step -> AssistantTurnStep in
+            if step.id == activeId {
+                matchedActive = true
+                var updated = step
+                if !liveTrimmed.isEmpty {
+                    updated.reasoningContent = liveReasoning
+                }
+                return updated
+            }
+            return step
+        }
+        if !matchedActive && !liveTrimmed.isEmpty {
+            result.append(
+                AssistantTurnStep(
+                    id: activeId ?? "live_\(turn.steps.count)",
+                    content: "",
+                    reasoningContent: liveReasoning,
+                    toolCalls: []
+                )
+            )
+        }
+        return result
+    }
+
     var body: some View {
         let activeId = streamingState.activeMessageId
         let currentText = mergedContent(activeId: activeId, liveText: streamingState.displayedText)
         let currentReasoning = mergedReasoning(activeId: activeId, liveReasoning: streamingState.displayedReasoning)
+        let currentSteps = liveSteps(activeId: activeId, liveReasoning: streamingState.displayedReasoning)
         let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedReasoning = currentReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasProcess = !turn.toolCalls.isEmpty || !trimmedReasoning.isEmpty
@@ -221,6 +262,7 @@ struct ActiveStreamingAssistantView: View {
                 AssistantProcessFoldView(
                     toolCalls: turn.toolCalls,
                     reasoningText: currentReasoning,
+                    steps: currentSteps,
                     isStreamingReasoning: isCurrentlyStreamingReasoning,
                     isLiveGenerating: true,
                     liveStatusText: statusText,
