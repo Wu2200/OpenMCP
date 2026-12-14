@@ -883,6 +883,22 @@ class OpenAIService {
         return (preparedTools, serverMap)
     }
 
+    func buildRequestTools(
+        selectedMCPTools: [[String: Any]],
+        includeDiscoveryTool: Bool,
+        includeLocalWorkspaceTools: Bool = true
+    ) -> [[String: Any]]? {
+        var tools: [[String: Any]] = []
+        if includeLocalWorkspaceTools {
+            tools.append(contentsOf: LocalWorkspaceTools.allDefinitions)
+        }
+        tools.append(contentsOf: selectedMCPTools)
+        if includeDiscoveryTool {
+            tools.append(MCPToolDiscovery.definition)
+        }
+        return tools.isEmpty ? nil : tools
+    }
+
     private func sanitizeIdentifier(_ value: String) -> String {
         let mapped = value.unicodeScalars.map { scalar -> Character in
             let v = scalar.value
@@ -1397,7 +1413,7 @@ class OpenAIService {
                     }
                 case .file:
                     if let wp = att.workspacePath, !wp.isEmpty {
-                        let block = "[本地工作区文件: \(wp) | \(att.metadataSummary)]\n提示：该文件已保存在本地工作区，请使用 workspace_read_file 按需读取，并使用 workspace_edit_file / workspace_write_file 直接原地修改，无需在回复中重复发送完整脚本。"
+                        let block = ChatAttachment.workspaceReferencePrompt(path: wp, summary: att.metadataSummary)
                         if combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             combinedText = block
                         } else {
