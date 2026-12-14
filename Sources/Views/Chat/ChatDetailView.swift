@@ -149,6 +149,8 @@ struct ChatDetailView: View {
     @State private var showingClearConversationAlert: Bool = false
     @State private var showingLayoutInspector: Bool = false
     @State private var layoutInspectorReport: String = ""
+    @State private var showingContextSheet: Bool = false
+    @State private var draftTokenTask: Task<Void, Never>? = nil
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
@@ -356,9 +358,46 @@ struct ChatDetailView: View {
         }
         .onAppear {
             coordinator.streamingState.setUserScrolling(false)
+            refreshContextTokens(debounced: false)
         }
         .onDisappear {
+            draftTokenTask?.cancel()
             coordinator.streamingState.setUserScrolling(false)
+        }
+        .onChange(of: turnProjection.turns) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
+        }
+        .onChange(of: effectiveSettings.activeProfileId) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
+        }
+        .onChange(of: effectiveSettings.modelName) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
+        }
+        .onChange(of: effectiveSettings.contextWindowTokens) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
+        }
+        .onChange(of: effectiveSettings.systemPrompt) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
+        }
+        .onChange(of: workspace.servers) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
+        }
+        .onChange(of: pendingAttachments) { _ in
+            if !coordinator.isGenerating {
+                refreshContextTokens(debounced: false)
+            }
         }
         .navigationTitle(turnProjection.conversationTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -420,6 +459,12 @@ struct ChatDetailView: View {
         .sheet(isPresented: $showingLayoutInspector) {
             ChatLayoutInspectorSheet(
                 report: layoutInspectorReport,
+                theme: theme
+            )
+        }
+        .sheet(isPresented: $showingContextSheet) {
+            ContextTokenDetailSheet(
+                conversationId: conversationId,
                 theme: theme
             )
         }
@@ -492,6 +537,37 @@ struct ChatDetailView: View {
         scrollFollowState.isAutoFollowing = true
         coordinator.streamingState.setUserScrolling(false)
         scrollToBottomTrigger &+= 1
+    }
+
+    private func refreshContextTokens(debounced: Bool) {
+        draftTokenTask?.cancel()
+        guard !coordinator.isGenerating else { return }
+
+        if debounced {
+            let currentDraft = inputText
+            let currentAtts = pendingAttachments
+            draftTokenTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, !coordinator.isGenerating else { return }
+                guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
+                ContextTokenStore.shared.refreshBaseline(
+                    conversation: conv,
+                    settings: workspace.settings,
+                    servers: workspace.servers,
+                    draftText: currentDraft,
+                    draftAttachments: currentAtts
+                )
+            }
+        } else {
+            guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
+            ContextTokenStore.shared.refreshBaseline(
+                conversation: conv,
+                settings: workspace.settings,
+                servers: workspace.servers,
+                draftText: inputText,
+                draftAttachments: pendingAttachments
+            )
+        }
     }
 
     private var emptyConversationHero: some View {
@@ -604,6 +680,8 @@ struct ChatDetailView: View {
                             )
                             pendingAttachments.append(packaged)
                             inputText = ""
+                        } else if !coordinator.isGenerating {
+                            refreshContextTokens(debounced: true)
                         }
                     }
 
@@ -704,12 +782,16 @@ struct ChatDetailView: View {
                     .fixedSize()
                 }
 
-                if turnProjection.rawMessageCount > 0 {
-                    ContextTokenBadge(
-                        conversationId: conversationId,
-                        theme: theme
-                    )
-                }
+                ContextTokenBadge(
+                    conversationId: conversationId,
+                    hasMessages: turnProjection.rawMessageCount > 0,
+                    hasDraft: !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty,
+                    theme: theme,
+                    onTap: {
+                        dismissKeyboard()
+                        showingContextSheet = true
+                    }
+                )
 
                 Spacer(minLength: 6)
                     .contentShape(Rectangle())
@@ -979,9 +1061,12 @@ struct ChatDetailView: View {
 private struct ContextTokenBadge: View {
     @ObservedObject var store = ContextTokenStore.shared
     let conversationId: String
+    let hasMessages: Bool
+    let hasDraft: Bool
     let theme: AppThemePalette
+    let onTap: () -> Void
 
-    private func compactText(_ value: Int) -> String {
+    static func compactText(_ value: Int) -> String {
         if value < 1_000 {
             return "\(value)"
         }
@@ -995,22 +1080,179 @@ private struct ContextTokenBadge: View {
     }
 
     var body: some View {
-        if let entry = store.entries[conversationId] {
-            HStack(spacing: 4) {
-                Image(systemName: "square.stack.3d.up")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(compactText(entry.count))
-                    .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
-                    .lineLimit(1)
+        if let entry = store.entries[conversationId], (hasMessages || hasDraft || entry.count > 0 && entry.draftTokens > 0) {
+            let budget = max(1, entry.inputBudgetTokens)
+            let progress = min(1.0, Double(entry.count) / Double(budget))
+            let tintColor: Color = {
+                if progress >= 0.92 {
+                    return .red
+                }
+                if progress >= 0.75 || entry.didPrune {
+                    return .orange
+                }
+                return theme.secondaryText
+            }()
+            let ringColor: Color = {
+                if progress >= 0.92 {
+                    return .red
+                }
+                if progress >= 0.75 || entry.didPrune {
+                    return .orange
+                }
+                return theme.accent
+            }()
+
+            Button(action: onTap) {
+                HStack(spacing: 5) {
+                    ZStack {
+                        Circle()
+                            .stroke(tintColor.opacity(0.22), lineWidth: 1.8)
+                        Circle()
+                            .trim(from: 0, to: max(0.04, progress))
+                            .stroke(ringColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: 11, height: 11)
+
+                    Text(Self.compactText(entry.count))
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+                        .lineLimit(1)
+                }
+                .foregroundColor(tintColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(theme.elevatedBackground.opacity(0.65))
+                .clipShape(Capsule())
+                .fixedSize()
+                .contentShape(Capsule())
             }
-            .foregroundColor(theme.secondaryText)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(theme.elevatedBackground.opacity(0.65))
-            .clipShape(Capsule())
-            .fixedSize()
+            .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("当前上下文 \(entry.count.formatted()) 个 Token")
+            .accessibilityLabel("当前上下文 \(entry.count.formatted()) / \(entry.contextWindowTokens.formatted()) 个 Token")
+        }
+    }
+}
+
+private struct ContextTokenDetailSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store = ContextTokenStore.shared
+    let conversationId: String
+    let theme: AppThemePalette
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.background.ignoresSafeArea()
+
+                if let entry = store.entries[conversationId] {
+                    let limit = max(1, entry.contextWindowTokens)
+                    let ratio = min(1.0, Double(entry.count) / Double(limit))
+                    let percentText = String(format: "%.1f%%", ratio * 100)
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("\(entry.count.formatted())")
+                                    .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(theme.primaryText)
+                                Text("/ \(entry.contextWindowTokens.formatted()) tokens (\(percentText))")
+                                    .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
+                                    .foregroundColor(theme.secondaryText)
+                                Spacer()
+                            }
+
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(theme.elevatedBackground)
+                                    Capsule()
+                                        .fill(ratio >= 0.92 ? Color.red : (ratio >= 0.75 || entry.didPrune ? Color.orange : theme.accent))
+                                        .frame(width: max(4, geo.size.width * ratio))
+                                }
+                            }
+                            .frame(height: 6)
+
+                            HStack(spacing: 6) {
+                                Image(systemName: entry.isEstimated ? "waveform.path.ecg" : "checkmark.seal.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(entry.isEstimated ? theme.secondaryText : theme.accent)
+                                Text(entry.isEstimated ? "本地实时估算" : "已通过服务端 usage 校准")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.secondaryText)
+                                if abs(entry.calibrationRatio - 1.0) >= 0.02 {
+                                    Text(String(format: "· 校准系数 %.2fx", entry.calibrationRatio))
+                                        .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                        .foregroundColor(theme.mutedText)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .background(theme.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(theme.border, lineWidth: 1)
+                        )
+
+                        VStack(spacing: 10) {
+                            detailRow(title: "系统提示词与工具定义", value: "\(entry.systemAndToolsTokens.formatted()) tokens")
+                            if entry.toolSchemaTokens > 0 {
+                                detailRow(title: "其中工具参数 Schema", value: "\(entry.toolSchemaTokens.formatted()) tokens", muted: true)
+                            }
+                            detailRow(title: "对话历史与当前输出", value: "\(entry.historyTokens.formatted()) tokens")
+                            if entry.draftTokens > 0 {
+                                detailRow(title: "当前输入草稿与附件", value: "\(entry.draftTokens.formatted()) tokens")
+                            }
+                            detailRow(title: "单次输入预算上限", value: "\(entry.inputBudgetTokens.formatted()) tokens", muted: true)
+                        }
+                        .padding(14)
+                        .background(theme.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(theme.border, lineWidth: 1)
+                        )
+
+                        if entry.didPrune {
+                            HStack(spacing: 8) {
+                                Image(systemName: "scissors")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.orange)
+                                Text("已接近或超出单次输入预算，发送时将自动压缩早期工具结果或省略较早轮次。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.orange)
+                            }
+                            .padding(.horizontal, 4)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("上下文占用明细")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.height(340), .medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func detailRow(title: String, value: String, muted: Bool = false) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12.5))
+                .foregroundColor(muted ? theme.mutedText : theme.secondaryText)
+            Spacer()
+            Text(value)
+                .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundColor(muted ? theme.mutedText : theme.primaryText)
         }
     }
 }
