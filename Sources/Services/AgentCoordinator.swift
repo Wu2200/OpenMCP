@@ -607,7 +607,6 @@ class AgentCoordinator: ObservableObject {
                         reasoningContent: reasoning,
                         toolCalls: calls
                     )
-                    let previouslyExposedToolNames = exposedToolNames
                     let discoveryCalls = calls.filter { MCPToolDiscovery.isDiscoveryCall(name: $0.name) }
                     let actualCalls = calls.filter { !MCPToolDiscovery.isDiscoveryCall(name: $0.name) }
                     var requestResultsByCallId: [String: ChatMessage] = [:]
@@ -667,8 +666,18 @@ class AgentCoordinator: ObservableObject {
                         statusText = "调用工具: \(Self.readableToolName(call.name))"
 
                         var toolOutput = ""
-                        if previouslyExposedToolNames.contains(call.name),
-                           let mapping = toolServerMap[call.name] {
+                        if let mapping = toolServerMap[call.name] {
+                            let currentSelectedNames = Set(selectedMCPTools.compactMap {
+                                ($0["function"] as? [String: Any])?["name"] as? String
+                            })
+                            if !currentSelectedNames.contains(call.name),
+                               let preparedTool = availableMCPTools.first(where: { $0.name == call.name }) {
+                                exposedToolNames.insert(preparedTool.name)
+                                selectedMCPTools.append(preparedTool.definition)
+                                if selectedMCPTools.count > MCPToolDiscovery.maxSelectedTools {
+                                    selectedMCPTools = Array(selectedMCPTools.suffix(MCPToolDiscovery.maxSelectedTools))
+                                }
+                            }
                             let callStart = CFAbsoluteTimeGetCurrent()
                             do {
                                 toolOutput = try await MCPService.shared.callTool(
@@ -716,30 +725,6 @@ class AgentCoordinator: ObservableObject {
                                     outputPreview: error.localizedDescription
                                 )
                             }
-                        } else if let preparedTool = availableMCPTools.first(where: { $0.name == call.name }) {
-                            if exposedToolNames.insert(preparedTool.name).inserted {
-                                selectedMCPTools.append(preparedTool.definition)
-                                if selectedMCPTools.count > MCPToolDiscovery.maxSelectedTools {
-                                    selectedMCPTools = Array(selectedMCPTools.suffix(MCPToolDiscovery.maxSelectedTools))
-                                }
-                            }
-                            toolOutput = "工具 \(call.name) 的完整参数定义尚未加载，已为你自动加载到本轮可用工具列表中，请依据其参数定义重新调用。"
-                            executingCalls[i].error = "需先加载参数定义"
-                            executingCalls[i].result = toolOutput
-                            AppLogManager.shared.logToolCall(
-                                conversationId: conversationId,
-                                conversationTitle: conversation.title,
-                                turnId: turnId,
-                                turnPrompt: turnPrompt,
-                                stepIndex: stepIndex,
-                                toolName: preparedTool.originalName,
-                                serverName: preparedTool.serverName,
-                                elapsed: "0.00s",
-                                isSuccess: false,
-                                summary: "参数定义未加载，已自动注入供下一轮调用",
-                                arguments: call.arguments,
-                                outputPreview: toolOutput
-                            )
                         } else {
                             toolOutput = "Error: 未找到对应的 MCP 工具映射 (\(call.name))"
                             executingCalls[i].error = "未找到工具"
