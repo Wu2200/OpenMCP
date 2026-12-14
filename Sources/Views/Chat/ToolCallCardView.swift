@@ -156,7 +156,7 @@ struct AssistantProcessFoldView: View, Equatable {
         }
         if isWaitingNextStep {
             let trimmed = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "思考中" : trimmed
+            return trimmed.isEmpty ? "等待响应" : trimmed
         }
         if isLiveGenerating && !hasTools && !hasReasoning {
             return "回复中"
