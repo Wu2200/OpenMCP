@@ -9,11 +9,25 @@ struct ContextPruningResult {
     var fitsBudget: Bool
 }
 
+struct ContextEstimateBreakdown: Equatable {
+    var totalTokens: Int
+    var systemAndToolsTokens: Int
+    var historyTokens: Int
+    var draftTokens: Int
+    var toolSchemaTokens: Int
+    var inputBudgetTokens: Int
+    var contextWindowTokens: Int
+    var didPrune: Bool
+    var fitsBudget: Bool
+}
+
 enum ContextPruner {
     static let contextNotice = "本次请求因上下文预算省略了较早消息或已完成的工具调用及结果；完整聊天记录仍保留在本地。"
     private static let consumedToolResultNotice = "[该工具结果已被后续回答处理；因上下文压力，仅保留首尾片段。]"
     private static let toolTruncationNotice = "[工具结果因上下文预算截短；完整结果仍保留在本地聊天记录中。]"
     private static let messageTruncationNotice = "[消息内容因上下文预算截短；完整内容仍保留在本地聊天记录中。]"
+    private static let messageTokenCacheLock = NSLock()
+    private static var messageTokenCache: [String: Int] = [:]
 
     private enum TextField {
         case content
@@ -25,24 +39,36 @@ enum ContextPruner {
         var callIDs: Set<String>
     }
 
+    static func effectiveContextLimit(for settings: OpenAISettings) -> Int {
+        max(4_096, settings.contextWindowTokens)
+    }
+
+    static func outputReserveTokens(for contextWindowTokens: Int) -> Int {
+        let limit = max(4_096, contextWindowTokens)
+        return max(512, min(limit / 10, 8_192))
+    }
+
+    static func inputBudgetTokens(for contextWindowTokens: Int) -> Int {
+        let limit = max(4_096, contextWindowTokens)
+        return max(1, limit - outputReserveTokens(for: limit))
+    }
+
     static func prepare(
         settings: OpenAISettings,
         messages: [ChatMessage],
         tools: [[String: Any]]?,
+        precomputedSchemaTokens: Int? = nil,
         extraSystemNotice: String? = nil
     ) -> ContextPruningResult {
-        let schemaTokens = toolSchemaTokens(tools)
-        let contextLimit = max(4_096, settings.contextWindowTokens)
-        let outputReserve = max(512, min(contextLimit / 10, 8_192))
-        let inputBudget = max(1, contextLimit - outputReserve)
+        let schemaTokens = precomputedSchemaTokens ?? toolSchemaTokens(tools)
+        let contextLimit = effectiveContextLimit(for: settings)
+        let inputBudget = inputBudgetTokens(for: contextLimit)
         let extraNoticeTokens = (extraSystemNotice?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? estimatedTokenCount(extraSystemNotice ?? "") + 2
             : 0
         let baseInstructionTokens = estimatedTokenCount(settings.systemPrompt) + extraNoticeTokens + schemaTokens + 4
         var prepared = messages
         var didPrune = false
-
-        func totalTokens(_ items: [ChatMessage]) -> Int {
             baseInstructionTokens
                 + estimatedMessageTokens(items)
                 + (didPrune ? estimatedTokenCount(contextNotice) + 2 : 0)
@@ -176,31 +202,139 @@ enum ContextPruner {
             let message = messages[index]
             if message.role == .tool,
                hasSubstantiveAssistantTextAfter,
-               message.content.count > 400 {
-                let compacted = String(message.content.prefix(180))
-                    + "\n…\n"
-                    + String(message.content.suffix(100))
-                    + "\n"
-                    + consumedToolResultNotice
-                if compacted.count < message.content.count {
-                    messages[index].content = compacted
-                    didMask = true
-                }
-            }
+    static func estimateContext(
+        settings: OpenAISettings,
+        messages: [ChatMessage],
+        draftText: String = "",
+        draftAttachments: [ChatAttachment] = [],
+        precomputedSchemaTokens: Int = 0,
+        extraSystemNotice: String? = nil
+    ) -> ContextEstimateBreakdown {
+        let contextLimit = effectiveContextLimit(for: settings)
+        let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !trimmedDraft.isEmpty || !draftAttachments.isEmpty
 
-            if message.role == .assistant,
-               !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                hasSubstantiveAssistantTextAfter = true
-            }
+        var allMessages = messages
+        if hasDraft {
+            allMessages.append(
+                ChatMessage(
+                    id: "__openmcp_draft__",
+                    role: .user,
+                    content: trimmedDraft,
+                    attachments: draftAttachments.isEmpty ? nil : draftAttachments
+                )
+            )
         }
 
-        return didMask
+        let plan = prepare(
+            settings: settings,
+            messages: allMessages,
+            tools: nil,
+            precomputedSchemaTokens: precomputedSchemaTokens,
+            extraSystemNotice: extraSystemNotice
+        )
+
+        let extraNoticeTokens = (extraSystemNotice?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? estimatedTokenCount(extraSystemNotice ?? "") + 2
+            : 0
+        let pruneNoticeTokens = plan.didPrune ? estimatedTokenCount(contextNotice) + 2 : 0
+        let systemAndToolsTokens = estimatedTokenCount(settings.systemPrompt)
+            + extraNoticeTokens
+            + precomputedSchemaTokens
+            + pruneNoticeTokens
+            + 4
+        let draftTokens: Int
+        if hasDraft, let draftInPlan = plan.messages.last(where: { $0.id == "__openmcp_draft__" }) {
+            draftTokens = estimatedTokens(for: draftInPlan)
+        } else {
+            draftTokens = 0
+        }
+        let historyTokens = max(0, plan.estimatedInputTokens - systemAndToolsTokens - draftTokens)
+
+        return ContextEstimateBreakdown(
+            totalTokens: plan.estimatedInputTokens,
+            systemAndToolsTokens: systemAndToolsTokens,
+            historyTokens: historyTokens,
+            draftTokens: draftTokens,
+            toolSchemaTokens: precomputedSchemaTokens,
+            inputBudgetTokens: plan.inputBudgetTokens,
+            contextWindowTokens: contextLimit,
+            didPrune: plan.didPrune,
+            fitsBudget: plan.fitsBudget
+        )
     }
 
-    private static func toolCallGroups(in range: Range<Int>, messages: [ChatMessage]) -> [ToolCallGroup] {
-        range.compactMap { index in
-            let message = messages[index]
-            guard message.role == .assistant,
+    static func toolSchemaTokens(_ tools: [[String: Any]]?) -> Int {
+        guard let tools, !tools.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: tools, options: [.sortedKeys]),
+              let serialized = String(data: data, encoding: .utf8) else { return 0 }
+        return estimatedTokenCount(serialized)
+    }
+
+    static func estimatedTokens(for message: ChatMessage) -> Int {
+        let key = messageTokenCacheKey(for: message)
+        messageTokenCacheLock.lock()
+        if let cached = messageTokenCache[key] {
+            messageTokenCacheLock.unlock()
+            return cached
+        }
+        messageTokenCacheLock.unlock()
+
+        var messageTokens = estimatedTokenCount(serializedText(for: message)) + 4
+        messageTokens += estimatedTokenCount(message.toolCallId ?? "")
+        if message.role == .user {
+            messageTokens += (message.attachments ?? []).reduce(0) { count, attachment in
+                count + (attachment.kind == .image && !(attachment.imageDataBase64 ?? "").isEmpty ? 1_536 : 0)
+            }
+        }
+        for call in message.toolCalls ?? [] {
+            messageTokens += 8 + estimatedTokenCount(call.name) + estimatedTokenCount(call.arguments)
+        }
+
+        messageTokenCacheLock.lock()
+        if messageTokenCache.count > 4_000 {
+            messageTokenCache.removeAll(keepingCapacity: true)
+        }
+        messageTokenCache[key] = messageTokens
+        messageTokenCacheLock.unlock()
+        return messageTokens
+    }
+
+    private static func messageTokenCacheKey(for message: ChatMessage) -> String {
+        var hasher = Hasher()
+        hasher.combine(message.id)
+        hasher.combine(message.role)
+        hasher.combine(message.content.utf8.count)
+        hasher.combine(message.content)
+        hasher.combine(message.toolCallId)
+        if let attachments = message.attachments {
+            hasher.combine(attachments.count)
+            for att in attachments {
+                hasher.combine(att.id)
+                hasher.combine(att.kind)
+                hasher.combine(att.fileName)
+                hasher.combine(att.textContent?.utf8.count ?? 0)
+                hasher.combine(att.textContent)
+                hasher.combine(att.imageDataBase64?.isEmpty == false)
+            }
+        }
+        if let calls = message.toolCalls {
+            hasher.combine(calls.count)
+            for call in calls {
+                hasher.combine(call.id)
+                hasher.combine(call.name)
+                hasher.combine(call.arguments.utf8.count)
+                hasher.combine(call.arguments)
+            }
+        }
+        return "\(message.id)_\(hasher.finalize())"
+    }
+
+    static func estimatedMessageTokens(_ messages: [ChatMessage]) -> Int {
+        messages.reduce(0) { total, message in
+            total + estimatedTokens(for: message)
+        }
+    }
                   let calls = message.toolCalls,
                   !calls.isEmpty else { return nil }
             return ToolCallGroup(messageId: message.id, callIDs: Set(calls.map(\.id)))
