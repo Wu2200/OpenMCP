@@ -109,6 +109,7 @@ final class MarkdownTextMeasurer {
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = false
+        tv.contentInsetAdjustmentBehavior = .never
         tv.textContainerInset = .zero
         tv.textContainer.lineFragmentPadding = 0
         tv.textContainer.widthTracksTextView = true
@@ -122,6 +123,7 @@ final class MarkdownTextMeasurer {
         if let cached = heightCache.object(forKey: cacheKey) {
             return CGFloat(cached.doubleValue)
         }
+        scratchTextView.bounds = CGRect(x: 0, y: 0, width: w, height: 10)
         scratchTextView.attributedText = attr
         let fitted = scratchTextView.sizeThatFits(CGSize(width: w, height: CGFloat.greatestFiniteMagnitude))
         let h = max(1, ceil(fitted.height))
@@ -799,6 +801,20 @@ final class MarkdownRenderCache {
 
 final class SelectableUITextView: UITextView {
     override var canBecomeFirstResponder: Bool { true }
+
+    override var contentOffset: CGPoint {
+        get { super.contentOffset }
+        set {
+            super.contentOffset = isScrollEnabled ? newValue : .zero
+        }
+    }
+
+    override func layoutSubviews() {
+        if !isScrollEnabled && super.contentOffset != .zero {
+            super.contentOffset = .zero
+        }
+        super.layoutSubviews()
+    }
 }
 
 struct SelectableRichTextView: UIViewRepresentable {
@@ -817,6 +833,7 @@ struct SelectableRichTextView: UIViewRepresentable {
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = false
+        tv.contentInsetAdjustmentBehavior = .never
         tv.backgroundColor = .clear
         tv.textContainerInset = .zero
         tv.textContainer.lineFragmentPadding = 0
