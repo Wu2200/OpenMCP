@@ -93,7 +93,7 @@ struct TurnActionButtonsView: View, Equatable {
                         }
                         .foregroundColor(isCopied ? theme.accent : theme.secondaryText.opacity(0.82))
                         .padding(.horizontal, isCopied ? 6 : 0)
-                        .frame(minWidth: 28, height: 28)
+                        .frame(minWidth: 28, minHeight: 28)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(FlatActionButtonStyle(highlightColor: theme.accent))
