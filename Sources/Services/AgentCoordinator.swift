@@ -506,7 +506,8 @@ class AgentCoordinator: ObservableObject {
         currentRunGeneratedMessageIds.removeAll()
         errorMessage = nil
         isGenerating = true
-        thinkingStartTime = Date()
+        let turnStartDate = Date()
+        thinkingStartTime = turnStartDate
         statusText = "思考中"
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
@@ -825,6 +826,9 @@ class AgentCoordinator: ObservableObject {
                             conversation.messages[msgIndex].content = recText
                             conversation.messages[msgIndex].reasoningContent = combinedReasoning
                         }
+                    }
+                    if msgIndex < conversation.messages.count {
+                        conversation.messages[msgIndex].generationDuration = max(0.1, Date().timeIntervalSince(turnStartDate))
                     }
                     conversation.updatedAt = Date()
                     DataStorage.shared.updateConversation(conversation, persistImmediately: true)

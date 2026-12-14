@@ -1,11 +1,46 @@
 import SwiftUI
 import UIKit
 
+private struct FlatActionButtonStyle: ButtonStyle {
+    let highlightColor: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(configuration.isPressed ? highlightColor.opacity(0.14) : Color.clear)
+            )
+            .scaleEffect(configuration.isPressed ? 0.88 : 1.0)
+            .opacity(configuration.isPressed ? 0.55 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct LiveTurnDurationView: View {
+    let startDate: Date
+    let theme: AppThemePalette
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.1)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(startDate))
+            HStack(spacing: 3.5) {
+                Image(systemName: "clock")
+                    .font(.system(size: 10.5, weight: .regular))
+                Text("用时 \(ThinkingStatusView.formatElapsed(elapsed))")
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+            }
+            .foregroundColor(theme.mutedText)
+        }
+    }
+}
+
 struct TurnActionButtonsView: View, Equatable {
     let turnId: String
     let copyText: String
     let theme: AppThemePalette
     let isGenerating: Bool
+    var showDurationDivider: Bool = false
+    var durationSeconds: TimeInterval? = nil
     let onRetry: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -16,59 +51,107 @@ struct TurnActionButtonsView: View, Equatable {
         lhs.turnId == rhs.turnId &&
         lhs.copyText == rhs.copyText &&
         lhs.theme == rhs.theme &&
-        lhs.isGenerating == rhs.isGenerating
+        lhs.isGenerating == rhs.isGenerating &&
+        lhs.showDurationDivider == rhs.showDurationDivider &&
+        lhs.durationSeconds == rhs.durationSeconds
     }
 
     private var hasCopyTarget: Bool {
         !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func triggerHaptic() {
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            if hasCopyTarget {
+        VStack(alignment: .leading, spacing: 4) {
+            if showDurationDivider {
+                Rectangle()
+                    .fill(theme.border.opacity(0.35))
+                    .frame(height: 0.5)
+            }
+
+            HStack(spacing: 2) {
+                if hasCopyTarget {
+                    Button {
+                        triggerHaptic()
+                        UIPasteboard.general.string = copyText
+                        isCopied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            isCopied = false
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12.5, weight: .medium))
+                            if isCopied {
+                                Text("已复制")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                        }
+                        .foregroundColor(isCopied ? theme.accent : theme.secondaryText.opacity(0.82))
+                        .padding(.horizontal, isCopied ? 6 : 0)
+                        .frame(minWidth: 28, height: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FlatActionButtonStyle(highlightColor: theme.accent))
+                    .accessibilityLabel(isCopied ? "已复制" : "复制")
+                }
+
                 actionIconButton(
-                    systemName: isCopied ? "checkmark" : "doc.on.doc",
-                    accessibilityLabel: isCopied ? "已复制" : "复制",
-                    tint: isCopied ? theme.accent : theme.secondaryText.opacity(0.82),
-                    isDisabled: false
+                    systemName: "arrow.clockwise",
+                    accessibilityLabel: "重试",
+                    tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
+                    highlightColor: theme.accent,
+                    isDisabled: isGenerating
                 ) {
-                    UIPasteboard.general.string = copyText
-                    isCopied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        isCopied = false
+                    triggerHaptic()
+                    onRetry()
+                }
+
+                actionIconButton(
+                    systemName: "square.and.pencil",
+                    accessibilityLabel: "编辑",
+                    tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
+                    highlightColor: theme.accent,
+                    isDisabled: isGenerating
+                ) {
+                    triggerHaptic()
+                    onEdit()
+                }
+
+                actionIconButton(
+                    systemName: "trash",
+                    accessibilityLabel: "删除",
+                    tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.68),
+                    highlightColor: Color.red,
+                    isDisabled: isGenerating
+                ) {
+                    triggerHaptic()
+                    onDelete()
+                }
+
+                if showDurationDivider {
+                    Spacer(minLength: 8)
+
+                    if let duration = durationSeconds {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10.5, weight: .regular))
+                            Text("用时 \(ThinkingStatusView.formatElapsed(duration))")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+                        }
+                        .foregroundColor(theme.mutedText)
+                        .fixedSize()
                     }
                 }
             }
-
-            actionIconButton(
-                systemName: "arrow.clockwise",
-                accessibilityLabel: "重试",
-                tint: isGenerating ? theme.mutedText.opacity(0.45) : theme.secondaryText.opacity(0.82),
-                isDisabled: isGenerating,
-                action: onRetry
-            )
-
-            actionIconButton(
-                systemName: "pencil",
-                accessibilityLabel: "编辑",
-                tint: isGenerating ? theme.mutedText.opacity(0.45) : theme.secondaryText.opacity(0.82),
-                isDisabled: isGenerating,
-                action: onEdit
-            )
-
-            actionIconButton(
-                systemName: "trash",
-                accessibilityLabel: "删除",
-                tint: isGenerating ? theme.mutedText.opacity(0.45) : theme.secondaryText.opacity(0.72),
-                isDisabled: isGenerating,
-                action: onDelete
-            )
+            .frame(height: 28)
         }
         .onChange(of: turnId) { _ in
             isCopied = false
-        }
-        .transaction { transaction in
-            transaction.animation = nil
         }
     }
 
@@ -77,17 +160,18 @@ struct TurnActionButtonsView: View, Equatable {
         systemName: String,
         accessibilityLabel: String,
         tint: Color,
+        highlightColor: Color,
         isDisabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(tint)
-                .frame(width: 24, height: 24)
+                .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FlatActionButtonStyle(highlightColor: highlightColor))
         .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabel)
     }
@@ -206,6 +290,15 @@ struct ActiveStreamingAssistantView: View {
                         isStreaming: true
                     )
                     .frame(width: innerContentWidth, alignment: .leading)
+
+                    HStack {
+                        Spacer()
+                        LiveTurnDurationView(
+                            startDate: thinkingStartTime ?? turn.createdAt,
+                            theme: theme
+                        )
+                    }
+                    .frame(width: innerContentWidth, height: 28)
                 } else if trimmedReasoning.isEmpty {
                     let anyExecuting = turn.toolCalls.contains(where: { $0.isExecuting })
                     if !anyExecuting {

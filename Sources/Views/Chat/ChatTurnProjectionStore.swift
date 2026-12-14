@@ -32,6 +32,7 @@ struct MessageDisplayTurn: Identifiable, Equatable {
     var steps: [AssistantTurnStep]
     var createdAt: Date
     var underlyingMessageIds: [String]
+    var totalDurationSeconds: TimeInterval? = nil
 
     var isCompletelyEmptyAssistantTurn: Bool {
         role == .assistant
@@ -81,6 +82,11 @@ final class ChatTurnProjectionStore: ObservableObject {
                 }
                 mix(UInt64(msg.reasoningContent?.utf8.count ?? 0))
                 mix(UInt64(msg.attachments?.count ?? 0))
+                if let duration = msg.generationDuration {
+                    mix(UInt64(max(0, Int(round(duration * 10)))))
+                } else {
+                    mix(UInt64.max)
+                }
                 if let calls = msg.toolCalls {
                     mix(UInt64(calls.count))
                     for c in calls {
@@ -271,6 +277,9 @@ final class ChatTurnProjectionStore: ObservableObject {
                     }
                     turns[lastIndex].steps.append(newStep)
                     turns[lastIndex].underlyingMessageIds.append(message.id)
+                    if let duration = message.generationDuration {
+                        turns[lastIndex].totalDurationSeconds = duration
+                    }
                 } else {
                     turns.append(
                         MessageDisplayTurn(
@@ -283,7 +292,8 @@ final class ChatTurnProjectionStore: ObservableObject {
                             toolCalls: displayToolCalls,
                             steps: [newStep],
                             createdAt: message.createdAt,
-                            underlyingMessageIds: [message.id]
+                            underlyingMessageIds: [message.id],
+                            totalDurationSeconds: message.generationDuration
                         )
                     )
                 }
