@@ -366,34 +366,6 @@ enum ContextPruner {
             total + estimatedTokens(for: message)
         }
     }
-                  let calls = message.toolCalls,
-                  !calls.isEmpty else { return nil }
-            return ToolCallGroup(messageId: message.id, callIDs: Set(calls.map(\.id)))
-        }
-    }
-
-    static func toolSchemaTokens(_ tools: [[String: Any]]?) -> Int {
-        guard let tools, !tools.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: tools, options: [.sortedKeys]),
-              let serialized = String(data: data, encoding: .utf8) else { return 0 }
-        return estimatedTokenCount(serialized)
-    }
-
-    static func estimatedMessageTokens(_ messages: [ChatMessage]) -> Int {
-        messages.reduce(0) { total, message in
-            var messageTokens = estimatedTokenCount(serializedText(for: message)) + 4
-            messageTokens += estimatedTokenCount(message.toolCallId ?? "")
-            if message.role == .user {
-                messageTokens += (message.attachments ?? []).reduce(0) { count, attachment in
-                    count + (attachment.kind == .image && !(attachment.imageDataBase64 ?? "").isEmpty ? 1_536 : 0)
-                }
-            }
-            for call in message.toolCalls ?? [] {
-                messageTokens += 8 + estimatedTokenCount(call.name) + estimatedTokenCount(call.arguments)
-            }
-            return total + messageTokens
-        }
-    }
 
     private static func serializedText(for message: ChatMessage) -> String {
         var combinedText = message.content
