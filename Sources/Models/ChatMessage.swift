@@ -122,6 +122,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
     var role: MessageRole
     var content: String
     var reasoningContent: String? = nil
+    var reasoningDuration: TimeInterval? = nil
     var attachments: [ChatAttachment]? = nil
     var toolCalls: [ToolCallItem]?
     var toolCallId: String?
