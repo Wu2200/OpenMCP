@@ -1003,6 +1003,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
                 parentController.addChild(hc)
                 hc.didMove(toParent: parentController)
             }
+            hc.sizingOptions = isActiveGeneratingRow ? [] : [.intrinsicContentSize]
             hc.shouldMeasureInLayoutSubviews = (premeasuredHeight == nil) && !isActiveGeneratingRow
             if !isActiveGeneratingRow, let premeasuredHeight {
                 hc.syncMeasuredHeight(max(0, premeasuredHeight - verticalInsetsSum))
@@ -1010,7 +1011,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
                 hc.resetMeasuredHeight()
             }
             hc.rootView = rootView
-            if premeasuredHeight == nil || isActiveGeneratingRow {
+            if premeasuredHeight == nil {
                 hc.view.invalidateIntrinsicContentSize()
             }
             if rowChanged || stateChanged || isActiveGeneratingRow || premeasuredHeight == nil {
@@ -1018,7 +1019,7 @@ private final class ChatHostingTableViewCell: UITableViewCell {
             }
         } else {
             let hc = SizingHostingController(rootView: rootView)
-            hc.sizingOptions = [.intrinsicContentSize]
+            hc.sizingOptions = isActiveGeneratingRow ? [] : [.intrinsicContentSize]
             hc.shouldMeasureInLayoutSubviews = (premeasuredHeight == nil) && !isActiveGeneratingRow
             if !isActiveGeneratingRow, let premeasuredHeight {
                 hc.syncMeasuredHeight(max(0, premeasuredHeight - verticalInsetsSum))
@@ -1271,8 +1272,16 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private func scheduleStreamingAutoFollowPass() {
-        guard isGenerating, autoFollowOutput, !isUserInteracting else { return }
+        guard isGenerating, !isUserInteracting else { return }
         guard didPerformInitialPlacement, tableView.window != nil, !rows.isEmpty else { return }
+        if !autoFollowOutput {
+            let now = CACurrentMediaTime()
+            if now - lastStreamingBatchLayoutTime >= 0.12 {
+                lastStreamingBatchLayoutTime = now
+                scheduleCellHeightPass(forceImmediate: false)
+            }
+            return
+        }
         updateAutoScrollDisplayLinkState()
         guard !hasScheduledStreamingFollow else { return }
         hasScheduledStreamingFollow = true
