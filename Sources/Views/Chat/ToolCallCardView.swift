@@ -6,10 +6,12 @@ struct TurnFoldState: Equatable {
     var isLivePreviewDismissed: Bool = false
     var isShowingAllToolCalls: Bool = false
     var expandedToolCallIndices: Set<Int> = []
+    var expandedReasoningIds: Set<String> = []
 
     var cacheFingerprint: String {
         let calls = expandedToolCallIndices.sorted().map(String.init).joined(separator: ",")
-        return "\(isProcessExpanded ? 1 : 0)_\(isLivePreviewDismissed ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(calls)"
+        let reasons = expandedReasoningIds.sorted().joined(separator: ",")
+        return "\(isProcessExpanded ? 1 : 0)_\(isLivePreviewDismissed ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(calls)_\(reasons)"
     }
 }
 
@@ -62,6 +64,8 @@ private enum ProcessTimelineEntry: Identifiable {
 }
 
 struct AssistantProcessFoldView: View, Equatable {
+    private static let recentTimelineLimit = 4
+
     let toolCalls: [ToolCallItem]
     let reasoningText: String
     var steps: [AssistantTurnStep] = []
@@ -77,11 +81,14 @@ struct AssistantProcessFoldView: View, Equatable {
     var isLivePreviewDismissed: Bool = false
     var isShowingAllCalls: Bool = false
     var expandedCallIndices: Set<Int> = []
+    var expandedReasoningIds: Set<String> = []
     var onToggleExpanded: () -> Void = {}
     var onDismissLivePreview: () -> Void = {}
     var onToggleShowAll: () -> Void = {}
     var onToggleCall: (Int) -> Void = { _ in }
+    var onToggleReasoning: (String) -> Void = { _ in }
     var onInspectToolCall: ((Int) -> Void)? = nil
+    var onInspectReasoning: ((String) -> Void)? = nil
 
     static func == (lhs: AssistantProcessFoldView, rhs: AssistantProcessFoldView) -> Bool {
         lhs.toolCalls == rhs.toolCalls &&
@@ -98,7 +105,8 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.isExpanded == rhs.isExpanded &&
         lhs.isLivePreviewDismissed == rhs.isLivePreviewDismissed &&
         lhs.isShowingAllCalls == rhs.isShowingAllCalls &&
-        lhs.expandedCallIndices == rhs.expandedCallIndices
+        lhs.expandedCallIndices == rhs.expandedCallIndices &&
+        lhs.expandedReasoningIds == rhs.expandedReasoningIds
     }
 
     private var hasTools: Bool {
@@ -302,17 +310,40 @@ struct AssistantProcessFoldView: View, Equatable {
             }
 
             if hasExpandableContent && isExpanded {
+                let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, entries.count - Self.recentTimelineLimit)
+                let displayedEntries = Array(entries[firstDisplayedIndex...])
+
                 HStack(alignment: .top, spacing: 10) {
                     Rectangle()
                         .fill(theme.border.opacity(0.85))
                         .frame(width: 1.5)
                         .padding(.leading, 6)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(entries) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        if isShowingAllCalls && entries.count > Self.recentTimelineLimit {
+                            Button(action: onToggleShowAll) {
+                                Label("收起至最近 \(Self.recentTimelineLimit) 条记录", systemImage: "arrow.down")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 2)
+                        }
+
+                        ForEach(displayedEntries) { entry in
                             switch entry {
-                            case .reasoning(_, let text, let isStreamingStep):
-                                expandedReasoningRow(text: text, isStreamingStep: isStreamingStep)
+                            case .reasoning(let id, let text, let isStreamingStep):
+                                if !hasTools && entries.count == 1 {
+                                    reasoningContentView(text: text, isStreamingStep: isStreamingStep)
+                                } else {
+                                    ReasoningTimelineRowView(
+                                        text: text,
+                                        isStreamingStep: isStreamingStep,
+                                        theme: theme,
+                                        isExpanded: expandedReasoningIds.contains(id),
+                                        onToggleExpanded: { onToggleReasoning(id) }
+                                    )
+                                }
                             case .toolCall(_, let globalIndex, let call):
                                 ToolCallCardView(
                                     toolCall: call,
@@ -322,6 +353,16 @@ struct AssistantProcessFoldView: View, Equatable {
                                     onToggleExpanded: { onToggleCall(globalIndex) }
                                 )
                             }
+                        }
+
+                        if !isShowingAllCalls && firstDisplayedIndex > 0 {
+                            Button(action: onToggleShowAll) {
+                                Label("显示全部 \(entries.count) 条记录", systemImage: "arrow.up")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 2)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -343,54 +384,40 @@ struct AssistantProcessFoldView: View, Equatable {
     }
 
     @ViewBuilder
-    private func expandedReasoningRow(text: String, isStreamingStep: Bool) -> some View {
+    private func reasoningContentView(text: String, isStreamingStep: Bool) -> some View {
         let displayReasoning = text.count > 8000
             ? "...(仅显示末尾思考内容)\n" + String(text.suffix(8000))
             : text
 
-        HStack(alignment: .top, spacing: 7) {
-            Image(systemName: "lightbulb")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(theme.mutedText)
-                .frame(width: 14, height: 18, alignment: .center)
-
-            if isStreamingStep {
-                Text(displayReasoning)
-                    .font(.system(size: 12.5))
-                    .foregroundColor(theme.secondaryText)
-                    .lineSpacing(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                let attr = MarkdownRenderCache.shared.nsPlainText(
-                    displayReasoning,
-                    fontSize: 12.5,
-                    weight: .regular,
-                    lineSpacing: 3,
-                    color: UIColor(theme.secondaryText)
-                )
-                let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
-                SelectableRichTextView(
-                    attributedText: attr,
-                    renderKey: renderKey,
-                    accentColor: theme.accent,
-                    wrapsLines: true
-                )
+        if isStreamingStep {
+            Text(displayReasoning)
+                .font(.system(size: 12.5))
+                .foregroundColor(theme.secondaryText)
+                .lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            }
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            let attr = MarkdownRenderCache.shared.nsPlainText(
+                displayReasoning,
+                fontSize: 12.5,
+                weight: .regular,
+                lineSpacing: 3,
+                color: UIColor(theme.secondaryText)
+            )
+            let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
+            SelectableRichTextView(
+                attributedText: attr,
+                renderKey: renderKey,
+                accentColor: theme.accent,
+                wrapsLines: true
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 3)
     }
 
     private func livePreviewSection(entries: [ProcessTimelineEntry]) -> some View {
-        let recentEntries = Array(entries.suffix(4))
-        let hasTruncatedReasoning = recentEntries.contains { entry in
-            if case .reasoning(_, let text, _) = entry {
-                return text.count > 160
-            }
-            return false
-        }
-        let hasHiddenHistory = entries.count > recentEntries.count || hasTruncatedReasoning
+        let recentEntries = Array(entries.suffix(Self.recentTimelineLimit))
+        let hasHiddenHistory = entries.count > recentEntries.count
 
         return HStack(alignment: .top, spacing: 10) {
             Rectangle()
@@ -398,28 +425,47 @@ struct AssistantProcessFoldView: View, Equatable {
                 .frame(width: 1.5)
                 .padding(.leading, 6)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 ForEach(recentEntries) { entry in
                     switch entry {
-                    case .reasoning(_, let text, _):
-                        let snippet = Self.tailSnippet(from: text)
-                        if !snippet.isEmpty {
-                            HStack(alignment: .top, spacing: 7) {
+                    case .reasoning(let id, let text, let isStreamingStep):
+                        Button {
+                            if let onInspectReasoning {
+                                onInspectReasoning(id)
+                            } else {
+                                onToggleExpanded()
+                            }
+                        } label: {
+                            HStack(spacing: 7) {
                                 Image(systemName: "lightbulb")
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(theme.mutedText)
-                                    .frame(width: 14, height: 17, alignment: .center)
+                                    .foregroundColor(isStreamingStep ? theme.accent : theme.mutedText)
+                                    .frame(width: 14, alignment: .center)
 
-                                Text(snippet)
-                                    .font(.system(size: 12))
-                                    .foregroundColor(theme.secondaryText.opacity(0.92))
-                                    .lineSpacing(2.5)
-                                    .lineLimit(4)
-                                    .truncationMode(.head)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Text(isStreamingStep ? "深度思考中" : "思考内容")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(isStreamingStep ? theme.primaryText : theme.secondaryText)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 4)
+
+                                if isStreamingStep {
+                                    InlineThinkingDots(color: theme.accent)
+                                } else {
+                                    Text("\(text.count) 字")
+                                        .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                                        .foregroundColor(theme.mutedText)
+                                }
+
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(theme.mutedText)
                             }
+                            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
                             .padding(.vertical, 1.5)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
 
                     case .toolCall(_, let globalIndex, let call):
                         let isLatest = (globalIndex == toolCalls.count - 1)
@@ -440,7 +486,7 @@ struct AssistantProcessFoldView: View, Equatable {
                                         .frame(width: 14, alignment: .center)
 
                                     Text(ToolCallSummaryGroupView.cleanToolDisplayName(call.name))
-                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
                                         .foregroundColor(call.isExecuting ? theme.primaryText : theme.secondaryText)
                                         .lineLimit(1)
 
@@ -451,18 +497,22 @@ struct AssistantProcessFoldView: View, Equatable {
                                             .font(.system(size: 10.5, weight: .medium))
                                             .foregroundColor(theme.accent)
                                     } else if call.error != nil {
-                                        Text("异常")
-                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(call.durationSeconds.map { "调用失败 · \(ThinkingStatusView.formatElapsed($0))" } ?? "调用失败")
+                                            .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
                                             .foregroundColor(.orange)
                                     } else if let dur = call.durationSeconds {
-                                        Text(ThinkingStatusView.formatElapsed(dur))
+                                        Text("调用成功 · \(ThinkingStatusView.formatElapsed(dur))")
                                             .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
                                             .foregroundColor(theme.mutedText)
                                     } else {
-                                        Text("完成")
+                                        Text("调用成功")
                                             .font(.system(size: 10.5, weight: .medium))
                                             .foregroundColor(theme.mutedText)
                                     }
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(theme.mutedText)
                                 }
 
                                 if let argHint {
@@ -474,7 +524,7 @@ struct AssistantProcessFoldView: View, Equatable {
                                         .padding(.leading, 21)
                                 }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
                             .padding(.vertical, 1.5)
                             .contentShape(Rectangle())
                         }
@@ -484,10 +534,10 @@ struct AssistantProcessFoldView: View, Equatable {
 
                 if hasHiddenHistory {
                     Button(action: onToggleExpanded) {
-                        Text("查看完整思考与调用记录")
+                        Label("显示全部 \(entries.count) 条记录", systemImage: "arrow.up")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(theme.accent)
-                            .padding(.top, 1)
+                            .padding(.top, 2)
                     }
                     .buttonStyle(.plain)
                 }
@@ -605,6 +655,90 @@ struct ToolCallSummaryGroupView: View, Equatable {
     }
 }
 
+private struct ReasoningTimelineRowView: View {
+    let text: String
+    let isStreamingStep: Bool
+    let theme: AppThemePalette
+    var isExpanded: Bool = false
+    var onToggleExpanded: () -> Void = {}
+
+    var body: some View {
+        let displayReasoning = text.count > 8000
+            ? "...(仅显示末尾思考内容)\n" + String(text.suffix(8000))
+            : text
+
+        VStack(alignment: .leading, spacing: 5) {
+            Button(action: onToggleExpanded) {
+                HStack(spacing: 7) {
+                    Image(systemName: "lightbulb")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isStreamingStep ? theme.accent : theme.mutedText)
+                        .frame(width: 14, alignment: .center)
+
+                    Text(isStreamingStep ? "深度思考中" : "思考内容")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(isStreamingStep ? theme.primaryText : theme.secondaryText)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isStreamingStep {
+                        InlineThinkingDots(color: theme.accent)
+                    } else {
+                        Text("\(text.count) 字")
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundColor(theme.mutedText)
+                    }
+
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(theme.mutedText)
+                }
+                .contentShape(Rectangle())
+                .frame(minHeight: 26)
+                .padding(.vertical, 1.5)
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Group {
+                    if isStreamingStep {
+                        Text(displayReasoning)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(theme.secondaryText)
+                            .lineSpacing(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let attr = MarkdownRenderCache.shared.nsPlainText(
+                            displayReasoning,
+                            fontSize: 12.5,
+                            weight: .regular,
+                            lineSpacing: 3,
+                            color: UIColor(theme.secondaryText)
+                        )
+                        let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
+                        SelectableRichTextView(
+                            attributedText: attr,
+                            renderKey: renderKey,
+                            accentColor: theme.accent,
+                            wrapsLines: true
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.leading, 21)
+                .padding(.bottom, 2)
+                .transition(.identity)
+            }
+        }
+        .animation(nil, value: isExpanded)
+        .transaction { transaction in
+            transaction.animation = nil
+        }
+    }
+}
+
 struct ToolCallCardView: View {
     let toolCall: ToolCallItem
     let theme: AppThemePalette
@@ -652,19 +786,35 @@ struct ToolCallCardView: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("调用参数")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(theme.secondaryText)
+                VStack(alignment: .leading, spacing: 5) {
+                    if let err = toolCall.error, !err.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("失败原因")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.orange)
 
-                    ScrollView(.vertical, showsIndicators: true) {
-                        Text(Self.preview(toolCall.arguments))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(theme.primaryText)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundColor(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .frame(maxHeight: 96)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("调用参数")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.secondaryText)
+
+                        ScrollView(.vertical, showsIndicators: true) {
+                            Text(Self.preview(toolCall.arguments))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(theme.primaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxHeight: 96)
+                    }
                 }
                 .padding(.leading, stepNumber == nil ? 21 : 15)
                 .transition(.identity)
@@ -690,9 +840,14 @@ struct ToolCallCardView: View {
 
     private var statusLabel: String {
         if toolCall.isExecuting { return "执行中" }
-        if let err = toolCall.error { return "异常: \(err)" }
+        if toolCall.error != nil {
+            if let dur = toolCall.durationSeconds {
+                return "调用失败 · \(ThinkingStatusView.formatElapsed(dur))"
+            }
+            return "调用失败"
+        }
         if let dur = toolCall.durationSeconds {
-            return ThinkingStatusView.formatElapsed(dur)
+            return "调用成功 · \(ThinkingStatusView.formatElapsed(dur))"
         }
         return "调用成功"
     }
