@@ -31,7 +31,8 @@ enum ChatListRowItem: Identifiable, Equatable {
         turnId: String,
         toolCalls: [ToolCallItem],
         reasoningContent: String,
-        createdAt: Date
+        createdAt: Date,
+        totalDurationSeconds: TimeInterval?
     )
     case assistantProse(
         id: String,
@@ -85,7 +86,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return "stream_\(turn.id)"
         case .editingAssistantTurn(let turn):
             return "edit_\(turn.id)"
-        case .assistantProcess(let turnId, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _):
             return "proc_\(turnId)"
         case .assistantProse(let id, _, _, _, _):
             return id
@@ -114,7 +115,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return turn.id
         case .editingAssistantTurn(let turn):
             return turn.id
-        case .assistantProcess(let turnId, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _):
             return turnId
         case .assistantProse(_, let turnId, _, _, _):
             return turnId
@@ -179,20 +180,22 @@ enum ChatListRowBuilder {
             let hasProcess = !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let trimmedText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
             let segments = trimmedText.isEmpty ? [] : MarkdownRenderCache.shared.segments(for: turn.content, theme: theme)
+            let showTopProcessBar = hasProcess || (!segments.isEmpty && turn.totalDurationSeconds != nil)
 
-            if hasProcess {
+            if showTopProcessBar {
                 items.append(
                     .assistantProcess(
                         turnId: turn.id,
                         toolCalls: turn.toolCalls,
                         reasoningContent: turn.reasoningContent,
-                        createdAt: turn.createdAt
+                        createdAt: turn.createdAt,
+                        totalDurationSeconds: turn.totalDurationSeconds
                     )
                 )
             }
 
             for (segIdx, seg) in segments.enumerated() {
-                let topInset: CGFloat = (segIdx == 0 && !hasProcess) ? 6 : 4
+                let topInset: CGFloat = (segIdx == 0 && !showTopProcessBar) ? 6 : 4
                 let bottomInset: CGFloat = (segIdx == segments.count - 1) ? 3 : 4
                 let segRowId = "seg_\(turn.id)_\(seg.id)_\(segIdx)"
 
@@ -395,12 +398,16 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, let reasoningContent, _):
+        case .assistantProcess(_, let toolCalls, let reasoningContent, _, _):
+            let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if toolCalls.isEmpty && !hasReasoning {
+                return 26
+            }
             if !foldState.isProcessExpanded {
                 return 32
             }
             var total: CGFloat = 36
-            if !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if hasReasoning {
                 total += 205
             }
             if !toolCalls.isEmpty {
@@ -437,7 +444,7 @@ private final class ChatRowHeightCache {
             return 5 + topInset + bottomInset
 
         case .assistantActions:
-            return 42
+            return 34
         }
     }
 }
@@ -699,11 +706,13 @@ private struct ChatRowHostedView: View {
                 .frame(width: innerAssistantWidth)
                 .frame(width: rowAvailableWidth, alignment: .leading)
 
-            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let createdAt):
+            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let createdAt, let totalDurationSeconds):
                 AssistantProcessFoldView(
                     toolCalls: toolCalls,
                     reasoningText: reasoningContent,
                     isStreamingReasoning: false,
+                    isLiveGenerating: false,
+                    totalDurationSeconds: totalDurationSeconds,
                     startDate: createdAt,
                     theme: theme,
                     width: innerAssistantWidth,
@@ -744,8 +753,6 @@ private struct ChatRowHostedView: View {
                     copyText: MessageBubbleView.editableRawText(for: turn),
                     theme: theme,
                     isGenerating: isGeneratingGlobal,
-                    showDurationDivider: true,
-                    durationSeconds: turn.totalDurationSeconds,
                     onRetry: { onRetryTurn(turn) },
                     onEdit: { onEditBegin(turn) },
                     onDelete: { onDeleteTurn(turn) }
@@ -755,19 +762,15 @@ private struct ChatRowHostedView: View {
                 .frame(width: rowAvailableWidth, alignment: .center)
 
             case .generatingStatus(let statusText, let startDate):
-                HStack(spacing: 0) {
-                    ThinkingStatusView(
-                        statusText: statusText,
-                        startDate: startDate,
-                        theme: theme,
-                        isPaused: false
-                    )
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 6)
-
-                    Spacer(minLength: 16)
-                }
-                .frame(width: rowAvailableWidth, alignment: .leading)
+                ThinkingStatusView(
+                    statusText: statusText,
+                    startDate: startDate,
+                    theme: theme,
+                    width: innerAssistantWidth,
+                    isPaused: false
+                )
+                .padding(.vertical, 4)
+                .frame(width: rowAvailableWidth, alignment: .center)
 
             case .errorBanner(let message, let canRetry):
                 HStack(alignment: .top, spacing: 10) {
@@ -1336,8 +1339,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return "stream"
         case .editingAssistantTurn:
             return "edit"
-        case .assistantProcess(let turnId, _, _, _):
-            return foldState(for: turnId).cacheFingerprint
+        case .assistantProcess(let turnId, _, _, _, let totalDurationSeconds):
+            let dur = totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
+            return "\(foldState(for: turnId).cacheFingerprint)|\(dur)"
         case .assistantProse(_, _, let text, let topInset, let bottomInset):
             return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
@@ -1349,9 +1353,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .assistantDivider(let id, _, let topInset, let bottomInset):
             return "\(id)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantActions(let turn, _):
-            let hasCopy = MessageBubbleView.editableRawText(for: turn).isEmpty ? 0 : 1
-            let dur = turn.totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
-            return "\(hasCopy)|\(dur)"
+            return MessageBubbleView.editableRawText(for: turn).isEmpty ? "0" : "1"
         case .generatingStatus, .errorBanner:
             return "0"
         }
@@ -1368,7 +1370,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
              .assistantDivider(_, _, let top, let bottom):
             return (top, bottom)
         case .assistantActions:
-            return (4, 5)
+            return (2, 6)
         case .userTurn, .streamingAssistantTurn, .editingAssistantTurn, .generatingStatus, .errorBanner:
             return (6, 6)
         }
@@ -1387,7 +1389,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         guard let rowIndex = rows.firstIndex(where: { row in
             switch row {
-            case .assistantProcess(let tid, _, _, _): return tid == turnId
+            case .assistantProcess(let tid, _, _, _, _): return tid == turnId
             case .streamingAssistantTurn(let turn, _, _): return turn.id == turnId
             default: return false
             }
@@ -1903,8 +1905,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .assistantDivider(_, _, let topInset, let bottomInset):
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
-            return 42
-        case .assistantProcess(let turnId, _, _, _):
+            return 34
+        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _):
+            let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if toolCalls.isEmpty && !hasReasoning {
+                return 26
+            }
             if !foldState(for: turnId).isProcessExpanded {
                 return 32
             }
@@ -2063,10 +2069,15 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
-            if case .assistantActions = item { return 42 }
-            if case .assistantProcess(let turnId, _, _, _) = item,
-               !foldState(for: turnId).isProcessExpanded {
-                return 32
+            if case .assistantActions = item { return 34 }
+            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _) = item {
+                let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if toolCalls.isEmpty && !hasReasoning {
+                    return 26
+                }
+                if !foldState(for: turnId).isProcessExpanded {
+                    return 32
+                }
             }
             return ChatRowHeightCache.shared.height(
                 conversationId: conversationId,
