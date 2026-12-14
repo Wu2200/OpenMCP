@@ -51,13 +51,27 @@ private struct InlineThinkingDots: View {
     }
 }
 
+private struct LiveInlineDurationText: View {
+    let startDate: Date
+    let color: Color
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.1)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(startDate))
+            Text(ThinkingStatusView.formatElapsed(elapsed))
+                .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundColor(color)
+        }
+    }
+}
+
 private enum ProcessTimelineEntry: Identifiable {
-    case reasoning(id: String, text: String, isStreamingThisStep: Bool)
+    case reasoning(id: String, text: String, durationSeconds: TimeInterval?, liveStartDate: Date?, isStreamingThisStep: Bool)
     case toolCall(id: String, globalIndex: Int, call: ToolCallItem)
 
     var id: String {
         switch self {
-        case .reasoning(let id, _, _): return id
+        case .reasoning(let id, _, _, _, _): return id
         case .toolCall(let id, _, _): return id
         }
     }
@@ -70,6 +84,7 @@ struct AssistantProcessFoldView: View, Equatable {
     let reasoningText: String
     var steps: [AssistantTurnStep] = []
     let isStreamingReasoning: Bool
+    var liveReasoningStartDate: Date? = nil
     var isLiveGenerating: Bool = false
     var liveStatusText: String = ""
     var hasBodyText: Bool = true
@@ -95,6 +110,7 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.reasoningText == rhs.reasoningText &&
         lhs.steps == rhs.steps &&
         lhs.isStreamingReasoning == rhs.isStreamingReasoning &&
+        lhs.liveReasoningStartDate == rhs.liveReasoningStartDate &&
         lhs.isLiveGenerating == rhs.isLiveGenerating &&
         lhs.liveStatusText == rhs.liveStatusText &&
         lhs.hasBodyText == rhs.hasBodyText &&
@@ -225,7 +241,16 @@ struct AssistantProcessFoldView: View, Equatable {
                 let r = step.trimmedReasoning
                 if !r.isEmpty {
                     let isStreamingStep = isStreamingReasoning && (stepIdx == lastReasoningStepIdx)
-                    entries.append(.reasoning(id: "r_\(step.id)_\(stepIdx)", text: r, isStreamingThisStep: isStreamingStep))
+                    let liveStart = isStreamingStep ? (liveReasoningStartDate ?? startDate) : nil
+                    entries.append(
+                        .reasoning(
+                            id: "r_\(step.id)_\(stepIdx)",
+                            text: r,
+                            durationSeconds: step.reasoningDurationSeconds,
+                            liveStartDate: liveStart,
+                            isStreamingThisStep: isStreamingStep
+                        )
+                    )
                 }
                 for call in step.toolCalls {
                     entries.append(.toolCall(id: "t_\(step.id)_\(globalToolIdx)_\(call.id)", globalIndex: globalToolIdx, call: call))
@@ -244,7 +269,16 @@ struct AssistantProcessFoldView: View, Equatable {
 
         let trimmedR = reasoningText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedR.isEmpty {
-            entries.append(.reasoning(id: "r_all", text: trimmedR, isStreamingThisStep: isStreamingReasoning))
+            let liveStart = isStreamingReasoning ? (liveReasoningStartDate ?? startDate) : nil
+            entries.append(
+                .reasoning(
+                    id: "r_all",
+                    text: trimmedR,
+                    durationSeconds: totalDurationSeconds,
+                    liveStartDate: liveStart,
+                    isStreamingThisStep: isStreamingReasoning
+                )
+            )
         }
         for (idx, call) in toolCalls.enumerated() {
             entries.append(.toolCall(id: "t_all_\(idx)_\(call.id)", globalIndex: idx, call: call))
@@ -313,60 +347,62 @@ struct AssistantProcessFoldView: View, Equatable {
                 let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, entries.count - Self.recentTimelineLimit)
                 let displayedEntries = Array(entries[firstDisplayedIndex...])
 
-                HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if isShowingAllCalls && entries.count > Self.recentTimelineLimit {
+                        Button(action: onToggleShowAll) {
+                            Label("收起至最近 \(Self.recentTimelineLimit) 条记录", systemImage: "arrow.down")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 2)
+                    }
+
+                    ForEach(displayedEntries) { entry in
+                        switch entry {
+                        case .reasoning(let id, let text, let durationSeconds, let liveStartDate, let isStreamingStep):
+                            if !hasTools && entries.count == 1 {
+                                reasoningContentView(text: text, isStreamingStep: isStreamingStep)
+                            } else {
+                                ReasoningTimelineRowView(
+                                    text: text,
+                                    durationSeconds: durationSeconds,
+                                    liveStartDate: liveStartDate,
+                                    isStreamingStep: isStreamingStep,
+                                    theme: theme,
+                                    isExpanded: expandedReasoningIds.contains(id),
+                                    onToggleExpanded: { onToggleReasoning(id) }
+                                )
+                            }
+                        case .toolCall(_, let globalIndex, let call):
+                            ToolCallCardView(
+                                toolCall: call,
+                                theme: theme,
+                                stepNumber: nil,
+                                isExpanded: expandedCallIndices.contains(globalIndex),
+                                onToggleExpanded: { onToggleCall(globalIndex) }
+                            )
+                        }
+                    }
+
+                    if !isShowingAllCalls && firstDisplayedIndex > 0 {
+                        Button(action: onToggleShowAll) {
+                            Label("显示全部 \(entries.count) 条记录", systemImage: "arrow.up")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+                .padding(.leading, 17.5)
+                .overlay(alignment: .leading) {
                     Rectangle()
                         .fill(theme.border.opacity(0.85))
                         .frame(width: 1.5)
                         .padding(.leading, 6)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        if isShowingAllCalls && entries.count > Self.recentTimelineLimit {
-                            Button(action: onToggleShowAll) {
-                                Label("收起至最近 \(Self.recentTimelineLimit) 条记录", systemImage: "arrow.down")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundColor(theme.accent)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.bottom, 2)
-                        }
-
-                        ForEach(displayedEntries) { entry in
-                            switch entry {
-                            case .reasoning(let id, let text, let isStreamingStep):
-                                if !hasTools && entries.count == 1 {
-                                    reasoningContentView(text: text, isStreamingStep: isStreamingStep)
-                                } else {
-                                    ReasoningTimelineRowView(
-                                        text: text,
-                                        isStreamingStep: isStreamingStep,
-                                        theme: theme,
-                                        isExpanded: expandedReasoningIds.contains(id),
-                                        onToggleExpanded: { onToggleReasoning(id) }
-                                    )
-                                }
-                            case .toolCall(_, let globalIndex, let call):
-                                ToolCallCardView(
-                                    toolCall: call,
-                                    theme: theme,
-                                    stepNumber: nil,
-                                    isExpanded: expandedCallIndices.contains(globalIndex),
-                                    onToggleExpanded: { onToggleCall(globalIndex) }
-                                )
-                            }
-                        }
-
-                        if !isShowingAllCalls && firstDisplayedIndex > 0 {
-                            Button(action: onToggleShowAll) {
-                                Label("显示全部 \(entries.count) 条记录", systemImage: "arrow.up")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundColor(theme.accent)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 2)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 2)
                 }
                 .transition(.identity)
             } else if isShowingLivePreview {
@@ -375,6 +411,7 @@ struct AssistantProcessFoldView: View, Equatable {
             }
         }
         .frame(width: width, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .animation(nil, value: isExpanded)
         .animation(nil, value: isLivePreviewDismissed)
         .animation(nil, value: isShowingAllCalls)
@@ -419,41 +456,92 @@ struct AssistantProcessFoldView: View, Equatable {
         let recentEntries = Array(entries.suffix(Self.recentTimelineLimit))
         let hasHiddenHistory = entries.count > recentEntries.count
 
-        return HStack(alignment: .top, spacing: 10) {
-            Rectangle()
-                .fill(theme.border.opacity(0.85))
-                .frame(width: 1.5)
-                .padding(.leading, 6)
+        return VStack(alignment: .leading, spacing: 4) {
+            ForEach(recentEntries) { entry in
+                switch entry {
+                case .reasoning(let id, _, let durationSeconds, let liveStartDate, let isStreamingStep):
+                    Button {
+                        if let onInspectReasoning {
+                            onInspectReasoning(id)
+                        } else {
+                            onToggleExpanded()
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "lightbulb")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(isStreamingStep ? theme.accent : theme.mutedText)
+                                .frame(width: 14, alignment: .center)
 
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(recentEntries) { entry in
-                    switch entry {
-                    case .reasoning(let id, let text, let isStreamingStep):
-                        Button {
-                            if let onInspectReasoning {
-                                onInspectReasoning(id)
+                            Text(isStreamingStep ? "深度思考中" : "思考内容")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(isStreamingStep ? theme.primaryText : theme.secondaryText)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            if isStreamingStep {
+                                LiveInlineDurationText(startDate: liveStartDate ?? startDate, color: theme.accent)
+                            } else if let dur = durationSeconds {
+                                Text(ThinkingStatusView.formatElapsed(dur))
+                                    .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                                    .foregroundColor(theme.mutedText)
                             } else {
-                                onToggleExpanded()
+                                Text("已完成")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(theme.mutedText)
                             }
-                        } label: {
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(theme.mutedText)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                        .padding(.vertical, 1.5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                case .toolCall(_, let globalIndex, let call):
+                    let isLatest = (globalIndex == toolCalls.count - 1)
+                    let argHint = isLatest ? Self.compactArgumentHint(call.arguments) : nil
+
+                    Button {
+                        if let onInspectToolCall {
+                            onInspectToolCall(globalIndex)
+                        } else {
+                            onToggleExpanded()
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1.5) {
                             HStack(spacing: 7) {
-                                Image(systemName: "lightbulb")
+                                Image(systemName: call.isExecuting ? "wrench.and.screwdriver.fill" : (call.error != nil ? "exclamationmark.triangle" : "wrench.and.screwdriver"))
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(isStreamingStep ? theme.accent : theme.mutedText)
+                                    .foregroundColor(call.error != nil ? .orange : (call.isExecuting ? theme.accent : theme.mutedText))
                                     .frame(width: 14, alignment: .center)
 
-                                Text(isStreamingStep ? "深度思考中" : "思考内容")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundColor(isStreamingStep ? theme.primaryText : theme.secondaryText)
+                                Text(ToolCallSummaryGroupView.cleanToolDisplayName(call.name))
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .foregroundColor(call.isExecuting ? theme.primaryText : theme.secondaryText)
                                     .lineLimit(1)
 
                                 Spacer(minLength: 4)
 
-                                if isStreamingStep {
-                                    InlineThinkingDots(color: theme.accent)
-                                } else {
-                                    Text("\(text.count) 字")
+                                if call.isExecuting {
+                                    Text("执行中")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(theme.accent)
+                                } else if call.error != nil {
+                                    Text(call.durationSeconds.map { "调用失败 · \(ThinkingStatusView.formatElapsed($0))" } ?? "调用失败")
                                         .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                                        .foregroundColor(.orange)
+                                } else if let dur = call.durationSeconds {
+                                    Text("调用成功 · \(ThinkingStatusView.formatElapsed(dur))")
+                                        .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                                        .foregroundColor(theme.mutedText)
+                                } else {
+                                    Text("调用成功")
+                                        .font(.system(size: 10.5, weight: .medium))
                                         .foregroundColor(theme.mutedText)
                                 }
 
@@ -461,89 +549,42 @@ struct AssistantProcessFoldView: View, Equatable {
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundColor(theme.mutedText)
                             }
-                            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-                            .padding(.vertical, 1.5)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
 
-                    case .toolCall(_, let globalIndex, let call):
-                        let isLatest = (globalIndex == toolCalls.count - 1)
-                        let argHint = isLatest ? Self.compactArgumentHint(call.arguments) : nil
-
-                        Button {
-                            if let onInspectToolCall {
-                                onInspectToolCall(globalIndex)
-                            } else {
-                                onToggleExpanded()
+                            if let argHint {
+                                Text(argHint)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(theme.mutedText)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .padding(.leading, 21)
                             }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 1.5) {
-                                HStack(spacing: 7) {
-                                    Image(systemName: call.isExecuting ? "wrench.and.screwdriver.fill" : (call.error != nil ? "exclamationmark.triangle" : "wrench.and.screwdriver"))
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(call.error != nil ? .orange : (call.isExecuting ? theme.accent : theme.mutedText))
-                                        .frame(width: 14, alignment: .center)
-
-                                    Text(ToolCallSummaryGroupView.cleanToolDisplayName(call.name))
-                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                        .foregroundColor(call.isExecuting ? theme.primaryText : theme.secondaryText)
-                                        .lineLimit(1)
-
-                                    Spacer(minLength: 4)
-
-                                    if call.isExecuting {
-                                        Text("执行中")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(theme.accent)
-                                    } else if call.error != nil {
-                                        Text(call.durationSeconds.map { "调用失败 · \(ThinkingStatusView.formatElapsed($0))" } ?? "调用失败")
-                                            .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
-                                            .foregroundColor(.orange)
-                                    } else if let dur = call.durationSeconds {
-                                        Text("调用成功 · \(ThinkingStatusView.formatElapsed(dur))")
-                                            .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
-                                            .foregroundColor(theme.mutedText)
-                                    } else {
-                                        Text("调用成功")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(theme.mutedText)
-                                    }
-
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundColor(theme.mutedText)
-                                }
-
-                                if let argHint {
-                                    Text(argHint)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(theme.mutedText)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .padding(.leading, 21)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-                            .padding(.vertical, 1.5)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if hasHiddenHistory {
-                    Button(action: onToggleExpanded) {
-                        Label("显示全部 \(entries.count) 条记录", systemImage: "arrow.up")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(theme.accent)
-                            .padding(.top, 2)
+                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                        .padding(.vertical, 1.5)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 2)
+
+            if hasHiddenHistory {
+                Button(action: onToggleExpanded) {
+                    Label("显示全部 \(entries.count) 条记录", systemImage: "arrow.up")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(theme.accent)
+                        .padding(.top, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 2)
+        .padding(.leading, 17.5)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(theme.border.opacity(0.85))
+                .frame(width: 1.5)
+                .padding(.leading, 6)
         }
     }
 
@@ -657,6 +698,8 @@ struct ToolCallSummaryGroupView: View, Equatable {
 
 private struct ReasoningTimelineRowView: View {
     let text: String
+    var durationSeconds: TimeInterval? = nil
+    var liveStartDate: Date? = nil
     let isStreamingStep: Bool
     let theme: AppThemePalette
     var isExpanded: Bool = false
@@ -683,10 +726,14 @@ private struct ReasoningTimelineRowView: View {
                     Spacer(minLength: 4)
 
                     if isStreamingStep {
-                        InlineThinkingDots(color: theme.accent)
-                    } else {
-                        Text("\(text.count) 字")
+                        LiveInlineDurationText(startDate: liveStartDate ?? Date(), color: theme.accent)
+                    } else if let dur = durationSeconds {
+                        Text(ThinkingStatusView.formatElapsed(dur))
                             .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundColor(theme.mutedText)
+                    } else {
+                        Text("已完成")
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(theme.mutedText)
                     }
 
