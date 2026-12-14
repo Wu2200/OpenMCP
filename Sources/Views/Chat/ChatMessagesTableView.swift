@@ -213,7 +213,7 @@ enum ChatListRowBuilder {
             }
 
             for (segIdx, seg) in segments.enumerated() {
-                let topInset: CGFloat = (segIdx == 0) ? (showTopProcessBar ? 10 : 6) : 4
+                let topInset: CGFloat = (segIdx == 0) ? (showTopProcessBar ? 7 : 4) : 4
                 let bottomInset: CGFloat = (segIdx == segments.count - 1) ? 3 : 4
                 let segRowId = "seg_\(turn.id)_\(seg.id)_\(segIdx)"
 
@@ -694,11 +694,12 @@ private final class StreamingTextRevealDriver: NSObject {
     }
 }
 
-private final class ChatProseTableViewCell: UITableViewCell {
+private final class ChatProseTableViewCell: UITableViewCell, UITextViewDelegate {
     private let textView = SelectableUITextView(usingTextLayoutManager: false)
     private let revealDriver = StreamingTextRevealDriver()
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
+    var onOpenWorkspaceFile: ((String) -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -715,11 +716,12 @@ private final class ChatProseTableViewCell: UITableViewCell {
         textView.contentInsetAdjustmentBehavior = .never
         textView.contentInset = .zero
         textView.backgroundColor = .clear
-        textView.textContainerInset = .zero
+        textView.textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 2, right: 0)
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
         textView.delaysContentTouches = false
+        textView.delegate = self
         textView.setContentHuggingPriority(.defaultLow, for: .vertical)
         textView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         revealDriver.textView = textView
@@ -744,11 +746,13 @@ private final class ChatProseTableViewCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         revealDriver.reset()
+        onOpenWorkspaceFile = nil
         textView.selectedTextRange = nil
         textView.contentOffset = .zero
     }
 
-    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool) {
+    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool, onOpenWorkspaceFile: ((String) -> Void)?) {
+        self.onOpenWorkspaceFile = onOpenWorkspaceFile
         if abs(topConstraint.constant - topInset) > 0.2 {
             topConstraint.constant = topInset
         }
@@ -764,15 +768,24 @@ private final class ChatProseTableViewCell: UITableViewCell {
         ]
         revealDriver.apply(text: text, isStreamingTrailing: isStreamingTrailing)
     }
+
+    func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+        if let path = WorkspaceLinkCodec.relativePath(from: URL) {
+            onOpenWorkspaceFile?(path)
+            return false
+        }
+        return true
+    }
 }
 
-private final class ChatBlockquoteTableViewCell: UITableViewCell {
+private final class ChatBlockquoteTableViewCell: UITableViewCell, UITextViewDelegate {
     private let cardView = UIView()
     private let accentBar = UIView()
     private let textView = SelectableUITextView(usingTextLayoutManager: false)
     private let revealDriver = StreamingTextRevealDriver()
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
+    var onOpenWorkspaceFile: ((String) -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -797,11 +810,12 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
         textView.contentInsetAdjustmentBehavior = .never
         textView.contentInset = .zero
         textView.backgroundColor = .clear
-        textView.textContainerInset = .zero
+        textView.textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 2, right: 0)
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
         textView.delaysContentTouches = false
+        textView.delegate = self
         textView.setContentHuggingPriority(.defaultLow, for: .vertical)
         textView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         revealDriver.textView = textView
@@ -839,11 +853,13 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         revealDriver.reset()
+        onOpenWorkspaceFile = nil
         textView.selectedTextRange = nil
         textView.contentOffset = .zero
     }
 
-    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool) {
+    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool, onOpenWorkspaceFile: ((String) -> Void)?) {
+        self.onOpenWorkspaceFile = onOpenWorkspaceFile
         if abs(topConstraint.constant - topInset) > 0.2 {
             topConstraint.constant = topInset
         }
@@ -860,6 +876,14 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
             .underlineStyle: NSUnderlineStyle.single.rawValue
         ]
         revealDriver.apply(text: text, isStreamingTrailing: isStreamingTrailing)
+    }
+
+    func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+        if let path = WorkspaceLinkCodec.relativePath(from: URL) {
+            onOpenWorkspaceFile?(path)
+            return false
+        }
+        return true
     }
 }
 
@@ -922,6 +946,7 @@ private struct ChatRowHostedView: View {
     let onInspectLiveToolCall: (String, Int) -> Void
     let onInspectLiveReasoning: (String, String) -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
+    let onOpenWorkspaceFile: (String) -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
     private var innerAssistantWidth: CGFloat {
@@ -1119,6 +1144,7 @@ private struct ChatRowHostedView: View {
         }
         .environment(\.chatCellLayoutInvalidator, onIntrinsicLayoutInvalidated)
         .environment(\.chatAttachmentPreviewer, onPreviewAttachment)
+        .environment(\.workspaceFileOpener, onOpenWorkspaceFile)
     }
 }
 
@@ -1359,6 +1385,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onDeleteTurn: (MessageDisplayTurn) -> Void
     let onRetryLastFromError: () -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
+    let onOpenWorkspaceFile: (String) -> Void
 
     func makeUIViewController(context: Context) -> ChatMessagesTableViewController {
         let vc = ChatMessagesTableViewController()
@@ -1401,6 +1428,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onDeleteTurn: ((MessageDisplayTurn) -> Void)?
     private var onRetryLastFromError: (() -> Void)?
     private var onPreviewAttachment: ((ChatAttachment) -> Void)?
+    private var onOpenWorkspaceFile: ((String) -> Void)?
 
     private var didPerformInitialPlacement: Bool = false
     private var initialAutoFollowRequested: Bool = false
@@ -1711,7 +1739,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 let segments = MarkdownRenderCache.shared.streamingSegments(for: currentText, theme: theme)
                 for (segIdx, seg) in segments.enumerated() {
                     let isLastSeg = (segIdx == segments.count - 1)
-                    let topInset: CGFloat = (segIdx == 0) ? 10 : 4
+                    let topInset: CGFloat = (segIdx == 0) ? 7 : 4
                     let bottomInset: CGFloat = isLastSeg ? 6 : 4
                     let segRowId = "sseg_\(turn.id)_\(seg.kindTag)_\(seg.id)"
 
@@ -2003,6 +2031,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onDeleteTurn = props.onDeleteTurn
         self.onRetryLastFromError = props.onRetryLastFromError
         self.onPreviewAttachment = props.onPreviewAttachment
+        self.onOpenWorkspaceFile = props.onOpenWorkspaceFile
 
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
@@ -2445,11 +2474,25 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         switch item {
         case .assistantProse(_, _, let text, let topInset, let bottomInset, let isStreamingTrailing):
             if let proseCell = cell as? ChatProseTableViewCell {
-                proseCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset, isStreamingTrailing: isStreamingTrailing)
+                proseCell.configure(
+                    text: text,
+                    theme: theme,
+                    topInset: topInset,
+                    bottomInset: bottomInset,
+                    isStreamingTrailing: isStreamingTrailing,
+                    onOpenWorkspaceFile: { [weak self] path in self?.onOpenWorkspaceFile?(path) }
+                )
             }
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, let isStreamingTrailing):
             if let bqCell = cell as? ChatBlockquoteTableViewCell {
-                bqCell.configure(text: text, theme: theme, topInset: topInset, bottomInset: bottomInset, isStreamingTrailing: isStreamingTrailing)
+                bqCell.configure(
+                    text: text,
+                    theme: theme,
+                    topInset: topInset,
+                    bottomInset: bottomInset,
+                    isStreamingTrailing: isStreamingTrailing,
+                    onOpenWorkspaceFile: { [weak self] path in self?.onOpenWorkspaceFile?(path) }
+                )
             }
         case .assistantDivider(_, _, let topInset, let bottomInset):
             if let divCell = cell as? ChatDividerTableViewCell {
@@ -2534,6 +2577,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 }
             },
             onPreviewAttachment: { [weak self] att in self?.onPreviewAttachment?(att) },
+            onOpenWorkspaceFile: { [weak self] path in self?.onOpenWorkspaceFile?(path) },
             onIntrinsicLayoutInvalidated: onIntrinsicInvalidated
         )
     }
