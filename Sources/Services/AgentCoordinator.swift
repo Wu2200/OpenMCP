@@ -255,6 +255,9 @@ class AgentCoordinator: ObservableObject {
     }
 
     private static func readableToolName(_ rawName: String) -> String {
+        if LocalWorkspaceTools.isWorkspaceTool(rawName) {
+            return LocalWorkspaceTools.readableName(rawName)
+        }
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
         if parts.count == 2 {
             let prefix = parts[0]
@@ -266,6 +269,13 @@ class AgentCoordinator: ObservableObject {
             }
         }
         return rawName
+    }
+
+    private static func combineExtraSystemNotices(_ first: String?, _ second: String?) -> String? {
+        let parts = [first, second]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
     private func publishActivity(_ label: String?) {
@@ -700,6 +710,9 @@ class AgentCoordinator: ObservableObject {
                 return text
             }
             if let firstAtt = lastUserMsg?.attachments?.first {
+                if let wp = firstAtt.workspacePath, !wp.isEmpty {
+                    return wp
+                }
                 if let snippet = firstAtt.textContent?.trimmingCharacters(in: .whitespacesAndNewlines), !snippet.isEmpty {
                     return snippet
                 }
@@ -720,6 +733,8 @@ class AgentCoordinator: ObservableObject {
         thinkingStartTime = turnStartDate
         statusText = "等待响应"
 
+        LocalWorkspaceManager.shared.refreshFiles()
+
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableMCPTools = prepared.tools
         let toolServerMap = prepared.serverMap
@@ -727,7 +742,7 @@ class AgentCoordinator: ObservableObject {
         let outputReserve = max(512, min(contextLimit / 10, 8_192))
         let inputBudget = max(1, contextLimit - outputReserve)
         let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableMCPTools, inputBudgetTokens: inputBudget)
-        let toolCatalogNotice = useDiscovery ? MCPToolDiscovery.catalogNotice(for: availableMCPTools) : nil
+        let mcpCatalogNotice = useDiscovery ? MCPToolDiscovery.catalogNotice(for: availableMCPTools) : nil
         var selectedMCPTools: [[String: Any]] = useDiscovery ? [] : availableMCPTools.map(\.definition)
         var exposedToolNames = Set(selectedMCPTools.compactMap {
             ($0["function"] as? [String: Any])?["name"] as? String
@@ -742,14 +757,15 @@ class AgentCoordinator: ObservableObject {
             }
             stepIndex += 1
             let contextMessages = requestMessages
-            let requestTools: [[String: Any]]? = {
-                guard !availableMCPTools.isEmpty else { return nil }
-                var tools = selectedMCPTools
-                if useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds {
-                    tools.append(MCPToolDiscovery.definition)
-                }
-                return tools.isEmpty ? nil : tools
-            }()
+            let requestTools = OpenAIService.shared.buildRequestTools(
+                selectedMCPTools: selectedMCPTools,
+                includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
+                includeLocalWorkspaceTools: true
+            )
+            let combinedExtraNotice = Self.combineExtraSystemNotices(
+                mcpCatalogNotice,
+                LocalWorkspaceManager.shared.catalogNotice()
+            )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
                 content: "",
@@ -768,7 +784,7 @@ class AgentCoordinator: ObservableObject {
                     settings: effectiveSettings,
                     messages: contextMessages,
                     tools: requestTools,
-                    extraSystemNotice: toolCatalogNotice,
+                    extraSystemNotice: combinedExtraNotice,
                     conversationId: conversationId,
                     conversationTitle: conversation.title,
                     turnId: turnId,
@@ -913,7 +929,32 @@ class AgentCoordinator: ObservableObject {
                         statusText = "调用工具: \(Self.readableToolName(call.name))"
 
                         var toolOutput = ""
-                        if let mapping = toolServerMap[call.name] {
+                        if LocalWorkspaceTools.isWorkspaceTool(call.name) {
+                            let callStart = CFAbsoluteTimeGetCurrent()
+                            let execResult = LocalWorkspaceTools.execute(name: call.name, argumentsJSON: call.arguments)
+                            let duration = CFAbsoluteTimeGetCurrent() - callStart
+                            let callElapsed = String(format: "%.2fs", duration)
+                            toolOutput = execResult.output
+                            executingCalls[i].result = toolOutput
+                            executingCalls[i].error = execResult.error
+                            executingCalls[i].durationSeconds = duration
+                            AppLogManager.shared.logToolCall(
+                                conversationId: conversationId,
+                                conversationTitle: conversation.title,
+                                turnId: turnId,
+                                turnPrompt: turnPrompt,
+                                stepIndex: stepIndex,
+                                toolName: LocalWorkspaceTools.readableName(call.name),
+                                serverName: "本地工作区",
+                                elapsed: callElapsed,
+                                isSuccess: execResult.error == nil,
+                                summary: execResult.error == nil
+                                    ? "服务: 本地工作区 · 耗时: \(callElapsed) · 返回: \(toolOutput.count) 字"
+                                    : "服务: 本地工作区 · 失败: \(execResult.error ?? "")",
+                                arguments: call.arguments,
+                                outputPreview: String(toolOutput.prefix(600))
+                            )
+                        } else if let mapping = toolServerMap[call.name] {
                             let currentSelectedNames = Set(selectedMCPTools.compactMap {
                                 ($0["function"] as? [String: Any])?["name"] as? String
                             })
@@ -1012,20 +1053,21 @@ class AgentCoordinator: ObservableObject {
                         conversation.messages.append(toolMsg)
                         requestResultsByCallId[call.id] = toolMsg
                         DataStorage.shared.updateConversation(conversation, persistImmediately: false)
-                        let nextToolsPreview: [[String: Any]]? = {
-                            guard !availableMCPTools.isEmpty else { return nil }
-                            var tools = selectedMCPTools
-                            if useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds {
-                                tools.append(MCPToolDiscovery.definition)
-                            }
-                            return tools.isEmpty ? nil : tools
-                        }()
+                        let nextToolsPreview = OpenAIService.shared.buildRequestTools(
+                            selectedMCPTools: selectedMCPTools,
+                            includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
+                            includeLocalWorkspaceTools: true
+                        )
+                        let nextExtraNotice = Self.combineExtraSystemNotices(
+                            mcpCatalogNotice,
+                            LocalWorkspaceManager.shared.catalogNotice()
+                        )
                         ContextTokenStore.shared.refreshBaseline(
                             conversation: conversation,
                             settings: settings,
                             servers: servers,
                             overrideTools: nextToolsPreview,
-                            overrideExtraNotice: toolCatalogNotice,
+                            overrideExtraNotice: nextExtraNotice,
                             persistChanges: false
                         )
                     }
