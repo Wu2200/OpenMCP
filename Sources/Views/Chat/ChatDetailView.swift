@@ -140,6 +140,8 @@ struct ChatDetailView: View {
     @State private var pendingAttachments: [ChatAttachment] = []
     @State private var showingToolsSheet: Bool = false
     @State private var showingWorkspaceSheet: Bool = false
+    @State private var openingWorkspaceFile: WorkspaceFileItem? = nil
+    @State private var missingWorkspaceFilePath: String? = nil
     @State private var showingLogViewerSheet: Bool = false
     @State private var showingPhotoPicker: Bool = false
     @State private var showingCameraPicker: Bool = false
@@ -289,6 +291,19 @@ struct ChatDetailView: View {
                 .frame(width: viewportWidth)
             }
         }
+        .environment(\.workspaceFileOpener, openWorkspaceFile)
+        .environment(\.openURL, OpenURLAction { url in
+            if let path = WorkspaceLinkCodec.relativePath(from: url) {
+                openWorkspaceFile(path)
+                return .handled
+            }
+            if url.scheme == nil,
+               let resolved = LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath) {
+                openWorkspaceFile(resolved)
+                return .handled
+            }
+            return .systemAction
+        })
     }
 
     private func chatTableView(turns: [MessageDisplayTurn]) -> some View {
@@ -367,6 +382,9 @@ struct ChatDetailView: View {
             },
             onPreviewAttachment: { att in
                 previewingAttachment = att
+            },
+            onOpenWorkspaceFile: { path in
+                openWorkspaceFile(path)
             }
         )
     }
@@ -490,6 +508,11 @@ struct ChatDetailView: View {
                     appendPendingAttachment(att)
                 }
             }
+            .sheet(item: $openingWorkspaceFile) { file in
+                WorkspaceFileEditorSheet(item: file, theme: theme) { att in
+                    appendPendingAttachment(att)
+                }
+            }
             .sheet(isPresented: $showingLogViewerSheet) {
                 LogViewerSheet(theme: theme, filterConversationId: conversationId)
             }
@@ -571,6 +594,37 @@ struct ChatDetailView: View {
             } message: {
                 Text("将清空当前对话中的所有历史消息，此操作不可恢复。")
             }
+            .alert("找不到本地文件", isPresented: Binding(
+                get: { missingWorkspaceFilePath != nil },
+                set: { if !$0 { missingWorkspaceFilePath = nil } }
+            )) {
+                Button("打开工作区") {
+                    missingWorkspaceFilePath = nil
+                    showingWorkspaceSheet = true
+                }
+                Button("好", role: .cancel) {
+                    missingWorkspaceFilePath = nil
+                }
+            } message: {
+                Text("工作区中未找到「\(missingWorkspaceFilePath ?? "")」，可能已被移动、重命名或删除。")
+            }
+    }
+
+    private func openWorkspaceFile(_ rawPath: String) {
+        let manager = LocalWorkspaceManager.shared
+        manager.reloadFiles()
+        if let file = manager.item(for: rawPath) {
+            dismissKeyboard()
+            openingWorkspaceFile = file
+            return
+        }
+        if let resolved = LocalWorkspaceManager.resolveMentionedWorkspacePath(rawPath),
+           let file = manager.item(for: resolved) {
+            dismissKeyboard()
+            openingWorkspaceFile = file
+            return
+        }
+        missingWorkspaceFilePath = rawPath
     }
 
     private func requestScrollToBottom() {
