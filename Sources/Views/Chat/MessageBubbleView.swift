@@ -16,31 +16,11 @@ private struct FlatActionButtonStyle: ButtonStyle {
     }
 }
 
-private struct LiveTurnDurationView: View {
-    let startDate: Date
-    let theme: AppThemePalette
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.1)) { context in
-            let elapsed = max(0, context.date.timeIntervalSince(startDate))
-            HStack(spacing: 3.5) {
-                Image(systemName: "clock")
-                    .font(.system(size: 10.5, weight: .regular))
-                Text("用时 \(ThinkingStatusView.formatElapsed(elapsed))")
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
-            }
-            .foregroundColor(theme.mutedText)
-        }
-    }
-}
-
 struct TurnActionButtonsView: View, Equatable {
     let turnId: String
     let copyText: String
     let theme: AppThemePalette
     let isGenerating: Bool
-    var showDurationDivider: Bool = false
-    var durationSeconds: TimeInterval? = nil
     let onRetry: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -51,9 +31,7 @@ struct TurnActionButtonsView: View, Equatable {
         lhs.turnId == rhs.turnId &&
         lhs.copyText == rhs.copyText &&
         lhs.theme == rhs.theme &&
-        lhs.isGenerating == rhs.isGenerating &&
-        lhs.showDurationDivider == rhs.showDurationDivider &&
-        lhs.durationSeconds == rhs.durationSeconds
+        lhs.isGenerating == rhs.isGenerating
     }
 
     private var hasCopyTarget: Bool {
@@ -66,90 +44,67 @@ struct TurnActionButtonsView: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if showDurationDivider {
-                Rectangle()
-                    .fill(theme.border.opacity(0.35))
-                    .frame(height: 0.5)
+        HStack(spacing: 2) {
+            if hasCopyTarget {
+                Button {
+                    triggerHaptic()
+                    UIPasteboard.general.string = copyText
+                    isCopied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        isCopied = false
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12.5, weight: .medium))
+                        if isCopied {
+                            Text("已复制")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                    }
+                    .foregroundColor(isCopied ? theme.accent : theme.secondaryText.opacity(0.82))
+                    .padding(.horizontal, isCopied ? 6 : 0)
+                    .frame(minWidth: 28, minHeight: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(FlatActionButtonStyle(highlightColor: theme.accent))
+                .accessibilityLabel(isCopied ? "已复制" : "复制")
             }
 
-            HStack(spacing: 2) {
-                if hasCopyTarget {
-                    Button {
-                        triggerHaptic()
-                        UIPasteboard.general.string = copyText
-                        isCopied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            isCopied = false
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 12.5, weight: .medium))
-                            if isCopied {
-                                Text("已复制")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                        }
-                        .foregroundColor(isCopied ? theme.accent : theme.secondaryText.opacity(0.82))
-                        .padding(.horizontal, isCopied ? 6 : 0)
-                        .frame(minWidth: 28, minHeight: 28)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(FlatActionButtonStyle(highlightColor: theme.accent))
-                    .accessibilityLabel(isCopied ? "已复制" : "复制")
-                }
-
-                actionIconButton(
-                    systemName: "arrow.clockwise",
-                    accessibilityLabel: "重试",
-                    tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
-                    highlightColor: theme.accent,
-                    isDisabled: isGenerating
-                ) {
-                    triggerHaptic()
-                    onRetry()
-                }
-
-                actionIconButton(
-                    systemName: "square.and.pencil",
-                    accessibilityLabel: "编辑",
-                    tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
-                    highlightColor: theme.accent,
-                    isDisabled: isGenerating
-                ) {
-                    triggerHaptic()
-                    onEdit()
-                }
-
-                actionIconButton(
-                    systemName: "trash",
-                    accessibilityLabel: "删除",
-                    tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.68),
-                    highlightColor: Color.red,
-                    isDisabled: isGenerating
-                ) {
-                    triggerHaptic()
-                    onDelete()
-                }
-
-                if showDurationDivider {
-                    Spacer(minLength: 8)
-
-                    if let duration = durationSeconds {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 10.5, weight: .regular))
-                            Text("用时 \(ThinkingStatusView.formatElapsed(duration))")
-                                .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
-                        }
-                        .foregroundColor(theme.mutedText)
-                        .fixedSize()
-                    }
-                }
+            actionIconButton(
+                systemName: "arrow.clockwise",
+                accessibilityLabel: "重试",
+                tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
+                highlightColor: theme.accent,
+                isDisabled: isGenerating
+            ) {
+                triggerHaptic()
+                onRetry()
             }
-            .frame(height: 28)
+
+            actionIconButton(
+                systemName: "square.and.pencil",
+                accessibilityLabel: "编辑",
+                tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
+                highlightColor: theme.accent,
+                isDisabled: isGenerating
+            ) {
+                triggerHaptic()
+                onEdit()
+            }
+
+            actionIconButton(
+                systemName: "trash",
+                accessibilityLabel: "删除",
+                tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.68),
+                highlightColor: Color.red,
+                isDisabled: isGenerating
+            ) {
+                triggerHaptic()
+                onDelete()
+            }
         }
+        .frame(height: 28)
         .onChange(of: turnId) { _ in
             isCopied = false
         }
@@ -249,38 +204,35 @@ struct ActiveStreamingAssistantView: View {
         let isCurrentlyStreamingReasoning = streamingState.isStreamingReasoning || (trimmedText.isEmpty && !trimmedReasoning.isEmpty)
 
         if isPureThinking {
-            HStack(spacing: 0) {
-                ThinkingStatusView(
-                    statusText: statusText,
-                    startDate: thinkingStartTime ?? turn.createdAt,
-                    theme: theme,
-                    isPaused: false
-                )
-                .padding(.horizontal, 4)
-                .padding(.vertical, 6)
-
-                Spacer(minLength: 16)
-            }
+            ThinkingStatusView(
+                statusText: statusText,
+                startDate: thinkingStartTime ?? turn.createdAt,
+                theme: theme,
+                width: innerContentWidth,
+                isPaused: false
+            )
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
             .frame(width: availableWidth, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if hasProcess {
-                    AssistantProcessFoldView(
-                        toolCalls: turn.toolCalls,
-                        reasoningText: currentReasoning,
-                        isStreamingReasoning: isCurrentlyStreamingReasoning,
-                        startDate: thinkingStartTime ?? turn.createdAt,
-                        theme: theme,
-                        width: innerContentWidth,
-                        isExpanded: foldState.isProcessExpanded,
-                        isShowingAllCalls: foldState.isShowingAllToolCalls,
-                        expandedCallIndices: foldState.expandedToolCallIndices,
-                        onToggleExpanded: onToggleProcess,
-                        onToggleShowAll: onToggleShowAllTools,
-                        onToggleCall: onToggleToolCall
-                    )
-                    .equatable()
-                }
+                AssistantProcessFoldView(
+                    toolCalls: turn.toolCalls,
+                    reasoningText: currentReasoning,
+                    isStreamingReasoning: isCurrentlyStreamingReasoning,
+                    isLiveGenerating: true,
+                    totalDurationSeconds: nil,
+                    startDate: thinkingStartTime ?? turn.createdAt,
+                    theme: theme,
+                    width: innerContentWidth,
+                    isExpanded: foldState.isProcessExpanded,
+                    isShowingAllCalls: foldState.isShowingAllToolCalls,
+                    expandedCallIndices: foldState.expandedToolCallIndices,
+                    onToggleExpanded: onToggleProcess,
+                    onToggleShowAll: onToggleShowAllTools,
+                    onToggleCall: onToggleToolCall
+                )
+                .equatable()
 
                 if !trimmedText.isEmpty {
                     MarkdownDocumentView(
@@ -290,15 +242,6 @@ struct ActiveStreamingAssistantView: View {
                         isStreaming: true
                     )
                     .frame(width: innerContentWidth, alignment: .leading)
-
-                    HStack {
-                        Spacer()
-                        LiveTurnDurationView(
-                            startDate: thinkingStartTime ?? turn.createdAt,
-                            theme: theme
-                        )
-                    }
-                    .frame(width: innerContentWidth, height: 28)
                 } else if trimmedReasoning.isEmpty {
                     let anyExecuting = turn.toolCalls.contains(where: { $0.isExecuting })
                     if !anyExecuting {
@@ -306,6 +249,7 @@ struct ActiveStreamingAssistantView: View {
                             statusText: statusText,
                             startDate: thinkingStartTime ?? turn.createdAt,
                             theme: theme,
+                            width: innerContentWidth,
                             isPaused: false
                         )
                         .padding(.top, 2)
