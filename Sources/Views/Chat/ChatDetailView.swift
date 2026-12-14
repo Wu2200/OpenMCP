@@ -226,17 +226,17 @@ struct ChatDetailView: View {
     }
 
     private var chatGeometryBody: some View {
-        GeometryReader { geo in
-            let viewportWidth = max(320, geo.size.width)
-            let turns = displayTurns
+        ZStack {
+            theme.background
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    handleBackgroundTap()
+                }
 
-            ZStack {
-                theme.background
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleBackgroundTap()
-                    }
+            GeometryReader { geo in
+                let viewportWidth = max(320, geo.size.width)
+                let turns = displayTurns
 
                 VStack(spacing: 0) {
                     ZStack(alignment: .bottomTrailing) {
@@ -708,10 +708,6 @@ struct ChatDetailView: View {
                     .foregroundColor(theme.primaryText)
                     .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        isInputFocused = true
-                    }
                     .onChange(of: inputText) { newValue in
                         if newValue.count >= 650 {
                             let packaged = ChatAttachment.makeLongTextAttachment(
@@ -820,20 +816,6 @@ struct ChatDetailView: View {
                     showingWorkspaceSheet = true
                 }
 
-                if isInputFocused {
-                    Button(action: dismissKeyboard) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text("收起")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundColor(theme.secondaryText)
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                }
-
                 ContextTokenBadge(
                     conversationId: conversationId,
                     hasMessages: turnProjection.rawMessageCount > 0,
@@ -928,6 +910,7 @@ struct ChatDetailView: View {
         .padding(.top, 4)
         .padding(.bottom, 6)
         .frame(width: viewportWidth)
+        .animation(nil, value: isInputFocused)
         .background(
             theme.background
                 .contentShape(Rectangle())
