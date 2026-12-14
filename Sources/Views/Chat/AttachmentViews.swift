@@ -315,11 +315,20 @@ struct AttachmentFilePreviewSheet: View {
     let attachment: ChatAttachment
     let theme: AppThemePalette
     @State private var isCopied: Bool = false
+    @State private var savedToWorkspacePath: String? = nil
     @State private var wrapLines: Bool = true
     @State private var searchQuery: String = ""
 
     private var fullText: String {
-        attachment.textContent ?? "（该文件为二进制或无文本内容）"
+        if let wp = attachment.workspacePath,
+           let live = LocalWorkspaceManager.shared.readRawText(relativePath: wp) {
+            return live
+        }
+        return attachment.textContent ?? "（该文件为二进制或无文本内容）"
+    }
+
+    private var canSaveToWorkspace: Bool {
+        attachment.workspacePath == nil && attachment.textContent != nil
     }
 
     private var displayedText: String {
@@ -346,6 +355,28 @@ struct AttachmentFilePreviewSheet: View {
                             .lineLimit(1)
 
                         Spacer()
+
+                        if canSaveToWorkspace {
+                            Button(action: {
+                                let suggested = LocalWorkspaceManager.shared.uniqueSuggestedPath(preferredName: attachment.fileName)
+                                if let saved = try? LocalWorkspaceManager.shared.saveFile(relativePath: suggested, content: fullText) {
+                                    savedToWorkspacePath = saved.relativePath
+                                }
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: savedToWorkspacePath != nil ? "checkmark" : "square.and.arrow.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(savedToWorkspacePath != nil ? "已存入" : "存入本地")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundColor(savedToWorkspacePath != nil ? .white : theme.accent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(savedToWorkspacePath != nil ? theme.accent : theme.accent.opacity(0.12))
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
 
                         Button(action: {
                             wrapLines.toggle()
@@ -658,6 +689,71 @@ enum AttachmentProcessor {
             mimeType: "image/jpeg",
             fileSize: jpegData.count,
             imageDataBase64: jpegData.base64EncodedString()
+        )
+    }
+
+    @MainActor
+    static func processFileURLToWorkspace(_ url: URL) -> ChatAttachment? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let fileName = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "gif", "bmp"]
+        if imageExts.contains(ext), let img = UIImage(data: data) {
+            if var att = processUIImage(img, index: 1) {
+                att.fileName = fileName
+                return att
+            }
+        }
+
+        if ext == "pdf", let pdf = PDFDocument(url: url) {
+            var pagesText: [String] = []
+            for i in 0..<pdf.pageCount {
+                if let pageStr = pdf.page(at: i)?.string, !pageStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pagesText.append("--- 第 \(i + 1) 页 ---\n\(pageStr)")
+                }
+            }
+            let joined = pagesText.joined(separator: "\n\n")
+            if !joined.isEmpty {
+                let targetName = fileName.lowercased().hasSuffix(".txt") ? fileName : "\(fileName).txt"
+                if let saved = try? LocalWorkspaceManager.shared.saveFile(relativePath: targetName, content: joined) {
+                    return ChatAttachment.makeWorkspaceAttachment(from: saved)
+                }
+            }
+            return ChatAttachment(
+                kind: .file,
+                fileName: fileName,
+                mimeType: "application/pdf",
+                fileSize: data.count,
+                textContent: joined.isEmpty ? "（PDF 未提取到可复制文本）" : joined
+            )
+        }
+
+        if let decoded = LocalWorkspaceManager.decodeText(from: data) {
+            if let saved = try? LocalWorkspaceManager.shared.saveFile(relativePath: fileName, content: decoded) {
+                return ChatAttachment.makeWorkspaceAttachment(from: saved)
+            }
+            let capped = decoded.count > 120_000 ? String(decoded.prefix(120_000)) + "\n...(文件内容过长已截断)..." : decoded
+            return ChatAttachment(
+                kind: .file,
+                fileName: fileName,
+                mimeType: "text/plain",
+                fileSize: data.count,
+                textContent: capped
+            )
+        }
+
+        return ChatAttachment(
+            kind: .file,
+            fileName: fileName,
+            mimeType: "application/octet-stream",
+            fileSize: data.count,
+            textContent: "（二进制文件 \(fileName)，大小 \(data.count) 字节）"
         )
     }
 
