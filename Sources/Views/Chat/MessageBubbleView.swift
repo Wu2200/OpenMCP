@@ -583,8 +583,34 @@ struct CodeBlockCard: View {
     var isStreaming: Bool = false
     @Environment(\.chatAttachmentPreviewer) private var previewAttachment
     @State private var copied: Bool = false
+    @State private var savedToWorkspace: Bool = false
+    @State private var showingSaveAlert: Bool = false
+    @State private var saveFileName: String = ""
 
     private let previewLineThreshold = 8
+
+    private var defaultSuggestedFileName: String {
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ext: String
+        switch lang {
+        case "python", "py": ext = "py"
+        case "bash", "sh", "zsh", "shell": ext = "sh"
+        case "javascript", "js": ext = "js"
+        case "typescript", "ts": ext = "ts"
+        case "swift": ext = "swift"
+        case "go", "golang": ext = "go"
+        case "rust", "rs": ext = "rs"
+        case "json": ext = "json"
+        case "yaml", "yml": ext = "yml"
+        case "html": ext = "html"
+        case "css": ext = "css"
+        case "sql": ext = "sql"
+        case "markdown", "md": ext = "md"
+        case "", "code": ext = "txt"
+        default: ext = lang
+        }
+        return LocalWorkspaceManager.shared.uniqueSuggestedPath(preferredName: "script.\(ext)")
+    }
 
     private var totalLines: Int {
         var count = 1
@@ -723,6 +749,24 @@ struct CodeBlockCard: View {
                     }
 
                     Button {
+                        saveFileName = defaultSuggestedFileName
+                        showingSaveAlert = true
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: savedToWorkspace ? "checkmark" : "square.and.arrow.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(savedToWorkspace ? "已保存" : "保存")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(savedToWorkspace ? theme.accent : theme.secondaryText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
                         UIPasteboard.general.string = code
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
@@ -845,5 +889,21 @@ struct CodeBlockCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+        .alert("保存到本地文件", isPresented: $showingSaveAlert) {
+            TextField("例如 script.py", text: $saveFileName)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let target = saveFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !target.isEmpty else { return }
+                if (try? LocalWorkspaceManager.shared.saveFile(relativePath: target, content: code)) != nil {
+                    savedToWorkspace = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                        savedToWorkspace = false
+                    }
+                }
+            }
+        } message: {
+            Text("输入保存路径或文件名，后续可直接原地修改")
+        }
     }
 }
