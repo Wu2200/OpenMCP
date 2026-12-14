@@ -33,24 +33,6 @@ private struct LiveTurnElapsedBadge: View {
     }
 }
 
-private struct InlineThinkingDots: View {
-    let color: Color
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.14)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 3) {
-                ForEach(0..<3, id: \.self) { index in
-                    let wave = (sin(t * 3.0 - Double(index) * 0.85) + 1.0) * 0.5
-                    Circle()
-                        .fill(color.opacity(0.32 + 0.58 * wave))
-                        .frame(width: 3.5, height: 3.5)
-                }
-            }
-        }
-    }
-}
-
 private struct LiveInlineDurationText: View {
     let startDate: Date
     let color: Color
@@ -182,10 +164,6 @@ struct AssistantProcessFoldView: View, Equatable {
         if hasTools { return "wrench.and.screwdriver" }
         if hasReasoning { return "brain.head.profile" }
         return "sparkles"
-    }
-
-    private var showAnimatedDots: Bool {
-        isLiveGenerating && (isStreamingReasoning || isWaitingNextStep || (!hasTools && !hasReasoning))
     }
 
     private var headlineText: String {
@@ -596,17 +574,17 @@ struct AssistantProcessFoldView: View, Equatable {
                     .foregroundColor(statusColor)
                     .frame(width: 15, height: 15)
 
-                Text(headlineText)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(isActivePhase ? theme.primaryText : theme.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                ShimmeringStatusText(
+                    text: headlineText,
+                    font: .system(size: 12.5, weight: .medium),
+                    baseColor: isActivePhase ? theme.primaryText : theme.secondaryText,
+                    highlightColor: theme.accent,
+                    peakColor: theme.isDark ? .white : .white.opacity(0.95),
+                    isDark: theme.isDark,
+                    isAnimating: isLiveGenerating
+                )
 
-                if showAnimatedDots {
-                    InlineThinkingDots(color: theme.accent)
-                        .fixedSize()
-                        .layoutPriority(1)
-                } else if anyExecuting && hasTools {
+                if anyExecuting && hasTools {
                     Text("\(completedCount)/\(toolCalls.count)")
                         .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
                         .foregroundColor(theme.mutedText)
