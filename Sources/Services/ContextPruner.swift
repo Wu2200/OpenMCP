@@ -69,11 +69,12 @@ enum ContextPruner {
         let baseInstructionTokens = estimatedTokenCount(settings.systemPrompt) + extraNoticeTokens + schemaTokens + 4
         var prepared = messages
         var didPrune = false
+
+        func totalTokens(_ items: [ChatMessage]) -> Int {
             baseInstructionTokens
                 + estimatedMessageTokens(items)
                 + (didPrune ? estimatedTokenCount(contextNotice) + 2 : 0)
         }
-
         if Double(totalTokens(prepared)) >= Double(inputBudget) * 0.8 {
             didPrune = maskConsumedToolResults(&prepared)
         }
@@ -199,9 +200,39 @@ enum ContextPruner {
         var didMask = false
 
         for index in messages.indices.reversed() {
-            let message = messages[index]
             if message.role == .tool,
                hasSubstantiveAssistantTextAfter,
+               message.content.count > 400 {
+                let compacted = String(message.content.prefix(180))
+                    + "\n…\n"
+                    + String(message.content.suffix(100))
+                    + "\n"
+                    + consumedToolResultNotice
+                if compacted.count < message.content.count {
+                    messages[index].content = compacted
+                    didMask = true
+                }
+            }
+
+            if message.role == .assistant,
+               !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                hasSubstantiveAssistantTextAfter = true
+            }
+        }
+
+        return didMask
+    }
+
+    private static func toolCallGroups(in range: Range<Int>, messages: [ChatMessage]) -> [ToolCallGroup] {
+        range.compactMap { index in
+            let message = messages[index]
+            guard message.role == .assistant,
+                  let calls = message.toolCalls,
+                  !calls.isEmpty else { return nil }
+            return ToolCallGroup(messageId: message.id, callIDs: Set(calls.map(\.id)))
+        }
+    }
+
     static func estimateContext(
         settings: OpenAISettings,
         messages: [ChatMessage],
