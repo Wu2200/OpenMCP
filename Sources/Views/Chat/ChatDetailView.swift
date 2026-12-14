@@ -217,6 +217,14 @@ struct ChatDetailView: View {
     ]
 
     var body: some View {
+        attachSheetsAndAlerts(
+            to: attachNavigationAndToolbar(
+                to: attachContextObservers(to: chatGeometryBody)
+            )
+        )
+    }
+
+    private var chatGeometryBody: some View {
         GeometryReader { geo in
             let viewportWidth = max(320, geo.size.width)
             let turns = displayTurns
@@ -246,84 +254,8 @@ struct ChatDetailView: View {
                             .frame(width: viewportWidth)
                             .scrollDismissesKeyboard(.interactively)
                         } else {
-                            ChatMessagesTableView(
-                                conversationId: conversationId,
-                                rows: tableRowItems,
-                                theme: theme,
-                                isGenerating: coordinator.isGenerating,
-                                autoFollowOutput: scrollFollowState.isAutoFollowing,
-                                editingTurnId: editingTurnId,
-                                scrollToBottomTrigger: scrollToBottomTrigger,
-                                streamingState: coordinator.streamingState,
-                                inspectorBridge: inspectorBridge,
-                                onAutoFollowChanged: { newFollow in
-                                    if scrollFollowState.isAutoFollowing != newFollow {
-                                        scrollFollowState.isAutoFollowing = newFollow
-                                    }
-                                },
-                                onUserScrollingChanged: { scrolling in
-                                    coordinator.streamingState.setUserScrolling(scrolling)
-                                },
-                                onEditBegin: { turn in
-                                    if isInputFocused {
-                                        dismissKeyboard()
-                                    }
-                                    editingTurnId = turn.id
-                                },
-                                onEditEnd: { _ in
-                                    editingTurnId = nil
-                                },
-                                onEditSave: { turn, newContent in
-                                    dismissKeyboard()
-                                    editingTurnId = nil
-                                    storage.updateMessageContent(
-                                        conversationId: conversationId,
-                                        messageId: turn.primaryMessageId,
-                                        newContent: newContent
-                                    )
-                                },
-                                onEditAndResend: { turn, newContent in
-                                    dismissKeyboard()
-                                    editingTurnId = nil
-                                    requestScrollToBottom()
-                                    coordinator.startRetryFromMessage(
-                                        conversationId: conversationId,
-                                        messageId: turn.primaryMessageId,
-                                        newPrompt: newContent,
-                                        settings: workspace.settings,
-                                        servers: workspace.servers
-                                    )
-                                },
-                                onRetryTurn: { turn in
-                                    dismissKeyboard()
-                                    requestScrollToBottom()
-                                    coordinator.startRetryFromMessage(
-                                        conversationId: conversationId,
-                                        messageId: turn.primaryMessageId,
-                                        settings: workspace.settings,
-                                        servers: workspace.servers
-                                    )
-                                },
-                                onDeleteTurn: { turn in
-                                    dismissKeyboard()
-                                    pendingDeleteTurn = turn
-                                },
-                                onRetryLastFromError: {
-                                    guard let lastTurn = turns.last else { return }
-                                    dismissKeyboard()
-                                    requestScrollToBottom()
-                                    coordinator.startRetryFromMessage(
-                                        conversationId: conversationId,
-                                        messageId: lastTurn.primaryMessageId,
-                                        settings: workspace.settings,
-                                        servers: workspace.servers
-                                    )
-                                },
-                                onPreviewAttachment: { att in
-                                    previewingAttachment = att
-                                }
-                            )
-                            .frame(width: viewportWidth)
+                            chatTableView(turns: turns)
+                                .frame(width: viewportWidth)
                         }
 
                         LinearGradient(
@@ -356,184 +288,276 @@ struct ChatDetailView: View {
                 .frame(width: viewportWidth)
             }
         }
-        .onAppear {
-            coordinator.streamingState.setUserScrolling(false)
-            refreshContextTokens(debounced: false)
-        }
-        .onDisappear {
-            draftTokenTask?.cancel()
-            coordinator.streamingState.setUserScrolling(false)
-        }
-        .onChange(of: turnProjection.turns) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .onChange(of: effectiveSettings.activeProfileId) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .onChange(of: effectiveSettings.modelName) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .onChange(of: effectiveSettings.contextWindowTokens) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .onChange(of: effectiveSettings.systemPrompt) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .onChange(of: workspace.servers) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .onChange(of: pendingAttachments) { _ in
-            if !coordinator.isGenerating {
-                refreshContextTokens(debounced: false)
-            }
-        }
-        .navigationTitle(turnProjection.conversationTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(theme.background, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 8) {
-                    if isInputFocused {
-                        Button(action: dismissKeyboard) {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(theme.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(theme.accent.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
-                    }
+    }
 
-                    Menu {
-                        Button {
-                            layoutInspectorReport = inspectorBridge.makeReport(
-                                conversationTitle: turnProjection.conversationTitle
-                            )
-                            showingLayoutInspector = true
-                        } label: {
-                            Label("对话布局检查器", systemImage: "rectangle.dashed")
-                        }
-
-                        Button(action: {
-                            dismissKeyboard()
-                            showingLogViewerSheet = true
-                        }) {
-                            Label("查看本对话日志", systemImage: "doc.text.magnifyingglass")
-                        }
-
-                        Button(role: .destructive, action: {
-                            dismissKeyboard()
-                            showingClearConversationAlert = true
-                        }) {
-                            Label("清空当前对话消息", systemImage: "trash")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(theme.primaryText)
-                            .frame(width: 30, height: 30)
-                    }
+    private func chatTableView(turns: [MessageDisplayTurn]) -> some View {
+        ChatMessagesTableView(
+            conversationId: conversationId,
+            rows: tableRowItems,
+            theme: theme,
+            isGenerating: coordinator.isGenerating,
+            autoFollowOutput: scrollFollowState.isAutoFollowing,
+            editingTurnId: editingTurnId,
+            scrollToBottomTrigger: scrollToBottomTrigger,
+            streamingState: coordinator.streamingState,
+            inspectorBridge: inspectorBridge,
+            onAutoFollowChanged: { newFollow in
+                if scrollFollowState.isAutoFollowing != newFollow {
+                    scrollFollowState.isAutoFollowing = newFollow
                 }
-            }
-        }
-        .sheet(isPresented: $showingToolsSheet) {
-            activeToolsSheet
-        }
-        .sheet(isPresented: $showingLogViewerSheet) {
-            LogViewerSheet(theme: theme, filterConversationId: conversationId)
-        }
-        .sheet(isPresented: $showingLayoutInspector) {
-            ChatLayoutInspectorSheet(
-                report: layoutInspectorReport,
-                theme: theme
-            )
-        }
-        .sheet(isPresented: $showingContextSheet) {
-            ContextTokenDetailSheet(
-                conversationId: conversationId,
-                coordinator: coordinator,
-                settings: workspace.settings,
-                servers: workspace.servers,
-                theme: theme
-            )
-        }
-        .sheet(isPresented: $showingPhotoPicker) {
-            PhotoLibraryPicker { images in
-                for (idx, img) in images.enumerated() {
-                    if let att = AttachmentProcessor.processUIImage(img, index: pendingAttachments.count + idx + 1) {
-                        pendingAttachments.append(att)
-                    }
+            },
+            onUserScrollingChanged: { scrolling in
+                coordinator.streamingState.setUserScrolling(scrolling)
+            },
+            onEditBegin: { turn in
+                if isInputFocused {
+                    dismissKeyboard()
                 }
-            }
-        }
-        .sheet(isPresented: $showingCameraPicker) {
-            CameraImagePicker { img in
-                if let att = AttachmentProcessor.processUIImage(img, index: pendingAttachments.count + 1) {
-                    pendingAttachments.append(att)
-                }
-            }
-        }
-        .sheet(isPresented: $showingDocumentPicker) {
-            DocumentFilePicker { urls in
-                for url in urls {
-                    if let att = AttachmentProcessor.processFileURL(url) {
-                        pendingAttachments.append(att)
-                    }
-                }
-            }
-        }
-        .sheet(item: $previewingAttachment) { att in
-            if att.kind == .image {
-                AttachmentImagePreviewSheet(attachment: att, theme: theme)
-            } else {
-                AttachmentFilePreviewSheet(attachment: att, theme: theme)
-            }
-        }
-        .alert("确认删除此条消息？", isPresented: Binding(
-            get: { pendingDeleteTurn != nil },
-            set: { if !$0 { pendingDeleteTurn = nil } }
-        )) {
-            Button("取消", role: .cancel) {
-                pendingDeleteTurn = nil
-            }
-            Button("删除", role: .destructive) {
-                if let turn = pendingDeleteTurn {
-                    storage.deleteMessageTurn(
-                        conversationId: conversationId,
-                        messageIds: turn.underlyingMessageIds
-                    )
-                }
-                pendingDeleteTurn = nil
-            }
-        } message: {
-            Text("删除后该条消息将无法恢复。")
-        }
-        .alert("确认清空当前对话？", isPresented: $showingClearConversationAlert) {
-            Button("取消", role: .cancel) {}
-            Button("清空消息", role: .destructive) {
+                editingTurnId = turn.id
+            },
+            onEditEnd: { _ in
                 editingTurnId = nil
-                if coordinator.isGenerating {
-                    coordinator.stopGeneration()
-                }
-                storage.clearConversationMessages(id: conversationId)
+            },
+            onEditSave: { turn, newContent in
+                dismissKeyboard()
+                editingTurnId = nil
+                storage.updateMessageContent(
+                    conversationId: conversationId,
+                    messageId: turn.primaryMessageId,
+                    newContent: newContent
+                )
+            },
+            onEditAndResend: { turn, newContent in
+                dismissKeyboard()
+                editingTurnId = nil
+                requestScrollToBottom()
+                coordinator.startRetryFromMessage(
+                    conversationId: conversationId,
+                    messageId: turn.primaryMessageId,
+                    newPrompt: newContent,
+                    settings: workspace.settings,
+                    servers: workspace.servers
+                )
+            },
+            onRetryTurn: { turn in
+                dismissKeyboard()
+                requestScrollToBottom()
+                coordinator.startRetryFromMessage(
+                    conversationId: conversationId,
+                    messageId: turn.primaryMessageId,
+                    settings: workspace.settings,
+                    servers: workspace.servers
+                )
+            },
+            onDeleteTurn: { turn in
+                dismissKeyboard()
+                pendingDeleteTurn = turn
+            },
+            onRetryLastFromError: {
+                guard let lastTurn = turns.last else { return }
+                dismissKeyboard()
+                requestScrollToBottom()
+                coordinator.startRetryFromMessage(
+                    conversationId: conversationId,
+                    messageId: lastTurn.primaryMessageId,
+                    settings: workspace.settings,
+                    servers: workspace.servers
+                )
+            },
+            onPreviewAttachment: { att in
+                previewingAttachment = att
             }
-        } message: {
-            Text("将清空当前对话中的所有历史消息，此操作不可恢复。")
-        }
+        )
+    }
+
+    private func attachContextObservers<Content: View>(to content: Content) -> some View {
+        content
+            .onAppear {
+                coordinator.streamingState.setUserScrolling(false)
+                refreshContextTokens(debounced: false)
+            }
+            .onDisappear {
+                draftTokenTask?.cancel()
+                coordinator.streamingState.setUserScrolling(false)
+            }
+            .onChange(of: turnProjection.turns) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+            .onChange(of: effectiveSettings.activeProfileId) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+            .onChange(of: effectiveSettings.modelName) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+            .onChange(of: effectiveSettings.contextWindowTokens) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+            .onChange(of: effectiveSettings.systemPrompt) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+            .onChange(of: workspace.servers) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+            .onChange(of: pendingAttachments) { _ in
+                if !coordinator.isGenerating {
+                    refreshContextTokens(debounced: false)
+                }
+            }
+    }
+
+    private func attachNavigationAndToolbar<Content: View>(to content: Content) -> some View {
+        content
+            .navigationTitle(turnProjection.conversationTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(theme.background, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 8) {
+                        if isInputFocused {
+                            Button(action: dismissKeyboard) {
+                                Image(systemName: "keyboard.chevron.compact.down")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(theme.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(theme.accent.opacity(0.12))
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        Menu {
+                            Button {
+                                layoutInspectorReport = inspectorBridge.makeReport(
+                                    conversationTitle: turnProjection.conversationTitle
+                                )
+                                showingLayoutInspector = true
+                            } label: {
+                                Label("对话布局检查器", systemImage: "rectangle.dashed")
+                            }
+
+                            Button(action: {
+                                dismissKeyboard()
+                                showingLogViewerSheet = true
+                            }) {
+                                Label("查看本对话日志", systemImage: "doc.text.magnifyingglass")
+                            }
+
+                            Button(role: .destructive, action: {
+                                dismissKeyboard()
+                                showingClearConversationAlert = true
+                            }) {
+                                Label("清空当前对话消息", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(theme.primaryText)
+                                .frame(width: 30, height: 30)
+                        }
+                    }
+                }
+            }
+    }
+
+    private func attachSheetsAndAlerts<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: $showingToolsSheet) {
+                activeToolsSheet
+            }
+            .sheet(isPresented: $showingLogViewerSheet) {
+                LogViewerSheet(theme: theme, filterConversationId: conversationId)
+            }
+            .sheet(isPresented: $showingLayoutInspector) {
+                ChatLayoutInspectorSheet(
+                    report: layoutInspectorReport,
+                    theme: theme
+                )
+            }
+            .sheet(isPresented: $showingContextSheet) {
+                ContextTokenDetailSheet(
+                    conversationId: conversationId,
+                    coordinator: coordinator,
+                    settings: workspace.settings,
+                    servers: workspace.servers,
+                    theme: theme
+                )
+            }
+            .sheet(isPresented: $showingPhotoPicker) {
+                PhotoLibraryPicker { images in
+                    for (idx, img) in images.enumerated() {
+                        if let att = AttachmentProcessor.processUIImage(img, index: pendingAttachments.count + idx + 1) {
+                            pendingAttachments.append(att)
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showingCameraPicker) {
+                CameraImagePicker { img in
+                    if let att = AttachmentProcessor.processUIImage(img, index: pendingAttachments.count + 1) {
+                        pendingAttachments.append(att)
+                    }
+                }
+            }
+            .sheet(isPresented: $showingDocumentPicker) {
+                DocumentFilePicker { urls in
+                    for url in urls {
+                        if let att = AttachmentProcessor.processFileURL(url) {
+                            pendingAttachments.append(att)
+                        }
+                    }
+                }
+            }
+            .sheet(item: $previewingAttachment) { att in
+                if att.kind == .image {
+                    AttachmentImagePreviewSheet(attachment: att, theme: theme)
+                } else {
+                    AttachmentFilePreviewSheet(attachment: att, theme: theme)
+                }
+            }
+            .alert("确认删除此条消息？", isPresented: Binding(
+                get: { pendingDeleteTurn != nil },
+                set: { if !$0 { pendingDeleteTurn = nil } }
+            )) {
+                Button("取消", role: .cancel) {
+                    pendingDeleteTurn = nil
+                }
+                Button("删除", role: .destructive) {
+                    if let turn = pendingDeleteTurn {
+                        storage.deleteMessageTurn(
+                            conversationId: conversationId,
+                            messageIds: turn.underlyingMessageIds
+                        )
+                    }
+                    pendingDeleteTurn = nil
+                }
+            } message: {
+                Text("删除后该条消息将无法恢复。")
+            }
+            .alert("确认清空当前对话？", isPresented: $showingClearConversationAlert) {
+                Button("取消", role: .cancel) {}
+                Button("清空消息", role: .destructive) {
+                    editingTurnId = nil
+                    if coordinator.isGenerating {
+                        coordinator.stopGeneration()
+                    }
+                    storage.clearConversationMessages(id: conversationId)
+                }
+            } message: {
+                Text("将清空当前对话中的所有历史消息，此操作不可恢复。")
+            }
     }
 
     private func requestScrollToBottom() {
