@@ -112,6 +112,7 @@ struct ToolCallItem: Identifiable, Codable, Equatable, Hashable {
     var result: String?
     var isExecuting: Bool = false
     var error: String?
+    var durationSeconds: TimeInterval? = nil
     var extraContentJSON: String? = nil
     var thoughtSignature: String? = nil
 }
