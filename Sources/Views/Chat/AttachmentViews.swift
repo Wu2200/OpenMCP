@@ -29,18 +29,18 @@ struct ThinkingStatusView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(theme.accent)
-                .frame(width: 14, height: 14)
+                .frame(width: 15, height: 15)
 
             Text(statusText.isEmpty ? "思考中" : statusText)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(theme.primaryText)
 
-            HStack(spacing: 3.5) {
+            HStack(spacing: 3) {
                 ForEach(0..<3, id: \.self) { index in
-                    let wave = (sin(elapsed * 2.0 - Double(index) * 0.8) + 1.0) * 0.5
+                    let wave = (sin(elapsed * 3.0 - Double(index) * 0.85) + 1.0) * 0.5
                     Circle()
-                        .fill(theme.accent.opacity(0.42 + 0.43 * wave))
-                        .frame(width: 4, height: 4)
+                        .fill(theme.accent.opacity(0.32 + 0.58 * wave))
+                        .frame(width: 3.5, height: 3.5)
                 }
             }
 
