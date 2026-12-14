@@ -402,19 +402,19 @@ private final class ChatRowHeightCache {
             }
             return max(74, total)
 
-        case .streamingAssistantTurn(let turn, _, _):
-            var total: CGFloat = 20
-            if !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                total += 30
+        case .streamingProcess(let turn, _, _, let hasBodyText, let liveReasoning, _, _, _):
+            let trimmedR = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasProcess = !turn.toolCalls.isEmpty || !trimmedR.isEmpty
+            if !hasProcess {
+                return 32
             }
-            let text = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
-                let charsPerLine = max(18, Int((rowWidth - 16) / 15.0))
-                let newlineCount = text.utf8.filter { $0 == 0x0A }.count
-                let approxLines = max(1, (text.count + charsPerLine - 1) / charsPerLine + newlineCount / 2)
-                total += min(4_000, CGFloat(approxLines) * 21.0 + 12)
+            if hasBodyText && !foldState.isProcessExpanded {
+                return 32
             }
-            return max(44, total)
+            var total: CGFloat = 36
+            let entriesCount = turn.toolCalls.count + max(trimmedR.isEmpty ? 0 : 1, turn.steps.filter { !$0.trimmedReasoning.isEmpty }.count)
+            total += CGFloat(min(4, entriesCount)) * 28
+            return total
 
         case .editingAssistantTurn:
             return 180
@@ -441,15 +441,15 @@ private final class ChatRowHeightCache {
             total += CGFloat(foldState.expandedReasoningIds.count) * 120
             return total
 
-        case .assistantProse(_, _, let text, let topInset, let bottomInset):
+        case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
             let proseWidth = max(40, rowWidth - 8)
             return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: proseWidth) + topInset + bottomInset
 
-        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
             let bqWidth = max(40, rowWidth - 30)
             return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: bqWidth) + 14 + topInset + bottomInset
 
-        case .assistantCode(_, _, _, let code, let topInset, let bottomInset):
+        case .assistantCode(_, _, _, let code, let topInset, let bottomInset, _):
             var lineCount = 1
             for byte in code.utf8 where byte == 0x0A {
                 lineCount += 1
@@ -470,9 +470,227 @@ private final class ChatRowHeightCache {
     }
 }
 
+private final class StreamingTextRevealDriver: NSObject {
+    private struct Span {
+        let start: Int
+        let end: Int
+        let startTime: CFTimeInterval
+        let duration: CFTimeInterval
+    }
+
+    private static let fadeDuration: CFTimeInterval = 0.18
+    private static let staggerStep: CFTimeInterval = 0.012
+    private static let minAlpha: CGFloat = 0.35
+
+    weak var textView: UITextView?
+    private var baseAttr: NSAttributedString?
+    private var previousPlain: NSString = ""
+    private var spans: [Span] = []
+    private var dirtyStart: Int = Int.max
+    private var displayLink: CADisplayLink?
+    private var currentKey: String = ""
+    private var wasStreamingTrailing: Bool = false
+
+    deinit {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    func reset() {
+        stopDisplayLink()
+        spans.removeAll()
+        dirtyStart = Int.max
+        baseAttr = nil
+        previousPlain = ""
+        currentKey = ""
+        wasStreamingTrailing = false
+    }
+
+    func apply(text: CachedNSAttributedText, isStreamingTrailing: Bool) {
+        guard let tv = textView else { return }
+        let keyChanged = (currentKey != text.key)
+        if !keyChanged && wasStreamingTrailing == isStreamingTrailing {
+            return
+        }
+        currentKey = text.key
+        wasStreamingTrailing = isStreamingTrailing
+
+        let target = text.attr
+        if !isStreamingTrailing {
+            stopDisplayLink()
+            spans.removeAll()
+            dirtyStart = Int.max
+            baseAttr = nil
+            previousPlain = ""
+            tv.selectedTextRange = nil
+            tv.attributedText = target
+            return
+        }
+
+        let newStr = target.string as NSString
+        let newLen = newStr.length
+        if keyChanged {
+            let oldLen = previousPlain.length
+            if oldLen == 0 && newLen > 0 {
+                if newLen <= 80 {
+                    appendSpans(from: max(0, newLen - min(24, newLen)), to: newLen)
+                }
+            } else if newLen > oldLen && newStr.hasPrefix(previousPlain as String) {
+                appendSpans(from: oldLen, to: newLen)
+            } else if newLen < oldLen {
+                spans.removeAll()
+                dirtyStart = Int.max
+            }
+        }
+
+        baseAttr = target
+        previousPlain = newStr
+
+        if spans.isEmpty {
+            stopDisplayLink()
+            dirtyStart = Int.max
+            tv.selectedTextRange = nil
+            tv.attributedText = target
+        } else {
+            tv.selectedTextRange = nil
+            tv.attributedText = renderedAttributedString(base: target, at: CACurrentMediaTime())
+            startDisplayLinkIfNeeded()
+        }
+    }
+
+    private func appendSpans(from start: Int, to end: Int) {
+        let delta = end - start
+        guard delta > 0 else { return }
+        let now = CACurrentMediaTime()
+        spans.removeAll { now >= $0.startTime + $0.duration }
+
+        let sliceCount: Int
+        if delta >= 12 {
+            sliceCount = 3
+        } else if delta >= 4 {
+            sliceCount = 2
+        } else {
+            sliceCount = 1
+        }
+
+        let baseSize = delta / sliceCount
+        let remainder = delta % sliceCount
+        var cursor = start
+        for idx in 0..<sliceCount {
+            let len = baseSize + (idx < remainder ? 1 : 0)
+            guard len > 0 else { continue }
+            let segStart = now + Double(idx) * Self.staggerStep
+            spans.append(Span(start: cursor, end: cursor + len, startTime: segStart, duration: Self.fadeDuration))
+            dirtyStart = min(dirtyStart, cursor)
+            cursor += len
+        }
+        if spans.count > 16 {
+            spans = Array(spans.suffix(16))
+        }
+    }
+
+    private func renderedAttributedString(base: NSAttributedString, at now: CFTimeInterval) -> NSAttributedString {
+        let mutable = NSMutableAttributedString(attributedString: base)
+        let totalLen = mutable.length
+        guard totalLen > 0 else { return mutable }
+
+        for span in spans {
+            let s = max(0, min(span.start, totalLen))
+            let e = max(s, min(span.end, totalLen))
+            guard e > s else { continue }
+            let rawProgress = max(0.0, min(1.0, (now - span.startTime) / span.duration))
+            guard rawProgress < 1.0 else { continue }
+            let inv = 1.0 - rawProgress
+            let eased = 1.0 - inv * inv
+            let alpha = Self.minAlpha + (1.0 - Self.minAlpha) * CGFloat(eased)
+            applyAlpha(alpha, fromBase: base, toStorage: mutable, range: NSRange(location: s, length: e - s))
+        }
+        return mutable
+    }
+
+    private func applyAlpha(_ alpha: CGFloat, fromBase base: NSAttributedString, toStorage target: NSMutableAttributedString, range: NSRange) {
+        base.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+            if let fg = attrs[.foregroundColor] as? UIColor {
+                target.addAttribute(.foregroundColor, value: fg.withAlphaComponent(fg.cgColor.alpha * alpha), range: subRange)
+            }
+            if let bg = attrs[.backgroundColor] as? UIColor {
+                target.addAttribute(.backgroundColor, value: bg.withAlphaComponent(bg.cgColor.alpha * alpha), range: subRange)
+            }
+        }
+    }
+
+    private func restoreAttributes(fromBase base: NSAttributedString, toStorage target: NSMutableAttributedString, range: NSRange) {
+        base.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+            if let fg = attrs[.foregroundColor] as? UIColor {
+                target.addAttribute(.foregroundColor, value: fg, range: subRange)
+            }
+            if let bg = attrs[.backgroundColor] as? UIColor {
+                target.addAttribute(.backgroundColor, value: bg, range: subRange)
+            } else {
+                target.removeAttribute(.backgroundColor, range: subRange)
+            }
+        }
+    }
+
+    private func startDisplayLinkIfNeeded() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(handleTick))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func handleTick() {
+        guard let tv = textView, let base = baseAttr else {
+            stopDisplayLink()
+            return
+        }
+        let now = CACurrentMediaTime()
+        spans.removeAll { now >= $0.startTime + $0.duration }
+
+        let storage = tv.textStorage
+        let totalLen = min(storage.length, base.length)
+        guard totalLen > 0 else {
+            if spans.isEmpty {
+                dirtyStart = Int.max
+                stopDisplayLink()
+            }
+            return
+        }
+
+        let startLoc = max(0, min(dirtyStart, totalLen))
+        if startLoc < totalLen {
+            storage.beginEditing()
+            let dirtyRange = NSRange(location: startLoc, length: totalLen - startLoc)
+            restoreAttributes(fromBase: base, toStorage: storage, range: dirtyRange)
+            for span in spans {
+                let s = max(0, min(span.start, totalLen))
+                let e = max(s, min(span.end, totalLen))
+                guard e > s else { continue }
+                let rawProgress = max(0.0, min(1.0, (now - span.startTime) / span.duration))
+                guard rawProgress < 1.0 else { continue }
+                let inv = 1.0 - rawProgress
+                let eased = 1.0 - inv * inv
+                let alpha = Self.minAlpha + (1.0 - Self.minAlpha) * CGFloat(eased)
+                applyAlpha(alpha, fromBase: base, toStorage: storage, range: NSRange(location: s, length: e - s))
+            }
+            storage.endEditing()
+        }
+
+        if spans.isEmpty {
+            dirtyStart = Int.max
+            stopDisplayLink()
+        }
+    }
+}
+
 private final class ChatProseTableViewCell: UITableViewCell {
     private let textView = SelectableUITextView(usingTextLayoutManager: false)
-    private var currentRenderKey: String = ""
+    private let revealDriver = StreamingTextRevealDriver()
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
 
@@ -494,6 +712,7 @@ private final class ChatProseTableViewCell: UITableViewCell {
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
         textView.delaysContentTouches = false
+        revealDriver.textView = textView
 
         contentView.addSubview(textView)
         topConstraint = textView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4)
@@ -512,7 +731,12 @@ private final class ChatProseTableViewCell: UITableViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat) {
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        revealDriver.reset()
+    }
+
+    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool) {
         if abs(topConstraint.constant - topInset) > 0.2 {
             topConstraint.constant = topInset
         }
@@ -525,11 +749,7 @@ private final class ChatProseTableViewCell: UITableViewCell {
             .foregroundColor: accent,
             .underlineStyle: NSUnderlineStyle.single.rawValue
         ]
-        if currentRenderKey != text.key {
-            currentRenderKey = text.key
-            textView.selectedTextRange = nil
-            textView.attributedText = text.attr
-        }
+        revealDriver.apply(text: text, isStreamingTrailing: isStreamingTrailing)
     }
 }
 
@@ -537,7 +757,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
     private let cardView = UIView()
     private let accentBar = UIView()
     private let textView = SelectableUITextView(usingTextLayoutManager: false)
-    private var currentRenderKey: String = ""
+    private let revealDriver = StreamingTextRevealDriver()
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
 
@@ -567,6 +787,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
         textView.delaysContentTouches = false
+        revealDriver.textView = textView
 
         contentView.addSubview(cardView)
         cardView.addSubview(accentBar)
@@ -598,7 +819,12 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat) {
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        revealDriver.reset()
+    }
+
+    func configure(text: CachedNSAttributedText, theme: AppThemePalette, topInset: CGFloat, bottomInset: CGFloat, isStreamingTrailing: Bool) {
         if abs(topConstraint.constant - topInset) > 0.2 {
             topConstraint.constant = topInset
         }
@@ -613,11 +839,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell {
             .foregroundColor: accent,
             .underlineStyle: NSUnderlineStyle.single.rawValue
         ]
-        if currentRenderKey != text.key {
-            currentRenderKey = text.key
-            textView.selectedTextRange = nil
-            textView.attributedText = text.attr
-        }
+        revealDriver.apply(text: text, isStreamingTrailing: isStreamingTrailing)
     }
 }
 
@@ -704,24 +926,48 @@ private struct ChatRowHostedView: View {
                     onDelete: { onDeleteTurn(turn) }
                 )
 
-            case .streamingAssistantTurn(let turn, let statusText, let thinkingStartTime):
-                ActiveStreamingAssistantView(
-                    turn: turn,
-                    theme: theme,
-                    availableWidth: rowAvailableWidth,
-                    innerContentWidth: innerAssistantWidth,
-                    statusText: statusText,
-                    thinkingStartTime: thinkingStartTime,
-                    foldState: foldState,
-                    onToggleProcess: { onToggleProcess(turn.id) },
-                    onDismissLivePreview: { onDismissLivePreview(turn.id) },
-                    onToggleShowAllTools: { onToggleShowAllTools(turn.id) },
-                    onToggleToolCall: { idx in onToggleToolCall(turn.id, idx) },
-                    onToggleReasoning: { rid in onToggleReasoning(turn.id, rid) },
-                    onInspectLiveToolCall: { idx in onInspectLiveToolCall(turn.id, idx) },
-                    onInspectLiveReasoning: { rid in onInspectLiveReasoning(turn.id, rid) },
-                    streamingState: streamingState
-                )
+            case .streamingProcess(let turn, let statusText, let thinkingStartTime, let hasBodyText, let liveReasoning, let isStreamingReasoning, let liveReasoningStartTime, _):
+                let trimmedR = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasProcess = !turn.toolCalls.isEmpty || !trimmedR.isEmpty
+                if !hasBodyText && !hasProcess {
+                    ThinkingStatusView(
+                        statusText: statusText,
+                        startDate: thinkingStartTime ?? turn.createdAt,
+                        theme: theme,
+                        width: innerAssistantWidth,
+                        isPaused: false
+                    )
+                    .frame(width: rowAvailableWidth, alignment: .center)
+                } else {
+                    AssistantProcessFoldView(
+                        toolCalls: turn.toolCalls,
+                        reasoningText: liveReasoning,
+                        steps: turn.steps,
+                        isStreamingReasoning: isStreamingReasoning,
+                        liveReasoningStartDate: liveReasoningStartTime,
+                        isLiveGenerating: true,
+                        liveStatusText: statusText,
+                        hasBodyText: hasBodyText,
+                        totalDurationSeconds: nil,
+                        startDate: thinkingStartTime ?? turn.createdAt,
+                        theme: theme,
+                        width: innerAssistantWidth,
+                        isExpanded: foldState.isProcessExpanded,
+                        isLivePreviewDismissed: foldState.isLivePreviewDismissed,
+                        isShowingAllCalls: foldState.isShowingAllToolCalls,
+                        expandedCallIndices: foldState.expandedToolCallIndices,
+                        expandedReasoningIds: foldState.expandedReasoningIds,
+                        onToggleExpanded: { onToggleProcess(turn.id) },
+                        onDismissLivePreview: { onDismissLivePreview(turn.id) },
+                        onToggleShowAll: { onToggleShowAllTools(turn.id) },
+                        onToggleCall: { idx in onToggleToolCall(turn.id, idx) },
+                        onToggleReasoning: { rid in onToggleReasoning(turn.id, rid) },
+                        onInspectToolCall: { idx in onInspectLiveToolCall(turn.id, idx) },
+                        onInspectReasoning: { rid in onInspectLiveReasoning(turn.id, rid) }
+                    )
+                    .equatable()
+                    .frame(width: rowAvailableWidth, alignment: .center)
+                }
 
             case .editingAssistantTurn(let turn):
                 TurnEditEditorView(
@@ -759,13 +1005,13 @@ private struct ChatRowHostedView: View {
                 .equatable()
                 .frame(width: rowAvailableWidth, alignment: .center)
 
-            case .assistantCode(_, _, let language, let code, _, _):
+            case .assistantCode(_, _, let language, let code, _, _, let isStreaming):
                 CodeBlockCard(
                     language: language,
                     code: code,
                     theme: theme,
                     cardWidth: innerAssistantWidth,
-                    isStreaming: false
+                    isStreaming: isStreaming
                 )
                 .frame(width: rowAvailableWidth, alignment: .center)
 
