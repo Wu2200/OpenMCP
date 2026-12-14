@@ -8,6 +8,7 @@ final class StreamingTurnState: ObservableObject {
     @Published var displayedText: String = ""
     @Published var displayedReasoning: String = ""
     @Published var isStreamingReasoning: Bool = false
+    @Published private(set) var activeReasoningStartTime: Date? = nil
 
     var isScrollInteracting: Bool { false }
 
@@ -17,9 +18,16 @@ final class StreamingTurnState: ObservableObject {
     private var lastCommittedReasoningUTF8Count: Int = 0
     private var isStreamComplete: Bool = false
     private var isUserScrolling: Bool = false
+    private var reasoningEndTime: Date? = nil
     private var flushTimer: Timer? = nil
 
     private static let chunkFlushInterval: TimeInterval = 0.05
+
+    var currentStepReasoningDuration: TimeInterval? {
+        guard let start = activeReasoningStartTime else { return nil }
+        let end = reasoningEndTime ?? Date()
+        return max(0.1, end.timeIntervalSince(start))
+    }
 
     func begin(messageId: String) {
         stopFlushTimer()
@@ -28,6 +36,7 @@ final class StreamingTurnState: ObservableObject {
         lastCommittedTextUTF8Count = 0
         lastCommittedReasoningUTF8Count = 0
         isStreamComplete = false
+        reasoningEndTime = nil
 
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -36,6 +45,7 @@ final class StreamingTurnState: ObservableObject {
             displayedText = ""
             displayedReasoning = ""
             isStreamingReasoning = false
+            activeReasoningStartTime = nil
         }
     }
 
@@ -52,6 +62,9 @@ final class StreamingTurnState: ObservableObject {
     }
 
     func pushPartialText(_ newText: String) {
+        if activeReasoningStartTime != nil && reasoningEndTime == nil && !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasoningEndTime = Date()
+        }
         guard targetText.utf8.count != newText.utf8.count || targetText != newText else { return }
         targetText = newText
         guard !isUserScrolling else { return }
@@ -67,6 +80,13 @@ final class StreamingTurnState: ObservableObject {
     }
 
     func pushPartialReasoning(_ newReasoning: String) {
+        if activeReasoningStartTime == nil && !newReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                activeReasoningStartTime = Date()
+            }
+        }
         guard targetReasoning.utf8.count != newReasoning.utf8.count || targetReasoning != newReasoning else { return }
         targetReasoning = newReasoning
         guard !isUserScrolling else { return }
@@ -143,6 +163,9 @@ final class StreamingTurnState: ObservableObject {
 
     func finishImmediate(with finalText: String, finalReasoning: String? = nil) {
         stopFlushTimer()
+        if activeReasoningStartTime != nil && reasoningEndTime == nil {
+            reasoningEndTime = Date()
+        }
         targetText = finalText
         lastCommittedTextUTF8Count = finalText.utf8.count
         if let finalReasoning = finalReasoning {
@@ -161,6 +184,7 @@ final class StreamingTurnState: ObservableObject {
         lastCommittedReasoningUTF8Count = 0
         isStreamComplete = false
         isUserScrolling = false
+        reasoningEndTime = nil
 
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -169,6 +193,7 @@ final class StreamingTurnState: ObservableObject {
             displayedText = ""
             displayedReasoning = ""
             isStreamingReasoning = false
+            activeReasoningStartTime = nil
         }
     }
 }
@@ -598,6 +623,9 @@ class AgentCoordinator: ObservableObject {
 
                 conversation.messages[msgIndex].content = finalText
                 conversation.messages[msgIndex].reasoningContent = reasoning
+                if let r = reasoning, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    conversation.messages[msgIndex].reasoningDuration = streamingState.currentStepReasoningDuration
+                }
                 DataStorage.shared.updateConversation(conversation, persistImmediately: false)
 
                 if let calls = toolCalls, !calls.isEmpty {
@@ -823,6 +851,9 @@ class AgentCoordinator: ObservableObject {
                             streamingState.finishImmediate(with: recText, finalReasoning: combinedReasoning)
                             conversation.messages[msgIndex].content = recText
                             conversation.messages[msgIndex].reasoningContent = combinedReasoning
+                            if let recR = recovered.reasoning, !recR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                conversation.messages[msgIndex].reasoningDuration = streamingState.currentStepReasoningDuration
+                            }
                         }
                     }
                     if msgIndex < conversation.messages.count {
