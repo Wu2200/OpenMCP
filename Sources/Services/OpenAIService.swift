@@ -253,6 +253,8 @@ class OpenAIService {
 
         var accumulatedContent = ""
         var accumulatedReasoning = ""
+        var pendingTagBuffer = ""
+        var insideThinkTag: String? = nil
         struct PartialToolCall {
             var id: String = ""
             var name: String = ""
@@ -273,6 +275,66 @@ class OpenAIService {
         var lastFlushedLength = 0
         var lastFlushedReasoningLength = 0
         var lineBuffer = Data()
+
+        func splitThinkTags(_ incoming: String, flushIncomplete: Bool) -> (content: String, reasoning: String) {
+            pendingTagBuffer += incoming
+            var outContent = ""
+            var outReasoning = ""
+
+            let openTags = ["<think>", "<thought>"]
+            let closeTags = ["</think>", "</thought>"]
+
+            while !pendingTagBuffer.isEmpty {
+                if let activeClose = insideThinkTag {
+                    if let range = pendingTagBuffer.range(of: activeClose) {
+                        outReasoning += String(pendingTagBuffer[..<range.lowerBound])
+                        pendingTagBuffer.removeSubrange(..<range.upperBound)
+                        insideThinkTag = nil
+                        continue
+                    }
+                    if !flushIncomplete, let lastAngle = pendingTagBuffer.lastIndex(of: "<") {
+                        let tail = String(pendingTagBuffer[lastAngle...])
+                        if activeClose.hasPrefix(tail) {
+                            outReasoning += String(pendingTagBuffer[..<lastAngle])
+                            pendingTagBuffer = tail
+                            break
+                        }
+                    }
+                    outReasoning += pendingTagBuffer
+                    pendingTagBuffer = ""
+                    break
+                } else {
+                    var earliestRange: Range<String.Index>? = nil
+                    var matchedClose: String? = nil
+                    for (idx, openTag) in openTags.enumerated() {
+                        if let r = pendingTagBuffer.range(of: openTag) {
+                            if earliestRange == nil || r.lowerBound < earliestRange!.lowerBound {
+                                earliestRange = r
+                                matchedClose = closeTags[idx]
+                            }
+                        }
+                    }
+                    if let r = earliestRange, let closeTag = matchedClose {
+                        outContent += String(pendingTagBuffer[..<r.lowerBound])
+                        pendingTagBuffer.removeSubrange(..<r.upperBound)
+                        insideThinkTag = closeTag
+                        continue
+                    }
+                    if !flushIncomplete, let lastAngle = pendingTagBuffer.lastIndex(of: "<") {
+                        let tail = String(pendingTagBuffer[lastAngle...])
+                        if openTags.contains(where: { $0.hasPrefix(tail) }) {
+                            outContent += String(pendingTagBuffer[..<lastAngle])
+                            pendingTagBuffer = tail
+                            break
+                        }
+                    }
+                    outContent += pendingTagBuffer
+                    pendingTagBuffer = ""
+                    break
+                }
+            }
+            return (outContent, outReasoning)
+        }
 
         func processLine(_ rawLine: String) async throws -> Bool {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -341,14 +403,11 @@ class OpenAIService {
                     lastFinishReason = stopReason
                 }
                 if let delta = firstChoice["delta"] as? [String: Any] {
-                    if let c = delta["content"] as? String, !c.isEmpty {
+                    let extracted = extractTextAndReasoning(from: delta)
+                    if let c = extracted.content, !c.isEmpty {
                         contentPiece = c
                     }
-                    if let r = delta["reasoning_content"] as? String, !r.isEmpty {
-                        reasoningPiece = r
-                    } else if let r = delta["reasoning"] as? String, !r.isEmpty {
-                        reasoningPiece = r
-                    } else if let r = delta["thinking"] as? String, !r.isEmpty {
+                    if let r = extracted.reasoning, !r.isEmpty {
                         reasoningPiece = r
                     }
 
@@ -379,18 +438,24 @@ class OpenAIService {
                         }
                     }
                 } else if let messageObj = firstChoice["message"] as? [String: Any] {
-                    if let r = (messageObj["reasoning_content"] as? String)
-                        ?? (messageObj["reasoning"] as? String)
-                        ?? (messageObj["thinking"] as? String),
-                       !r.isEmpty {
+                    let extracted = extractTextAndReasoning(from: messageObj)
+                    if let r = extracted.reasoning, !r.isEmpty {
                         accumulatedReasoning = r
                         lastFlushedReasoningLength = accumulatedReasoning.count
                         await onReasoningUpdate?(accumulatedReasoning)
                     }
-                    if let fullText = messageObj["content"] as? String, !fullText.isEmpty {
-                        accumulatedContent = fullText
-                        lastFlushedLength = accumulatedContent.count
-                        await onPartialUpdate?(accumulatedContent)
+                    if let fullText = extracted.content, !fullText.isEmpty {
+                        let split = splitContentAndThinkTags(fullText)
+                        if !split.reasoning.isEmpty {
+                            accumulatedReasoning = split.reasoning
+                            lastFlushedReasoningLength = accumulatedReasoning.count
+                            await onReasoningUpdate?(accumulatedReasoning)
+                        }
+                        if !split.content.isEmpty {
+                            accumulatedContent = split.content
+                            lastFlushedLength = accumulatedContent.count
+                            await onPartialUpdate?(accumulatedContent)
+                        }
                     }
                     if let rawCalls = messageObj["tool_calls"] as? [[String: Any]] {
                         for (idx, tc) in rawCalls.enumerated() {
@@ -516,6 +581,14 @@ class OpenAIService {
                 }
             }
 
+            if let piece = contentPiece, !piece.isEmpty {
+                let split = splitThinkTags(piece, flushIncomplete: false)
+                if !split.reasoning.isEmpty {
+                    reasoningPiece = (reasoningPiece ?? "") + split.reasoning
+                }
+                contentPiece = split.content.isEmpty ? nil : split.content
+            }
+
             if let rPiece = reasoningPiece, !rPiece.isEmpty {
                 let wasEmpty = (lastFlushedReasoningLength == 0)
                 accumulatedReasoning += rPiece
@@ -614,6 +687,14 @@ class OpenAIService {
                 }
                 return parsed
             }
+        }
+
+        let remainingTags = splitThinkTags("", flushIncomplete: true)
+        if !remainingTags.reasoning.isEmpty {
+            accumulatedReasoning += remainingTags.reasoning
+        }
+        if !remainingTags.content.isEmpty {
+            accumulatedContent += remainingTags.content
         }
 
         if !accumulatedReasoning.isEmpty && lastFlushedReasoningLength != accumulatedReasoning.count {
@@ -1325,6 +1406,80 @@ class OpenAIService {
         return openAIMessages
     }
 
+    private func extractTextAndReasoning(from obj: [String: Any]) -> (content: String?, reasoning: String?) {
+        var contentParts: [String] = []
+        var reasoningParts: [String] = []
+
+        if let str = obj["content"] as? String, !str.isEmpty {
+            contentParts.append(str)
+        } else if let arr = obj["content"] as? [[String: Any]] {
+            for part in arr {
+                let partType = (part["type"] as? String ?? "").lowercased()
+                let isThought = (part["thought"] as? Bool) == true
+                if isThought || partType == "thinking" || partType == "thought" || partType == "reasoning" {
+                    if let r = (part["thinking"] as? String) ?? (part["thought"] as? String) ?? (part["text"] as? String), !r.isEmpty {
+                        reasoningParts.append(r)
+                    }
+                } else if let t = (part["text"] as? String) ?? (part["content"] as? String), !t.isEmpty {
+                    contentParts.append(t)
+                }
+            }
+        }
+
+        for key in ["reasoning_content", "reasoning", "thinking", "thought", "reasoning_text", "reasoning_summary"] {
+            if let r = obj[key] as? String, !r.isEmpty {
+                reasoningParts.append(r)
+                break
+            }
+        }
+
+        if let details = obj["reasoning_details"] as? [[String: Any]] {
+            for item in details {
+                if let t = (item["text"] as? String) ?? (item["summary"] as? String) ?? (item["content"] as? String), !t.isEmpty {
+                    reasoningParts.append(t)
+                }
+            }
+        }
+
+        if let extra = obj["extra_content"] as? [String: Any],
+           let google = extra["google"] as? [String: Any],
+           let thought = google["thought"] as? String,
+           !thought.isEmpty {
+            reasoningParts.append(thought)
+        }
+
+        let joinedContent = contentParts.joined()
+        let joinedReasoning = reasoningParts.joined()
+        return (
+            joinedContent.isEmpty ? nil : joinedContent,
+            joinedReasoning.isEmpty ? nil : joinedReasoning
+        )
+    }
+
+    private func splitContentAndThinkTags(_ raw: String) -> (content: String, reasoning: String) {
+        var working = raw
+        var extractedReasoning: [String] = []
+        let pairs = [("<think>", "</think>"), ("<thought>", "</thought>")]
+        for (openTag, closeTag) in pairs {
+            while let openRange = working.range(of: openTag) {
+                if let closeRange = working.range(of: closeTag, range: openRange.upperBound..<working.endIndex) {
+                    let inner = String(working[openRange.upperBound..<closeRange.lowerBound])
+                    if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        extractedReasoning.append(inner)
+                    }
+                    working.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
+                } else {
+                    let inner = String(working[openRange.upperBound...])
+                    if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        extractedReasoning.append(inner)
+                    }
+                    working.removeSubrange(openRange.lowerBound..<working.endIndex)
+                }
+            }
+        }
+        return (working, extractedReasoning.joined(separator: "\n\n"))
+    }
+
     private func parseNonStreamingJSON(_ json: [String: Any]) throws -> (content: String?, reasoning: String?, toolCalls: [ToolCallItem]?) {
         if let errObj = json["error"] as? [String: Any],
            let msg = errObj["message"] as? String {
@@ -1334,10 +1489,20 @@ class OpenAIService {
         if let choices = json["choices"] as? [[String: Any]],
            let firstChoice = choices.first,
            let choiceMsg = firstChoice["message"] as? [String: Any] {
-            let content = choiceMsg["content"] as? String
-            let reasoning = (choiceMsg["reasoning_content"] as? String)
-                ?? (choiceMsg["reasoning"] as? String)
-                ?? (choiceMsg["thinking"] as? String)
+            let extracted = extractTextAndReasoning(from: choiceMsg)
+            var content = extracted.content
+            var reasoningPieces: [String] = []
+            if let r = extracted.reasoning, !r.isEmpty {
+                reasoningPieces.append(r)
+            }
+            if let c = content, !c.isEmpty {
+                let split = splitContentAndThinkTags(c)
+                if !split.reasoning.isEmpty {
+                    reasoningPieces.append(split.reasoning)
+                }
+                content = split.content.isEmpty ? nil : split.content
+            }
+            let reasoning = reasoningPieces.isEmpty ? nil : reasoningPieces.joined(separator: "\n\n")
             var parsedToolCalls: [ToolCallItem]? = nil
 
             if let rawCalls = choiceMsg["tool_calls"] as? [[String: Any]] {
