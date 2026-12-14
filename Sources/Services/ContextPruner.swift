@@ -344,6 +344,7 @@ enum ContextPruner {
                 hasher.combine(att.id)
                 hasher.combine(att.kind)
                 hasher.combine(att.fileName)
+                hasher.combine(att.workspacePath)
                 hasher.combine(att.textContent?.utf8.count ?? 0)
                 hasher.combine(att.textContent)
                 hasher.combine(att.imageDataBase64?.isEmpty == false)
@@ -378,7 +379,12 @@ enum ContextPruner {
                         : combinedText + "\n\n" + text
                 }
             case .file:
-                if let text = attachment.textContent, !text.isEmpty {
+                if let wp = attachment.workspacePath, !wp.isEmpty {
+                    let block = "[本地工作区文件: \(wp) | \(attachment.metadataSummary)]\n提示：该文件已保存在本地工作区，请使用 workspace_read_file 按需读取，并使用 workspace_edit_file / workspace_write_file 直接原地修改，无需在回复中重复发送完整脚本。"
+                    combinedText = combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? block
+                        : combinedText + "\n\n" + block
+                } else if let text = attachment.textContent, !text.isEmpty {
                     let block = "--- 文件: \(attachment.fileName) ---\n\(text)\n--- 文件结束 ---"
                     combinedText = combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? block
