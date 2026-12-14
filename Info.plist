@@ -47,6 +47,10 @@
 	<string>需要访问相册以选择并上传图片到对话中</string>
 	<key>NSCameraUsageDescription</key>
 	<string>需要使用相机以拍照并上传图片到对话中</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
