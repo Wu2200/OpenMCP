@@ -140,145 +140,60 @@ struct AssistantProcessFoldView: View, Equatable {
         return isStreamingReasoning ? "深度思考中" : "已深度思考"
     }
 
+    private var canExpand: Bool {
+        hasTools
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button(action: onToggleExpanded) {
-                HStack(spacing: 6) {
-                    if anyExecuting {
-                        ProgressView()
-                            .scaleEffect(0.62)
-                            .tint(theme.accent)
-                            .frame(width: 14, height: 14)
-                    } else {
-                        Image(systemName: statusIconName)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(statusColor)
-                            .frame(width: 14, height: 14)
-                    }
-
-                    Text(headlineText)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor((anyExecuting || isStreamingReasoning) ? theme.primaryText : theme.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if isStreamingReasoning && !anyExecuting {
-                        ReasoningElapsedBadge(startDate: startDate, theme: theme)
-                    }
-
-                    if !isExpanded && !hasTools && hasReasoning {
-                        let preview = reasoningPreviewLine
-                        if !preview.isEmpty {
-                            Text(preview)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(theme.mutedText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                    }
-
-                    if hasTools {
-                        Text("\(completedCount)/\(toolCalls.count)")
-                            .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
-                            .foregroundColor(hasError ? .orange : theme.mutedText)
-                            .fixedSize()
-                    }
-
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(theme.mutedText)
-
-                    Spacer(minLength: 0)
+            if canExpand {
+                Button(action: onToggleExpanded) {
+                    headerRow
                 }
-                .frame(minHeight: 24)
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+            } else {
+                headerRow
             }
-            .buttonStyle(.plain)
 
-            if isExpanded {
+            if canExpand && isExpanded {
                 HStack(alignment: .top, spacing: 10) {
                     Rectangle()
                         .fill(theme.border.opacity(0.85))
                         .frame(width: 1.5)
                         .padding(.leading, 6)
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        if hasReasoning {
-                            let displayReasoning = reasoningText.count > 12000
-                                ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
-                                : reasoningText
-                            let maxWindowHeight = min(195, max(110, UIScreen.main.bounds.height * 0.24))
-                            let attr = MarkdownRenderCache.shared.nsPlainText(
-                                displayReasoning,
-                                fontSize: 12.5,
-                                weight: .regular,
-                                lineSpacing: 3,
-                                color: UIColor(theme.secondaryText)
-                            )
-                            let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
+                    let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, toolCalls.count - 4)
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                if hasTools {
-                                    Text("深度思考")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(theme.mutedText)
-                                }
+                    VStack(alignment: .leading, spacing: 4) {
+                        if isShowingAllCalls && toolCalls.count > 4 {
+                            Button(action: onToggleShowAll) {
+                                Label("收起至最近 4 次工具调用", systemImage: "arrow.down")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
 
-                                ScrollView(.vertical, showsIndicators: true) {
-                                    SelectableRichTextView(
-                                        attributedText: attr,
-                                        renderKey: renderKey,
-                                        accentColor: theme.accent,
-                                        wrapsLines: true
-                                    )
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .frame(height: maxWindowHeight)
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(firstDisplayedIndex..<toolCalls.count, id: \.self) { index in
+                                ToolCallCardView(
+                                    toolCall: toolCalls[index],
+                                    theme: theme,
+                                    stepNumber: index + 1,
+                                    isExpanded: expandedCallIndices.contains(index),
+                                    onToggleExpanded: { onToggleCall(index) }
+                                )
                             }
                         }
 
-                        if hasTools {
-                            let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, toolCalls.count - 4)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                if hasReasoning {
-                                    Text("工具调用 · \(toolCalls.count) 次")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(theme.mutedText)
-                                }
-
-                                if isShowingAllCalls && toolCalls.count > 4 {
-                                    Button(action: onToggleShowAll) {
-                                        Label("收起至最近 4 次工具调用", systemImage: "arrow.down")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(theme.accent)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    ForEach(firstDisplayedIndex..<toolCalls.count, id: \.self) { index in
-                                        ToolCallCardView(
-                                            toolCall: toolCalls[index],
-                                            theme: theme,
-                                            stepNumber: index + 1,
-                                            isExpanded: expandedCallIndices.contains(index),
-                                            onToggleExpanded: { onToggleCall(index) }
-                                        )
-                                    }
-                                }
-
-                                if !isShowingAllCalls && firstDisplayedIndex > 0 {
-                                    Button(action: onToggleShowAll) {
-                                        Label("显示全部 \(toolCalls.count) 次工具调用", systemImage: "arrow.up")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(theme.accent)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .padding(.top, 2)
-                                }
+                        if !isShowingAllCalls && firstDisplayedIndex > 0 {
+                            Button(action: onToggleShowAll) {
+                                Label("显示全部 \(toolCalls.count) 次工具调用", systemImage: "arrow.up")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
                             }
+                            .buttonStyle(.plain)
+                            .padding(.top, 2)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -293,6 +208,60 @@ struct AssistantProcessFoldView: View, Equatable {
         .transaction { transaction in
             transaction.animation = nil
         }
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 6) {
+            if anyExecuting {
+                ProgressView()
+                    .scaleEffect(0.62)
+                    .tint(theme.accent)
+                    .frame(width: 14, height: 14)
+            } else {
+                Image(systemName: statusIconName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(statusColor)
+                    .frame(width: 14, height: 14)
+            }
+
+            Text(headlineText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor((anyExecuting || isStreamingReasoning) ? theme.primaryText : theme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if isStreamingReasoning && !anyExecuting {
+                ReasoningElapsedBadge(startDate: startDate, theme: theme)
+            }
+
+            if !canExpand && hasReasoning {
+                let preview = reasoningPreviewLine
+                if !preview.isEmpty {
+                    Text(preview)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.mutedText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            if hasTools {
+                Text("\(completedCount)/\(toolCalls.count)")
+                    .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                    .foregroundColor(hasError ? .orange : theme.mutedText)
+                    .fixedSize()
+            }
+
+            if canExpand {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(theme.mutedText)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .frame(height: 26)
+        .contentShape(Rectangle())
     }
 }
 
