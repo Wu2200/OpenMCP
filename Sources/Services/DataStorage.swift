@@ -306,7 +306,9 @@ class DataStorage: ObservableObject {
 
     func deleteConversation(id: String) {
         conversations.removeAll { $0.id == id }
-        ContextTokenStore.shared.remove(id)
+        Task { @MainActor in
+            ContextTokenStore.shared.remove(id)
+        }
         if conversations.isEmpty {
             conversations.append(
                 Conversation(
@@ -332,7 +334,9 @@ class DataStorage: ObservableObject {
     func clearConversationMessages(id: String) {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[idx].messages.removeAll()
-        ContextTokenStore.shared.remove(id)
+        Task { @MainActor in
+            ContextTokenStore.shared.remove(id)
+        }
         conversations[idx].updatedAt = Date()
         saveConversations()
     }
