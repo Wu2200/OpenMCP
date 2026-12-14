@@ -12,16 +12,20 @@ struct TurnFoldState: Equatable {
     }
 }
 
-private struct ReasoningElapsedBadge: View {
+private struct LiveTurnElapsedBadge: View {
     let startDate: Date
     let theme: AppThemePalette
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.15)) { context in
+        TimelineView(.periodic(from: .now, by: 0.1)) { context in
             let elapsed = max(0, context.date.timeIntervalSince(startDate))
-            Text(ThinkingStatusView.formatElapsed(elapsed))
-                .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
-                .foregroundColor(theme.secondaryText)
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.system(size: 10.5, weight: .regular))
+                Text(ThinkingStatusView.formatElapsed(elapsed))
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+            }
+            .foregroundColor(theme.mutedText)
         }
     }
 }
@@ -30,6 +34,8 @@ struct AssistantProcessFoldView: View, Equatable {
     let toolCalls: [ToolCallItem]
     let reasoningText: String
     let isStreamingReasoning: Bool
+    var isLiveGenerating: Bool = false
+    var totalDurationSeconds: TimeInterval? = nil
     let startDate: Date
     let theme: AppThemePalette
     let width: CGFloat
@@ -44,6 +50,8 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.toolCalls == rhs.toolCalls &&
         lhs.reasoningText == rhs.reasoningText &&
         lhs.isStreamingReasoning == rhs.isStreamingReasoning &&
+        lhs.isLiveGenerating == rhs.isLiveGenerating &&
+        lhs.totalDurationSeconds == rhs.totalDurationSeconds &&
         lhs.startDate == rhs.startDate &&
         lhs.theme == rhs.theme &&
         lhs.width == rhs.width &&
@@ -87,8 +95,10 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var statusIconName: String {
         if hasError { return "exclamationmark.triangle.fill" }
-        if hasTools && !hasReasoning { return "wrench.and.screwdriver" }
-        if hasReasoning && !hasTools { return "brain.head.profile" }
+        if anyExecuting { return "wrench.and.screwdriver.fill" }
+        if isStreamingReasoning { return "sparkles" }
+        if hasTools { return "wrench.and.screwdriver" }
+        if hasReasoning { return "brain.head.profile" }
         return "sparkles"
     }
 
@@ -137,17 +147,28 @@ struct AssistantProcessFoldView: View, Equatable {
             }
             return "已调用 \(toolCalls.count) 次工具 · \(cleanName)"
         }
+        if isLiveGenerating && !hasTools && !hasReasoning {
+            return "回复中"
+        }
         return isStreamingReasoning ? "深度思考中" : "已深度思考"
+    }
+
+    private var hasExpandableContent: Bool {
+        hasTools || hasReasoning
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button(action: onToggleExpanded) {
+            if hasExpandableContent {
+                Button(action: onToggleExpanded) {
+                    headerRow
+                }
+                .buttonStyle(.plain)
+            } else {
                 headerRow
             }
-            .buttonStyle(.plain)
 
-            if isExpanded {
+            if hasExpandableContent && isExpanded {
                 HStack(alignment: .top, spacing: 10) {
                     Rectangle()
                         .fill(theme.border.opacity(0.85))
@@ -248,53 +269,65 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var headerRow: some View {
         HStack(spacing: 6) {
-            if anyExecuting {
-                ProgressView()
-                    .scaleEffect(0.62)
-                    .tint(theme.accent)
-                    .frame(width: 14, height: 14)
-            } else {
+            if hasExpandableContent || isLiveGenerating {
                 Image(systemName: statusIconName)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(statusColor)
                     .frame(width: 14, height: 14)
-            }
 
-            Text(headlineText)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor((anyExecuting || isStreamingReasoning) ? theme.primaryText : theme.secondaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                Text(headlineText)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor((anyExecuting || isStreamingReasoning) ? theme.primaryText : theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-            if isStreamingReasoning && !anyExecuting {
-                ReasoningElapsedBadge(startDate: startDate, theme: theme)
-            }
+                if !isExpanded && !hasTools && hasReasoning {
+                    let preview = reasoningPreviewLine
+                    if !preview.isEmpty {
+                        Text(preview)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.mutedText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
 
-            if !isExpanded && !hasTools && hasReasoning {
-                let preview = reasoningPreviewLine
-                if !preview.isEmpty {
-                    Text(preview)
-                        .font(.system(size: 11.5))
+                if hasTools {
+                    Text("\(completedCount)/\(toolCalls.count)")
+                        .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundColor(hasError ? .orange : theme.mutedText)
+                        .fixedSize()
+                        .layoutPriority(1)
+                }
+
+                if hasExpandableContent {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(theme.mutedText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        .fixedSize()
+                        .layoutPriority(1)
                 }
             }
 
-            if hasTools {
-                Text("\(completedCount)/\(toolCalls.count)")
-                    .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundColor(hasError ? .orange : theme.mutedText)
+            Spacer(minLength: 8)
+
+            if isLiveGenerating {
+                LiveTurnElapsedBadge(startDate: startDate, theme: theme)
                     .fixedSize()
-            }
-
-            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                .font(.system(size: 9.5, weight: .semibold))
+                    .layoutPriority(2)
+            } else if let duration = totalDurationSeconds {
+                HStack(spacing: 3) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 10.5, weight: .regular))
+                    Text(ThinkingStatusView.formatElapsed(duration))
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+                }
                 .foregroundColor(theme.mutedText)
-
-            Spacer(minLength: 0)
+                .fixedSize()
+                .layoutPriority(2)
+            }
         }
-        .frame(height: 26)
+        .frame(height: hasExpandableContent || isLiveGenerating ? 26 : 20)
         .contentShape(Rectangle())
     }
 }
