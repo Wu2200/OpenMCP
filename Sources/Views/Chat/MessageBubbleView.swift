@@ -197,7 +197,7 @@ struct ActiveStreamingAssistantView: View {
         return parts.joined(separator: "\n\n")
     }
 
-    private func liveSteps(activeId: String?, liveReasoning: String) -> [AssistantTurnStep] {
+    private func liveSteps(activeId: String?, liveReasoning: String, liveReasoningDuration: TimeInterval?) -> [AssistantTurnStep] {
         let liveTrimmed = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         if turn.steps.isEmpty {
             if liveTrimmed.isEmpty && turn.toolCalls.isEmpty {
@@ -208,6 +208,7 @@ struct ActiveStreamingAssistantView: View {
                     id: activeId ?? turn.id,
                     content: "",
                     reasoningContent: liveReasoning,
+                    reasoningDurationSeconds: liveReasoningDuration,
                     toolCalls: turn.toolCalls
                 )
             ]
@@ -220,6 +221,9 @@ struct ActiveStreamingAssistantView: View {
                 if !liveTrimmed.isEmpty {
                     updated.reasoningContent = liveReasoning
                 }
+                if let dur = liveReasoningDuration {
+                    updated.reasoningDurationSeconds = dur
+                }
                 return updated
             }
             return step
@@ -230,6 +234,7 @@ struct ActiveStreamingAssistantView: View {
                     id: activeId ?? "live_\(turn.steps.count)",
                     content: "",
                     reasoningContent: liveReasoning,
+                    reasoningDurationSeconds: liveReasoningDuration,
                     toolCalls: []
                 )
             )
@@ -241,7 +246,11 @@ struct ActiveStreamingAssistantView: View {
         let activeId = streamingState.activeMessageId
         let currentText = mergedContent(activeId: activeId, liveText: streamingState.displayedText)
         let currentReasoning = mergedReasoning(activeId: activeId, liveReasoning: streamingState.displayedReasoning)
-        let currentSteps = liveSteps(activeId: activeId, liveReasoning: streamingState.displayedReasoning)
+        let currentSteps = liveSteps(
+            activeId: activeId,
+            liveReasoning: streamingState.displayedReasoning,
+            liveReasoningDuration: streamingState.currentStepReasoningDuration
+        )
         let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedReasoning = currentReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasProcess = !turn.toolCalls.isEmpty || !trimmedReasoning.isEmpty
@@ -266,6 +275,7 @@ struct ActiveStreamingAssistantView: View {
                     reasoningText: currentReasoning,
                     steps: currentSteps,
                     isStreamingReasoning: isCurrentlyStreamingReasoning,
+                    liveReasoningStartDate: isCurrentlyStreamingReasoning ? streamingState.activeReasoningStartTime : nil,
                     isLiveGenerating: true,
                     liveStatusText: statusText,
                     hasBodyText: !trimmedText.isEmpty,
@@ -296,11 +306,13 @@ struct ActiveStreamingAssistantView: View {
                         isStreaming: true
                     )
                     .frame(width: innerContentWidth, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 4)
             .frame(width: availableWidth, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
