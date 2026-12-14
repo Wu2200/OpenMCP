@@ -395,22 +395,16 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, let reasoningContent, _):
-            if !foldState.isProcessExpanded {
-                return 34
+        case .assistantProcess(_, let toolCalls, _, _):
+            if toolCalls.isEmpty || !foldState.isProcessExpanded {
+                return 32
             }
-            var total: CGFloat = 38
-            if !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                total += 195
+            let displayedCount = foldState.isShowingAllToolCalls ? toolCalls.count : min(4, toolCalls.count)
+            var total: CGFloat = 38 + CGFloat(displayedCount) * 32
+            if toolCalls.count > 4 {
+                total += 22
             }
-            if !toolCalls.isEmpty {
-                let displayedCount = foldState.isShowingAllToolCalls ? toolCalls.count : min(4, toolCalls.count)
-                total += 22 + CGFloat(displayedCount) * 32
-                if toolCalls.count > 4 {
-                    total += 22
-                }
-                total += CGFloat(foldState.expandedToolCallIndices.count) * 115
-            }
+            total += CGFloat(foldState.expandedToolCallIndices.count) * 115
             return total
 
         case .assistantProse(_, _, let text, let topInset, let bottomInset):
@@ -437,7 +431,7 @@ private final class ChatRowHeightCache {
             return 5 + topInset + bottomInset
 
         case .assistantActions:
-            return 32
+            return 42
         }
     }
 }
@@ -744,6 +738,8 @@ private struct ChatRowHostedView: View {
                     copyText: MessageBubbleView.editableRawText(for: turn),
                     theme: theme,
                     isGenerating: isGeneratingGlobal,
+                    showDurationDivider: true,
+                    durationSeconds: turn.totalDurationSeconds,
                     onRetry: { onRetryTurn(turn) },
                     onEdit: { onEditBegin(turn) },
                     onDelete: { onDeleteTurn(turn) }
@@ -1347,7 +1343,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .assistantDivider(let id, _, let topInset, let bottomInset):
             return "\(id)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantActions(let turn, _):
-            return MessageBubbleView.editableRawText(for: turn).isEmpty ? "0" : "1"
+            let hasCopy = MessageBubbleView.editableRawText(for: turn).isEmpty ? 0 : 1
+            let dur = turn.totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
+            return "\(hasCopy)|\(dur)"
         case .generatingStatus, .errorBanner:
             return "0"
         }
@@ -1364,7 +1362,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
              .assistantDivider(_, _, let top, let bottom):
             return (top, bottom)
         case .assistantActions:
-            return (2, 6)
+            return (4, 5)
         case .userTurn, .streamingAssistantTurn, .editingAssistantTurn, .generatingStatus, .errorBanner:
             return (6, 6)
         }
@@ -1899,15 +1897,15 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .assistantDivider(_, _, let topInset, let bottomInset):
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
-            return 32
-        case .assistantProcess(let turnId, _, _, _):
+            return 42
+        case .assistantProcess(let turnId, let toolCalls, _, _):
+            if toolCalls.isEmpty || !foldState(for: turnId).isProcessExpanded {
+                return 32
+            }
             let width = rowAvailableWidth
             let key = stateKey(for: item)
             if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
                 return cached
-            }
-            if !foldState(for: turnId).isProcessExpanded {
-                return UITableView.automaticDimension
             }
             return UITableView.automaticDimension
         case .streamingAssistantTurn:
@@ -2059,7 +2057,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
-            if case .assistantActions = item { return 32 }
+            if case .assistantActions = item { return 42 }
+            if case .assistantProcess(let turnId, let toolCalls, _, _) = item,
+               toolCalls.isEmpty || !foldState(for: turnId).isProcessExpanded {
+                return 32
+            }
             return ChatRowHeightCache.shared.height(
                 conversationId: conversationId,
                 rowId: item.id,
