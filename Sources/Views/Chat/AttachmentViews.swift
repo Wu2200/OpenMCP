@@ -31,7 +31,7 @@ struct ThinkingStatusView: View {
                 .foregroundColor(theme.accent)
                 .frame(width: 15, height: 15)
 
-            Text(statusText.isEmpty ? "思考中" : statusText)
+            Text(statusText.isEmpty ? "等待响应" : statusText)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(theme.primaryText)
 
