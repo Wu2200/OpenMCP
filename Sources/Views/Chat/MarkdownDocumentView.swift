@@ -85,6 +85,16 @@ enum MarkdownDisplaySegment: Identifiable {
         case .divider(let id): return id
         }
     }
+
+    var kindTag: String {
+        switch self {
+        case .prose: return "prose"
+        case .blockquote: return "bq"
+        case .codeBlock: return "code"
+        case .table: return "tbl"
+        case .divider: return "div"
+        }
+    }
 }
 
 @MainActor
@@ -127,6 +137,7 @@ final class MarkdownRenderCache {
     private let attrCache = NSCache<NSString, AttrBox>()
     private let nsAttrCache = NSCache<NSString, NSAttrBox>()
     private let segmentCache = NSCache<NSString, SegmentBox>()
+    private let streamingBlockSegCache = NSCache<NSString, CachedSegmentTextBox>()
 
     private struct StreamingCheckpoint {
         let stablePrefix: String
@@ -173,11 +184,19 @@ final class MarkdownRenderCache {
         }
     }
 
+    final class CachedSegmentTextBox {
+        let cached: CachedNSAttributedText
+        init(cached: CachedNSAttributedText) {
+            self.cached = cached
+        }
+    }
+
     private init() {
         blockCache.countLimit = 240
         attrCache.countLimit = 1500
         nsAttrCache.countLimit = 1500
         segmentCache.countLimit = 240
+        streamingBlockSegCache.countLimit = 600
     }
 
     func blocks(for content: String, isStreaming: Bool = false) -> [MarkdownBlock] {
@@ -274,6 +293,101 @@ final class MarkdownRenderCache {
 
         if content.utf8.count <= 256_000 {
             segmentCache.setObject(SegmentBox(source: content, segments: result), forKey: cacheKey)
+        }
+        return result
+    }
+
+    func streamingSegments(for content: String, theme: AppThemePalette) -> [MarkdownDisplaySegment] {
+        let parsed = blocks(for: content, isStreaming: true)
+        guard !parsed.isEmpty else { return [] }
+
+        var result: [MarkdownDisplaySegment] = []
+        result.reserveCapacity(parsed.count)
+
+        for (idx, block) in parsed.enumerated() {
+            let isLast = (idx == parsed.count - 1)
+            switch block {
+            case .heading(let id, let level, let rawText):
+                let text = isLast ? MarkdownParser.stabilizeStreamingInline(rawText) : rawText
+                let cacheKey = "shdr|\(theme.backgroundHex)|\(theme.accentHex)|\(id)|\(level)|\(text.utf8.count)|\(text.hashValue)" as NSString
+                if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == text {
+                    result.append(.prose(id: id, text: box.cached))
+                } else {
+                    let attr = buildProseAttributedString(from: [.heading(id: id, level: level, text: text)], theme: theme)
+                    let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: text, attr: attr)
+                    if !isLast && text.utf8.count < 24_000 {
+                        streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
+                    }
+                    result.append(.prose(id: id, text: cached))
+                }
+
+            case .paragraph(let id, let rawText):
+                let text = isLast ? MarkdownParser.stabilizeStreamingInline(rawText) : rawText
+                let cacheKey = "spara|\(theme.backgroundHex)|\(theme.accentHex)|\(id)|\(text.utf8.count)|\(text.hashValue)" as NSString
+                if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == text {
+                    result.append(.prose(id: id, text: box.cached))
+                } else {
+                    let attr = buildProseAttributedString(from: [.paragraph(id: id, text: text)], theme: theme)
+                    let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: text, attr: attr)
+                    if !isLast && text.utf8.count < 24_000 {
+                        streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
+                    }
+                    result.append(.prose(id: id, text: cached))
+                }
+
+            case .list(let id, var items):
+                if isLast && !items.isEmpty {
+                    let lastIdx = items.count - 1
+                    items[lastIdx].text = MarkdownParser.stabilizeStreamingInline(items[lastIdx].text)
+                }
+                let joinedSource = items.map { "\($0.indent):\($0.text)" }.joined(separator: "\n")
+                let cacheKey = "slist|\(theme.backgroundHex)|\(theme.accentHex)|\(id)|\(items.count)|\(joinedSource.utf8.count)|\(joinedSource.hashValue)" as NSString
+                if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == joinedSource {
+                    result.append(.prose(id: id, text: box.cached))
+                } else {
+                    let attr = buildProseAttributedString(from: [.list(id: id, items: items)], theme: theme)
+                    let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: joinedSource, attr: attr)
+                    if !isLast && joinedSource.utf8.count < 24_000 {
+                        streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
+                    }
+                    result.append(.prose(id: id, text: cached))
+                }
+
+            case .blockquote(let id, let rawText):
+                let text = isLast ? MarkdownParser.stabilizeStreamingInline(rawText) : rawText
+                let cacheKey = "sbq|\(theme.backgroundHex)|\(theme.accentHex)|\(id)|\(text.utf8.count)|\(text.hashValue)" as NSString
+                if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == text {
+                    result.append(.blockquote(id: id, text: box.cached))
+                } else {
+                    let attr = nsRichInline(
+                        for: text,
+                        fontSize: 14,
+                        baseWeight: .regular,
+                        lineSpacing: 3.5,
+                        paragraphSpacing: 0,
+                        paragraphSpacingBefore: 0,
+                        firstLineHeadIndent: 0,
+                        headIndent: 0,
+                        theme: theme,
+                        isSecondary: true,
+                        alignment: .natural
+                    )
+                    let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: text, attr: attr)
+                    if !isLast && text.utf8.count < 24_000 {
+                        streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
+                    }
+                    result.append(.blockquote(id: id, text: cached))
+                }
+
+            case .codeBlock(let id, let language, let code):
+                result.append(.codeBlock(id: id, language: language, code: code))
+
+            case .table(let id, let headers, let alignments, let rows):
+                result.append(.table(id: id, headers: headers, alignments: alignments, rows: rows))
+
+            case .divider(let id):
+                result.append(.divider(id: id))
+            }
         }
         return result
     }
