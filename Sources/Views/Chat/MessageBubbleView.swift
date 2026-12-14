@@ -586,6 +586,8 @@ struct CodeBlockCard: View {
     @State private var savedToWorkspace: Bool = false
     @State private var showingSaveAlert: Bool = false
     @State private var saveFileName: String = ""
+    @State private var pendingOverwritePath: String? = nil
+    @State private var saveErrorMessage: String? = nil
 
     private let previewLineThreshold = 8
 
@@ -895,15 +897,57 @@ struct CodeBlockCard: View {
             Button("保存") {
                 let target = saveFileName.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !target.isEmpty else { return }
-                if (try? LocalWorkspaceManager.shared.saveFile(relativePath: target, content: code)) != nil {
-                    savedToWorkspace = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                        savedToWorkspace = false
+                do {
+                    let normalized = try LocalWorkspaceManager.shared.normalizeRelativePath(target)
+                    if LocalWorkspaceManager.shared.item(for: normalized) != nil {
+                        pendingOverwritePath = normalized
+                        return
                     }
+                    try LocalWorkspaceManager.shared.saveFile(relativePath: normalized, content: code)
+                    markSavedToWorkspace()
+                } catch {
+                    saveErrorMessage = error.localizedDescription
                 }
             }
         } message: {
             Text("输入保存路径或文件名，后续可直接原地修改")
+        }
+        .alert("确认覆盖已有文件？", isPresented: Binding(
+            get: { pendingOverwritePath != nil },
+            set: { if !$0 { pendingOverwritePath = nil } }
+        )) {
+            Button("取消", role: .cancel) {
+                pendingOverwritePath = nil
+            }
+            Button("覆盖", role: .destructive) {
+                guard let target = pendingOverwritePath else { return }
+                pendingOverwritePath = nil
+                do {
+                    try LocalWorkspaceManager.shared.saveFile(relativePath: target, content: code)
+                    markSavedToWorkspace()
+                } catch {
+                    saveErrorMessage = error.localizedDescription
+                }
+            }
+        } message: {
+            Text("工作区中已存在「\(pendingOverwritePath ?? "")」，是否确认用当前代码块覆盖原文件？")
+        }
+        .alert("保存失败", isPresented: Binding(
+            get: { saveErrorMessage != nil },
+            set: { if !$0 { saveErrorMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {
+                saveErrorMessage = nil
+            }
+        } message: {
+            Text(saveErrorMessage ?? "")
+        }
+    }
+
+    private func markSavedToWorkspace() {
+        savedToWorkspace = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            savedToWorkspace = false
         }
     }
 }
