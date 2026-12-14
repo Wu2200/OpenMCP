@@ -310,6 +310,7 @@ class AgentCoordinator: ObservableObject {
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         guard DataStorage.shared.conversations.contains(where: { $0.id == conversationId }) else { return }
         guard activeGenerationToken == nil, !isGenerating else { return }
+        let sendStartDate = Date()
         let token = UUID()
         activeGenerationToken = token
         retainForActiveGeneration(conversationId)
@@ -320,7 +321,8 @@ class AgentCoordinator: ObservableObject {
                 userPrompt: userPrompt,
                 attachments: attachments,
                 settings: settings,
-                servers: servers
+                servers: servers,
+                turnStartDate: sendStartDate
             )
         }
     }
@@ -335,6 +337,7 @@ class AgentCoordinator: ObservableObject {
         guard let conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
               conversation.messages.contains(where: { $0.id == messageId }) else { return }
         guard activeGenerationToken == nil, !isGenerating else { return }
+        let retryStartDate = Date()
         let token = UUID()
         activeGenerationToken = token
         retainForActiveGeneration(conversationId)
@@ -345,7 +348,8 @@ class AgentCoordinator: ObservableObject {
                 messageId: messageId,
                 newPrompt: newPrompt,
                 settings: settings,
-                servers: servers
+                servers: servers,
+                turnStartDate: retryStartDate
             )
         }
     }
@@ -397,7 +401,8 @@ class AgentCoordinator: ObservableObject {
         userPrompt: String,
         attachments: [ChatAttachment] = [],
         settings: OpenAISettings,
-        servers: [MCPServer]
+        servers: [MCPServer],
+        turnStartDate: Date = Date()
     ) async {
         let trimmed = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
@@ -430,7 +435,7 @@ class AgentCoordinator: ObservableObject {
         }
         DataStorage.shared.updateConversation(conversation)
 
-        await runGenerationLoop(conversationId: conversationId, settings: settings, servers: servers)
+        await runGenerationLoop(conversationId: conversationId, settings: settings, servers: servers, turnStartDate: turnStartDate)
     }
 
     func retryFromMessage(
@@ -438,7 +443,8 @@ class AgentCoordinator: ObservableObject {
         messageId: String,
         newPrompt: String? = nil,
         settings: OpenAISettings,
-        servers: [MCPServer]
+        servers: [MCPServer],
+        turnStartDate: Date = Date()
     ) async {
         guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
         guard let idx = conversation.messages.firstIndex(where: { $0.id == messageId }) else { return }
@@ -472,13 +478,14 @@ class AgentCoordinator: ObservableObject {
         conversation.updatedAt = Date()
         DataStorage.shared.updateConversation(conversation)
 
-        await runGenerationLoop(conversationId: conversationId, settings: settings, servers: servers)
+        await runGenerationLoop(conversationId: conversationId, settings: settings, servers: servers, turnStartDate: turnStartDate)
     }
 
     private func runGenerationLoop(
         conversationId: String,
         settings: OpenAISettings,
-        servers: [MCPServer]
+        servers: [MCPServer],
+        turnStartDate: Date
     ) async {
         guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
         let effectiveSettings = settings.resolvedSettings(for: conversation)
@@ -506,7 +513,6 @@ class AgentCoordinator: ObservableObject {
         currentRunGeneratedMessageIds.removeAll()
         errorMessage = nil
         isGenerating = true
-        let turnStartDate = Date()
         thinkingStartTime = turnStartDate
         statusText = "思考中"
 
