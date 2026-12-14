@@ -141,8 +141,10 @@ struct ActiveStreamingAssistantView: View {
     let thinkingStartTime: Date?
     let foldState: TurnFoldState
     let onToggleProcess: () -> Void
+    let onDismissLivePreview: () -> Void
     let onToggleShowAllTools: () -> Void
     let onToggleToolCall: (Int) -> Void
+    let onInspectLiveToolCall: (Int) -> Void
     @ObservedObject var streamingState: StreamingTurnState
 
     private func mergedContent(activeId: String?, liveText: String) -> String {
@@ -228,11 +230,14 @@ struct ActiveStreamingAssistantView: View {
                     theme: theme,
                     width: innerContentWidth,
                     isExpanded: foldState.isProcessExpanded,
+                    isLivePreviewDismissed: foldState.isLivePreviewDismissed,
                     isShowingAllCalls: foldState.isShowingAllToolCalls,
                     expandedCallIndices: foldState.expandedToolCallIndices,
                     onToggleExpanded: onToggleProcess,
+                    onDismissLivePreview: onDismissLivePreview,
                     onToggleShowAll: onToggleShowAllTools,
-                    onToggleCall: onToggleToolCall
+                    onToggleCall: onToggleToolCall,
+                    onInspectToolCall: onInspectLiveToolCall
                 )
                 .equatable()
 
