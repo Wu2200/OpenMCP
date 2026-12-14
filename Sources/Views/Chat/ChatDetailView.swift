@@ -139,6 +139,7 @@ struct ChatDetailView: View {
     @State private var inputText: String = ""
     @State private var pendingAttachments: [ChatAttachment] = []
     @State private var showingToolsSheet: Bool = false
+    @State private var showingWorkspaceSheet: Bool = false
     @State private var showingLogViewerSheet: Bool = false
     @State private var showingPhotoPicker: Bool = false
     @State private var showingCameraPicker: Bool = false
@@ -450,6 +451,13 @@ struct ChatDetailView: View {
 
                             Button(action: {
                                 dismissKeyboard()
+                                showingWorkspaceSheet = true
+                            }) {
+                                Label("本地文件工作区", systemImage: "folder")
+                            }
+
+                            Button(action: {
+                                dismissKeyboard()
                                 showingLogViewerSheet = true
                             }) {
                                 Label("查看本对话日志", systemImage: "doc.text.magnifyingglass")
@@ -477,6 +485,11 @@ struct ChatDetailView: View {
             .sheet(isPresented: $showingToolsSheet) {
                 activeToolsSheet
             }
+            .sheet(isPresented: $showingWorkspaceSheet) {
+                WorkspaceFilesSheet(theme: theme) { att in
+                    appendPendingAttachment(att)
+                }
+            }
             .sheet(isPresented: $showingLogViewerSheet) {
                 LogViewerSheet(theme: theme, filterConversationId: conversationId)
             }
@@ -488,8 +501,8 @@ struct ChatDetailView: View {
             }
             .sheet(isPresented: $showingContextSheet) {
                 ContextTokenDetailSheet(
-                    conversationId: conversationId,
                     coordinator: coordinator,
+                    conversationId: conversationId,
                     settings: workspace.settings,
                     servers: workspace.servers,
                     theme: theme
@@ -514,8 +527,8 @@ struct ChatDetailView: View {
             .sheet(isPresented: $showingDocumentPicker) {
                 DocumentFilePicker { urls in
                     for url in urls {
-                        if let att = AttachmentProcessor.processFileURL(url) {
-                            pendingAttachments.append(att)
+                        if let att = AttachmentProcessor.processFileURLToWorkspace(url) {
+                            appendPendingAttachment(att)
                         }
                     }
                 }
@@ -756,6 +769,13 @@ struct ChatDetailView: View {
 
                     Button(action: {
                         dismissKeyboard()
+                        showingWorkspaceSheet = true
+                    }) {
+                        Label("引用工作区文件", systemImage: "folder")
+                    }
+
+                    Button(action: {
+                        dismissKeyboard()
                         showingCameraPicker = true
                     }) {
                         Label("拍照上传", systemImage: "camera")
@@ -794,6 +814,11 @@ struct ChatDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
+
+                WorkspaceFilesButton(theme: theme) {
+                    dismissKeyboard()
+                    showingWorkspaceSheet = true
+                }
 
                 if isInputFocused {
                     Button(action: dismissKeyboard) {
@@ -1056,6 +1081,14 @@ struct ChatDetailView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    private func appendPendingAttachment(_ attachment: ChatAttachment) {
+        if let wp = attachment.workspacePath, !wp.isEmpty,
+           pendingAttachments.contains(where: { $0.workspacePath == wp }) {
+            return
+        }
+        pendingAttachments.append(attachment)
+    }
+
     private func sendMessage() {
         let prompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentsToSend = pendingAttachments
@@ -1082,6 +1115,34 @@ struct ChatDetailView: View {
             settings: workspace.settings,
             servers: workspace.servers
         )
+    }
+}
+
+private struct WorkspaceFilesButton: View {
+    @ObservedObject private var workspace = LocalWorkspaceManager.shared
+    let theme: AppThemePalette
+    let onTap: () -> Void
+
+    var body: some View {
+        let count = workspace.files.count
+        Button(action: onTap) {
+            HStack(spacing: 4) {
+                Image(systemName: "folder")
+                    .font(.system(size: 13.5, weight: .medium))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                }
+            }
+            .foregroundColor(count > 0 ? theme.accent : theme.secondaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(count > 0 ? theme.accent.opacity(0.12) : Color.clear)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel("本地文件工作区")
     }
 }
 
