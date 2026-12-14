@@ -46,14 +46,17 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
     }
 
     var metadataSummary: String {
+        if let wp = workspacePath, !wp.isEmpty {
+            let fallback: String
+            if let lines = cachedLineCount, lines > 0 {
+                fallback = "本地文件 · \(lines) 行 · \(formattedByteSize)"
+            } else {
+                fallback = "本地文件 · \(formattedByteSize)"
+            }
+            return LocalWorkspaceManager.liveSummaryText(for: wp, fallback: fallback)
+        }
         if let text = textContent, !text.isEmpty {
             return "\(text.count) 字符 · \(lineCount) 行 · \(formattedByteSize)"
-        }
-        if let wp = workspacePath, !wp.isEmpty {
-            if let lines = cachedLineCount, lines > 0 {
-                return "本地文件 · \(lines) 行 · \(formattedByteSize)"
-            }
-            return "本地文件 · \(formattedByteSize)"
         }
         return formattedByteSize
     }
@@ -115,6 +118,10 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
             workspacePath: item.relativePath,
             cachedLineCount: item.lineCount
         )
+    }
+
+    static func workspaceReferencePrompt(path: String, summary: String) -> String {
+        "[本地工作区文件: \(path) | \(summary)]\n提示：该文件保存在应用本地工作区（你无法直接访问设备沙盒或执行脚本）。请使用 \(LocalWorkspaceTools.readFileName)(path=\"\(path)\") 按需读取内容，并使用 \(LocalWorkspaceTools.editFileName) 原地局部修改；修改后仅在回复中简述改动摘要，不要重复贴出完整文件。"
     }
 
     static func shouldPackageAsLongText(_ text: String) -> Bool {
