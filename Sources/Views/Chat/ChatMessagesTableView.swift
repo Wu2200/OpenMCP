@@ -31,6 +31,7 @@ enum ChatListRowItem: Identifiable, Equatable {
         turnId: String,
         toolCalls: [ToolCallItem],
         reasoningContent: String,
+        hasBodyText: Bool,
         createdAt: Date,
         totalDurationSeconds: TimeInterval?
     )
@@ -86,7 +87,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return "stream_\(turn.id)"
         case .editingAssistantTurn(let turn):
             return "edit_\(turn.id)"
-        case .assistantProcess(let turnId, _, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _, _):
             return "proc_\(turnId)"
         case .assistantProse(let id, _, _, _, _):
             return id
@@ -115,7 +116,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return turn.id
         case .editingAssistantTurn(let turn):
             return turn.id
-        case .assistantProcess(let turnId, _, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _, _):
             return turnId
         case .assistantProse(_, let turnId, _, _, _):
             return turnId
@@ -188,6 +189,7 @@ enum ChatListRowBuilder {
                         turnId: turn.id,
                         toolCalls: turn.toolCalls,
                         reasoningContent: turn.reasoningContent,
+                        hasBodyText: !segments.isEmpty,
                         createdAt: turn.createdAt,
                         totalDurationSeconds: turn.totalDurationSeconds
                     )
@@ -398,7 +400,7 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, let reasoningContent, _, _):
+        case .assistantProcess(_, let toolCalls, let reasoningContent, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if toolCalls.isEmpty && !hasReasoning {
                 return 26
@@ -710,12 +712,13 @@ private struct ChatRowHostedView: View {
                 .frame(width: innerAssistantWidth)
                 .frame(width: rowAvailableWidth, alignment: .leading)
 
-            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let createdAt, let totalDurationSeconds):
+            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let hasBodyText, let createdAt, let totalDurationSeconds):
                 AssistantProcessFoldView(
                     toolCalls: toolCalls,
                     reasoningText: reasoningContent,
                     isStreamingReasoning: false,
                     isLiveGenerating: false,
+                    hasBodyText: hasBodyText,
                     totalDurationSeconds: totalDurationSeconds,
                     startDate: createdAt,
                     theme: theme,
@@ -1343,9 +1346,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return "stream"
         case .editingAssistantTurn:
             return "edit"
-        case .assistantProcess(let turnId, _, _, _, let totalDurationSeconds):
+        case .assistantProcess(let turnId, _, _, let hasBodyText, _, let totalDurationSeconds):
             let dur = totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
-            return "\(foldState(for: turnId).cacheFingerprint)|\(dur)"
+            return "\(foldState(for: turnId).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(dur)"
         case .assistantProse(_, _, let text, let topInset, let bottomInset):
             return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset):
@@ -1393,7 +1396,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         guard let rowIndex = rows.firstIndex(where: { row in
             switch row {
-            case .assistantProcess(let tid, _, _, _, _): return tid == turnId
+            case .assistantProcess(let tid, _, _, _, _, _): return tid == turnId
             case .streamingAssistantTurn(let turn, _, _): return turn.id == turnId
             default: return false
             }
@@ -1910,7 +1913,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
             return 34
-        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _):
+        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if toolCalls.isEmpty && !hasReasoning {
                 return 26
@@ -2088,7 +2091,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
             if case .assistantActions = item { return 34 }
-            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _) = item {
+            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _) = item {
                 let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 if toolCalls.isEmpty && !hasReasoning {
                     return 26
