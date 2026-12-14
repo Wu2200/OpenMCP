@@ -565,20 +565,30 @@ final class LocalWorkspaceManager: ObservableObject {
     }
 
     func catalogNotice() -> String? {
-        guard !files.isEmpty else { return nil }
-        let listed = files.prefix(40).map { file in
-            "- \(file.relativePath) (\(file.lineCount) 行, \(file.formattedByteSize))"
+        let header = """
+        [当前运行环境与本地文件工作区]
+        你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用内嵌了持久化本地文件工作区（用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
+        """
+
+        let filesSection: String
+        if files.isEmpty {
+            filesSection = "当前工作区状态：暂无文件。"
+        } else {
+            let listed = files.prefix(40).map { file in
+                "- \(file.relativePath) (\(file.lineCount) 行, \(file.formattedByteSize))"
+            }
+            let extra = files.count > 40 ? "\n- ... 另有 \(files.count - 40) 个文件可通过 workspace_list_files 查看" : ""
+            filesSection = "当前工作区文件（\(files.count) 个）：\n\(listed.joined(separator: "\n"))\(extra)"
         }
-        let extra = files.count > 40 ? "\n- ... 另有 \(files.count - 40) 个文件可通过 workspace_list_files 查看" : ""
-        return """
-        [本地工作区文件]
-        以下文件已保存在应用本地工作区，可通过 workspace_list_files / workspace_read_file / workspace_search_files / workspace_edit_file / workspace_write_file / workspace_delete_file 直接管理与原地修改：
-        \(listed.joined(separator: "\n"))\(extra)
-        本地文件工作规范：
-        1. 你无法直接访问用户设备 Shell 或外部沙盒，用户上传或引用本地工作区文件时，请通过 workspace_read_file 按需读取，并优先使用 workspace_edit_file 原地局部修改；
-        2. 修改完成后，只需在回复中简述修改摘要（改动位置、行数、原因），不要重复贴出完整脚本；
+
+        let rules = """
+        自主文件协作规范：
+        1. 当你需要为用户编写脚本、配置文件、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并注入到本地工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
+        2. 当用户上传、引用或要求修改已有本地文件时，先通过 workspace_read_file 按需读取相关片段，再调用 workspace_edit_file 原地局部修改，完成后只输出简短修改摘要（改动位置、行数、原因）；
         3. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
         """
+
+        return [header, filesSection, rules].joined(separator: "\n")
     }
 
     func urlForFile(relativePath: String) -> URL? {
