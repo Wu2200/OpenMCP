@@ -21,6 +21,8 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
     var fileSize: Int
     var imageDataBase64: String? = nil
     var textContent: String? = nil
+    var workspacePath: String? = nil
+    var cachedLineCount: Int? = nil
 
     var formattedByteSize: String {
         if fileSize < 1024 {
@@ -37,13 +39,21 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
     }
 
     var lineCount: Int {
-        guard let text = textContent, !text.isEmpty else { return 0 }
-        return text.components(separatedBy: .newlines).count
+        if let text = textContent, !text.isEmpty {
+            return text.components(separatedBy: .newlines).count
+        }
+        return cachedLineCount ?? 0
     }
 
     var metadataSummary: String {
         if let text = textContent, !text.isEmpty {
             return "\(text.count) 字符 · \(lineCount) 行 · \(formattedByteSize)"
+        }
+        if let wp = workspacePath, !wp.isEmpty {
+            if let lines = cachedLineCount, lines > 0 {
+                return "本地文件 · \(lines) 行 · \(formattedByteSize)"
+            }
+            return "本地文件 · \(formattedByteSize)"
         }
         return formattedByteSize
     }
@@ -92,6 +102,18 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
             mimeType: "text/plain",
             fileSize: text.utf8.count,
             textContent: text
+        )
+    }
+
+    static func makeWorkspaceAttachment(from item: WorkspaceFileItem) -> ChatAttachment {
+        ChatAttachment(
+            kind: .file,
+            fileName: item.name,
+            mimeType: "text/plain",
+            fileSize: item.fileSize,
+            textContent: nil,
+            workspacePath: item.relativePath,
+            cachedLineCount: item.lineCount
         )
     }
 
