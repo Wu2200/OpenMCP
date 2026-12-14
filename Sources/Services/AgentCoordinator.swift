@@ -229,11 +229,16 @@ class AgentCoordinator: ObservableObject {
     }
     @Published var errorMessage: String? = nil
     @Published var thinkingStartTime: Date? = nil
+    @Published var isCompacting: Bool = false
+    @Published var compactionError: String? = nil
+    @Published var lastCompactionNotice: String? = nil
 
     let streamingState = StreamingTurnState()
 
     private var generationTask: Task<Void, Never>? = nil
+    private var compactionTask: Task<Void, Never>? = nil
     private var activeGenerationToken: UUID? = nil
+    private var activeCompactionToken: UUID? = nil
     private var activeConversationId: String? = nil
     private var activeTurnId: String? = nil
     private var activeTurnPrompt: String? = nil
@@ -241,6 +246,9 @@ class AgentCoordinator: ObservableObject {
     private var isCancelledByUser: Bool = false
     private var lastContextStreamUpdateTime: CFAbsoluteTime = 0
     private static var activeCoordinators: [String: AgentCoordinator] = [:]
+
+    static let compactedUserMessageIdPrefix = "compact_user_"
+    static let compactedAssistantMessageIdPrefix = "compact_assistant_"
 
     static func coordinator(for conversationId: String) -> AgentCoordinator {
         activeCoordinators[conversationId] ?? AgentCoordinator()
@@ -279,9 +287,211 @@ class AgentCoordinator: ObservableObject {
         guard activeGenerationToken == token else { return }
         activeGenerationToken = nil
         generationTask = nil
+        if !isGenerating && !isCompacting {
+            releaseAfterGeneration(conversationId)
+        }
+    }
+
+    private func completeCompactionTask(token: UUID, conversationId: String) {
+        guard activeCompactionToken == token else { return }
+        activeCompactionToken = nil
+        compactionTask = nil
+        isCompacting = false
         if !isGenerating {
             releaseAfterGeneration(conversationId)
         }
+    }
+
+    static func canCompactConversation(_ messages: [ChatMessage]) -> Bool {
+        let nonEmpty = messages.filter {
+            !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !($0.attachments ?? []).isEmpty
+                || !($0.toolCalls ?? []).isEmpty
+        }
+        guard nonEmpty.count >= 2 else { return false }
+        let turns = ContextPruner.turnRanges(in: nonEmpty)
+        if turns.count == 1,
+           let first = nonEmpty.first,
+           first.id.hasPrefix(compactedUserMessageIdPrefix) {
+            return false
+        }
+        return true
+    }
+
+    func startCompactConversation(
+        conversationId: String,
+        settings: OpenAISettings,
+        servers: [MCPServer]
+    ) {
+        guard activeGenerationToken == nil, !isGenerating, activeCompactionToken == nil, !isCompacting else { return }
+        guard let conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
+              Self.canCompactConversation(conversation.messages) else { return }
+
+        compactionError = nil
+        lastCompactionNotice = nil
+        isCompacting = true
+        let token = UUID()
+        activeCompactionToken = token
+        retainForActiveGeneration(conversationId)
+        compactionTask = Task { @MainActor in
+            defer { completeCompactionTask(token: token, conversationId: conversationId) }
+            await performCompactConversation(
+                conversationId: conversationId,
+                settings: settings,
+                servers: servers
+            )
+        }
+    }
+
+    func cancelCompaction() {
+        guard isCompacting else { return }
+        activeCompactionToken = nil
+        compactionTask?.cancel()
+        compactionTask = nil
+        isCompacting = false
+        compactionError = nil
+    }
+
+    private func performCompactConversation(
+        conversationId: String,
+        settings: OpenAISettings,
+        servers: [MCPServer]
+    ) async {
+        guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
+              Self.canCompactConversation(conversation.messages) else {
+            return
+        }
+
+        let effectiveSettings = settings.resolvedSettings(for: conversation)
+        let allMessages = conversation.messages
+        let turns = ContextPruner.turnRanges(in: allMessages)
+
+        let messagesToCompact: [ChatMessage]
+        let keptTail: [ChatMessage]
+        if turns.count >= 3, let lastRange = turns.last {
+            let tailSlice = Array(allMessages[lastRange])
+            let tailTokens = ContextPruner.estimatedMessageTokens(tailSlice)
+            let totalTokens = max(1, ContextPruner.estimatedMessageTokens(allMessages))
+            if tailTokens <= 2_500 && Double(tailTokens) < Double(totalTokens) * 0.35 {
+                messagesToCompact = Array(allMessages[0..<lastRange.lowerBound])
+                keptTail = tailSlice
+            } else {
+                messagesToCompact = allMessages
+                keptTail = []
+            }
+        } else {
+            messagesToCompact = allMessages
+            keptTail = []
+        }
+
+        guard !messagesToCompact.isEmpty else { return }
+
+        let beforeTokens = ContextTokenStore.shared.entries[conversationId]?.count
+            ?? ContextPruner.estimatedMessageTokens(allMessages)
+
+        let contextLimit = ContextPruner.effectiveContextLimit(for: effectiveSettings)
+        let inputBudget = ContextPruner.inputBudgetTokens(for: contextLimit)
+        let transcript = ContextPruner.compactionTranscript(for: messagesToCompact, inputBudgetTokens: inputBudget)
+
+        guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            compactionError = "当前对话没有可用于总结的文本内容。"
+            return
+        }
+
+        var compactionSettings = effectiveSettings
+        compactionSettings.temperature = 0.2
+        compactionSettings.systemPrompt = """
+        你是一个精准的对话上下文压缩助手。请将用户提供的历史对话记录压缩成一份高密度、结构化的中文交接摘要，用于替代原始冗长历史并支持后续继续对话。
+
+        要求：
+        1. 严格保留关键事实、技术决策、约束条件、重要文件路径、代码标识符、接口参数、报错原因及最终结论；
+        2. 若包含工具调用，提炼已查明的关键结果与产物，去掉重复日志与过程噪音；
+        3. 明确列出当前已完成事项与未完成/待确认的下一步；
+        4. 只输出结构化摘要正文，不要包含寒暄、开场白或额外解释。
+        """
+
+        let promptMsg = ChatMessage(
+            role: .user,
+            content: "请将以下历史对话记录压缩整理为结构化摘要：\n\n\(transcript)"
+        )
+
+        do {
+            let result = try await OpenAIService.shared.streamChatCompletion(
+                settings: compactionSettings,
+                messages: [promptMsg],
+                tools: nil,
+                extraSystemNotice: nil,
+                conversationId: conversationId,
+                conversationTitle: conversation.title,
+                turnId: UUID().uuidString,
+                turnPrompt: "大总结压缩对话",
+                stepIndex: 1
+            )
+
+            try Task.checkCancellation()
+
+            guard let rawSummary = result.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawSummary.isEmpty else {
+                compactionError = "模型未返回有效总结内容，原始对话已保留。"
+                return
+            }
+
+            let summaryUserMsg = ChatMessage(
+                id: "\(Self.compactedUserMessageIdPrefix)\(UUID().uuidString)",
+                role: .user,
+                content: "【对话压缩摘要】已整理此前 \(messagesToCompact.count) 条消息的关键上下文，请基于以下摘要继续后续对话。"
+            )
+            let summaryAssistantMsg = ChatMessage(
+                id: "\(Self.compactedAssistantMessageIdPrefix)\(UUID().uuidString)",
+                role: .assistant,
+                content: rawSummary
+            )
+
+            conversation.messages = [summaryUserMsg, summaryAssistantMsg] + keptTail
+            conversation.updatedAt = Date()
+            DataStorage.shared.updateConversation(conversation, persistImmediately: true)
+
+            ContextTokenStore.shared.endLiveSession(conversationId: conversationId)
+            ContextTokenStore.shared.refreshBaseline(
+                conversation: conversation,
+                settings: settings,
+                servers: servers
+            )
+
+            let afterTokens = ContextTokenStore.shared.entries[conversationId]?.count
+                ?? ContextPruner.estimatedMessageTokens(conversation.messages)
+            let freedTokens = max(0, beforeTokens - afterTokens)
+            let freedLabel = Self.compactTokenDisplay(freedTokens)
+            let notice = freedTokens > 0
+                ? "已压缩 \(messagesToCompact.count) 条消息，释放 \(freedLabel) tokens"
+                : "已将 \(messagesToCompact.count) 条消息压缩为结构化摘要"
+            lastCompactionNotice = notice
+
+            AppLogManager.shared.log(
+                category: .aiStop,
+                level: .info,
+                title: "对话大总结压缩完成",
+                summary: notice,
+                details: "压缩消息数: \(messagesToCompact.count)\n保留尾部消息数: \(keptTail.count)\n压缩前估算: \(beforeTokens) tokens\n压缩后估算: \(afterTokens) tokens",
+                conversationId: conversationId,
+                conversationTitle: conversation.title
+            )
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                return
+            }
+            compactionError = "压缩失败：\(error.localizedDescription)"
+        }
+    }
+
+    private static func compactTokenDisplay(_ value: Int) -> String {
+        if value < 1_000 {
+            return "\(value)"
+        }
+        if value < 100_000 {
+            return String(format: "%.1fK", Double(value) / 1_000)
+        }
+        return String(format: "%.0fK", Double(value) / 1_000)
     }
 
     func startSendMessage(
@@ -294,7 +504,9 @@ class AgentCoordinator: ObservableObject {
         let trimmed = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         guard DataStorage.shared.conversations.contains(where: { $0.id == conversationId }) else { return }
-        guard activeGenerationToken == nil, !isGenerating else { return }
+        guard activeGenerationToken == nil, !isGenerating, !isCompacting else { return }
+        compactionError = nil
+        lastCompactionNotice = nil
         let sendStartDate = Date()
         let token = UUID()
         activeGenerationToken = token
@@ -321,7 +533,9 @@ class AgentCoordinator: ObservableObject {
     ) {
         guard let conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
               conversation.messages.contains(where: { $0.id == messageId }) else { return }
-        guard activeGenerationToken == nil, !isGenerating else { return }
+        guard activeGenerationToken == nil, !isGenerating, !isCompacting else { return }
+        compactionError = nil
+        lastCompactionNotice = nil
         let retryStartDate = Date()
         let token = UUID()
         activeGenerationToken = token
