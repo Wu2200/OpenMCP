@@ -345,6 +345,9 @@ enum ContextPruner {
                 hasher.combine(att.kind)
                 hasher.combine(att.fileName)
                 hasher.combine(att.workspacePath)
+                if att.workspacePath != nil {
+                    hasher.combine(att.metadataSummary)
+                }
                 hasher.combine(att.textContent?.utf8.count ?? 0)
                 hasher.combine(att.textContent)
                 hasher.combine(att.imageDataBase64?.isEmpty == false)
@@ -380,7 +383,7 @@ enum ContextPruner {
                 }
             case .file:
                 if let wp = attachment.workspacePath, !wp.isEmpty {
-                    let block = "[本地工作区文件: \(wp) | \(attachment.metadataSummary)]\n提示：该文件已保存在本地工作区，请使用 workspace_read_file 按需读取，并使用 workspace_edit_file / workspace_write_file 直接原地修改，无需在回复中重复发送完整脚本。"
+                    let block = ChatAttachment.workspaceReferencePrompt(path: wp, summary: attachment.metadataSummary)
                     combinedText = combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? block
                         : combinedText + "\n\n" + block
