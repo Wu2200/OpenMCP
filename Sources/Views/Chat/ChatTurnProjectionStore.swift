@@ -6,6 +6,7 @@ struct AssistantTurnStep: Identifiable, Equatable {
     var id: String
     var content: String
     var reasoningContent: String
+    var reasoningDurationSeconds: TimeInterval? = nil
     var toolCalls: [ToolCallItem]
 
     var trimmedContent: String {
@@ -81,6 +82,11 @@ final class ChatTurnProjectionStore: ObservableObject {
                     mix(UInt64(lastByte))
                 }
                 mix(UInt64(msg.reasoningContent?.utf8.count ?? 0))
+                if let rDuration = msg.reasoningDuration {
+                    mix(UInt64(max(0, Int(round(rDuration * 10)))))
+                } else {
+                    mix(UInt64.max - 1)
+                }
                 mix(UInt64(msg.attachments?.count ?? 0))
                 if let duration = msg.generationDuration {
                     mix(UInt64(max(0, Int(round(duration * 10)))))
@@ -257,6 +263,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                     id: message.id,
                     content: message.content,
                     reasoningContent: message.reasoningContent ?? "",
+                    reasoningDurationSeconds: message.reasoningDuration,
                     toolCalls: displayToolCalls
                 )
 
