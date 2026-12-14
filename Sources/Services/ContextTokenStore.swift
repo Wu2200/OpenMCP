@@ -475,6 +475,7 @@ final class ContextTokenStore: ObservableObject {
             if let atts = msg.attachments {
                 for att in atts {
                     hasher.combine(att.id)
+                    hasher.combine(att.workspacePath)
                     hasher.combine(att.textContent?.utf8.count ?? 0)
                 }
             }
@@ -495,41 +496,47 @@ final class ContextTokenStore: ObservableObject {
         serversFP: String,
         inputBudget: Int
     ) -> (schemaTokens: Int, extraNotice: String?) {
+        let workspaceNotice = LocalWorkspaceManager.shared.catalogNotice()
         if let cached = cachedToolContext,
            cached.fingerprint == serversFP,
            cached.inputBudgetTokens == inputBudget {
-            return (cached.schemaTokens, cached.extraSystemNotice)
+            let combinedNotice = Self.combineSystemNotices(cached.extraSystemNotice, workspaceNotice)
+            return (cached.schemaTokens, combinedNotice)
         }
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableTools = prepared.tools
-        guard !availableTools.isEmpty else {
-            cachedToolContext = CachedToolContext(
-                fingerprint: serversFP,
-                inputBudgetTokens: inputBudget,
-                schemaTokens: 0,
-                extraSystemNotice: nil
-            )
-            return (0, nil)
-        }
-
-        let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableTools, inputBudgetTokens: inputBudget)
+        let workspaceDefs = LocalWorkspaceTools.allDefinitions
         let schemaTokens: Int
-        let extraNotice: String?
-        if useDiscovery {
-            schemaTokens = ContextPruner.toolSchemaTokens([MCPToolDiscovery.definition])
-            extraNotice = MCPToolDiscovery.catalogNotice(for: availableTools)
+        let mcpNotice: String?
+
+        if availableTools.isEmpty {
+            schemaTokens = ContextPruner.toolSchemaTokens(workspaceDefs)
+            mcpNotice = nil
         } else {
-            schemaTokens = ContextPruner.toolSchemaTokens(availableTools.map(\.definition))
-            extraNotice = nil
+            let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableTools, inputBudgetTokens: inputBudget)
+            if useDiscovery {
+                schemaTokens = ContextPruner.toolSchemaTokens(workspaceDefs + [MCPToolDiscovery.definition])
+                mcpNotice = MCPToolDiscovery.catalogNotice(for: availableTools)
+            } else {
+                schemaTokens = ContextPruner.toolSchemaTokens(workspaceDefs + availableTools.map(\.definition))
+                mcpNotice = nil
+            }
         }
 
         cachedToolContext = CachedToolContext(
             fingerprint: serversFP,
             inputBudgetTokens: inputBudget,
             schemaTokens: schemaTokens,
-            extraSystemNotice: extraNotice
+            extraSystemNotice: mcpNotice
         )
-        return (schemaTokens, extraNotice)
+        return (schemaTokens, Self.combineSystemNotices(mcpNotice, workspaceNotice))
+    }
+
+    private static func combineSystemNotices(_ first: String?, _ second: String?) -> String? {
+        let parts = [first, second]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 }
