@@ -643,6 +643,9 @@ struct ToolCallSummaryGroupView: View, Equatable {
     }
 
     static func cleanToolDisplayName(_ rawName: String) -> String {
+        if LocalWorkspaceTools.isWorkspaceTool(rawName) {
+            return LocalWorkspaceTools.readableName(rawName)
+        }
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
         if parts.count == 2 {
             let prefix = parts[0]
