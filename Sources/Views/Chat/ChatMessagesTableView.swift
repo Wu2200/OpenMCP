@@ -395,16 +395,22 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, _, _):
-            if toolCalls.isEmpty || !foldState.isProcessExpanded {
+        case .assistantProcess(_, let toolCalls, let reasoningContent, _):
+            if !foldState.isProcessExpanded {
                 return 32
             }
-            let displayedCount = foldState.isShowingAllToolCalls ? toolCalls.count : min(4, toolCalls.count)
-            var total: CGFloat = 38 + CGFloat(displayedCount) * 32
-            if toolCalls.count > 4 {
-                total += 22
+            var total: CGFloat = 36
+            if !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                total += 205
             }
-            total += CGFloat(foldState.expandedToolCallIndices.count) * 115
+            if !toolCalls.isEmpty {
+                let displayedCount = foldState.isShowingAllToolCalls ? toolCalls.count : min(4, toolCalls.count)
+                total += 22 + CGFloat(displayedCount) * 32
+                if toolCalls.count > 4 {
+                    total += 22
+                }
+                total += CGFloat(foldState.expandedToolCallIndices.count) * 115
+            }
             return total
 
         case .assistantProse(_, _, let text, let topInset, let bottomInset):
@@ -1898,8 +1904,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
             return 42
-        case .assistantProcess(let turnId, let toolCalls, _, _):
-            if toolCalls.isEmpty || !foldState(for: turnId).isProcessExpanded {
+        case .assistantProcess(let turnId, _, _, _):
+            if !foldState(for: turnId).isProcessExpanded {
                 return 32
             }
             let width = rowAvailableWidth
@@ -2058,8 +2064,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
             if case .assistantActions = item { return 42 }
-            if case .assistantProcess(let turnId, let toolCalls, _, _) = item,
-               toolCalls.isEmpty || !foldState(for: turnId).isProcessExpanded {
+            if case .assistantProcess(let turnId, _, _, _) = item,
+               !foldState(for: turnId).isProcessExpanded {
                 return 32
             }
             return ChatRowHeightCache.shared.height(
