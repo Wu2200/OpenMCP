@@ -1,0 +1,535 @@
+import Foundation
+import SwiftUI
+
+enum ContextTokenEvent {
+    case requestPrepared(
+        estimatedInputTokens: Int,
+        toolSchemaTokens: Int,
+        inputBudgetTokens: Int,
+        contextWindowTokens: Int,
+        didPrune: Bool
+    )
+    case usageReceived(
+        promptTokens: Int,
+        sentEstimatedInputTokens: Int,
+        outputContent: String,
+        outputReasoning: String?,
+        outputToolCalls: [ToolCallItem]?,
+        serverCompletionTokens: Int?
+    )
+}
+
+@MainActor
+final class ContextTokenStore: ObservableObject {
+    static let shared = ContextTokenStore()
+
+    struct Entry: Codable, Equatable {
+        var count: Int
+        var contextWindowTokens: Int
+        var inputBudgetTokens: Int
+        var systemAndToolsTokens: Int
+        var historyTokens: Int
+        var draftTokens: Int
+        var toolSchemaTokens: Int
+        var isEstimated: Bool
+        var didPrune: Bool
+        var modelName: String
+        var calibrationRatio: Double
+    }
+
+    private struct ExactAnchor {
+        let messageFingerprint: Int
+        let modelKey: String
+        let systemPromptHash: Int
+        let serversFingerprint: String
+        let promptTokens: Int
+        let postStepDeltaTokens: Int
+        let systemAndToolsTokens: Int
+        let toolSchemaTokens: Int
+        let inputBudgetTokens: Int
+        let contextWindowTokens: Int
+        let didPrune: Bool
+    }
+
+    private struct LiveRequestBaseline {
+        let modelKey: String
+        var systemAndToolsTokens: Int
+        let toolSchemaTokens: Int
+        var baseHistoryTokens: Int
+        let inputBudgetTokens: Int
+        let contextWindowTokens: Int
+        let didPrune: Bool
+        var isServerAnchored: Bool
+    }
+
+    private struct CachedToolContext {
+        let fingerprint: String
+        let inputBudgetTokens: Int
+        let schemaTokens: Int
+        let extraSystemNotice: String?
+    }
+
+    @Published private(set) var entries: [String: Entry]
+
+    private let entriesStorageKey = "OpenMCP_ContextTokenEntries_v3"
+    private let ratiosStorageKey = "OpenMCP_ContextCalibrationRatios_v1"
+
+    private var calibrationRatios: [String: Double]
+    private var exactAnchors: [String: ExactAnchor] = [:]
+    private var liveBaselines: [String: LiveRequestBaseline] = [:]
+    private var cachedToolContext: CachedToolContext? = nil
+    private var pendingPersistWorkItem: DispatchWorkItem? = nil
+
+    private init() {
+        UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries")
+        UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries_v2")
+        UserDefaults.standard.removeObject(forKey: "OpenMCP_MeasuredToolTokens")
+
+        if let data = UserDefaults.standard.data(forKey: entriesStorageKey),
+           let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            entries = decoded
+        } else {
+            entries = [:]
+        }
+
+        if let ratioData = UserDefaults.standard.data(forKey: ratiosStorageKey),
+           let decodedRatios = try? JSONDecoder().decode([String: Double].self, from: ratioData) {
+            calibrationRatios = decodedRatios
+        } else {
+            calibrationRatios = [:]
+        }
+    }
+
+    func calibrationRatio(for settings: OpenAISettings) -> Double {
+        let key = modelKey(for: settings)
+        return calibrationRatios[key] ?? 1.0
+    }
+
+    func refreshBaseline(
+        conversation: Conversation,
+        settings: OpenAISettings,
+        servers: [MCPServer],
+        draftText: String = "",
+        draftAttachments: [ChatAttachment] = [],
+        overrideTools: [[String: Any]]? = nil,
+        overrideExtraNotice: String? = nil,
+        liveAssistantMessageId: String? = nil,
+        liveAssistantText: String = "",
+        persistChanges: Bool = true
+    ) {
+        let effectiveSettings = settings.resolvedSettings(for: conversation)
+        let mKey = modelKey(for: effectiveSettings)
+        let ratio = calibrationRatios[mKey] ?? 1.0
+        let contextLimit = ContextPruner.effectiveContextLimit(for: effectiveSettings)
+        let inputBudget = ContextPruner.inputBudgetTokens(for: contextLimit)
+        let serversFP = serversFingerprint(servers)
+
+        let toolInfo: (schemaTokens: Int, extraNotice: String?) = {
+            if let overrideTools {
+                return (ContextPruner.toolSchemaTokens(overrideTools), overrideExtraNotice)
+            }
+            return resolvedToolContext(servers: servers, serversFP: serversFP, inputBudget: inputBudget)
+        }()
+
+        let workingMessages: [ChatMessage] = {
+            guard let liveId = liveAssistantMessageId, !liveAssistantText.isEmpty else {
+                return conversation.messages
+            }
+            return conversation.messages.map { msg in
+                if msg.id == liveId && msg.content.count < liveAssistantText.count {
+                    var updated = msg
+                    updated.content = liveAssistantText
+                    return updated
+                }
+                return msg
+            }
+        }()
+
+        let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !trimmedDraft.isEmpty || !draftAttachments.isEmpty
+        let msgFP = messagesFingerprint(workingMessages)
+
+        if overrideTools == nil,
+           let anchor = exactAnchors[conversation.id],
+           anchor.messageFingerprint == msgFP,
+           anchor.modelKey == mKey,
+           anchor.systemPromptHash == effectiveSettings.systemPrompt.hashValue,
+           anchor.serversFingerprint == serversFP,
+           anchor.contextWindowTokens == contextLimit {
+            let draftTokens: Int
+            if hasDraft {
+                let draftMsg = ChatMessage(
+                    id: "__openmcp_draft__",
+                    role: .user,
+                    content: trimmedDraft,
+                    attachments: draftAttachments.isEmpty ? nil : draftAttachments
+                )
+                draftTokens = Int(round(Double(ContextPruner.estimatedTokens(for: draftMsg)) * ratio))
+            } else {
+                draftTokens = 0
+            }
+
+            let baseTotal = anchor.promptTokens + anchor.postStepDeltaTokens
+            let historyTokens = max(0, baseTotal - anchor.systemAndToolsTokens)
+            let entry = Entry(
+                count: max(0, baseTotal + draftTokens),
+                contextWindowTokens: anchor.contextWindowTokens,
+                inputBudgetTokens: anchor.inputBudgetTokens,
+                systemAndToolsTokens: anchor.systemAndToolsTokens,
+                historyTokens: historyTokens,
+                draftTokens: draftTokens,
+                toolSchemaTokens: anchor.toolSchemaTokens,
+                isEstimated: hasDraft || anchor.postStepDeltaTokens > 0,
+                didPrune: anchor.didPrune,
+                modelName: effectiveSettings.modelName,
+                calibrationRatio: ratio
+            )
+            setEntry(entry, for: conversation.id, persistChanges: persistChanges)
+            return
+        }
+
+        if exactAnchors[conversation.id] != nil && liveAssistantMessageId == nil && overrideTools == nil {
+            exactAnchors.removeValue(forKey: conversation.id)
+        }
+
+        let breakdown = ContextPruner.estimateContext(
+            settings: effectiveSettings,
+            messages: workingMessages,
+            draftText: draftText,
+            draftAttachments: draftAttachments,
+            precomputedSchemaTokens: toolInfo.schemaTokens,
+            extraSystemNotice: toolInfo.extraNotice
+        )
+
+        let calibratedSystem = Int(round(Double(breakdown.systemAndToolsTokens) * ratio))
+        let calibratedHistory = Int(round(Double(breakdown.historyTokens) * ratio))
+        let calibratedDraft = Int(round(Double(breakdown.draftTokens) * ratio))
+        let calibratedToolSchema = Int(round(Double(breakdown.toolSchemaTokens) * ratio))
+        let total = max(0, calibratedSystem + calibratedHistory + calibratedDraft)
+
+        let entry = Entry(
+            count: total,
+            contextWindowTokens: breakdown.contextWindowTokens,
+            inputBudgetTokens: breakdown.inputBudgetTokens,
+            systemAndToolsTokens: calibratedSystem,
+            historyTokens: calibratedHistory,
+            draftTokens: calibratedDraft,
+            toolSchemaTokens: calibratedToolSchema,
+            isEstimated: true,
+            didPrune: breakdown.didPrune,
+            modelName: effectiveSettings.modelName,
+            calibrationRatio: ratio
+        )
+        setEntry(entry, for: conversation.id, persistChanges: persistChanges)
+    }
+
+    func handleRequestPrepared(
+        conversationId: String,
+        settings: OpenAISettings,
+        estimatedInputTokens: Int,
+        toolSchemaTokens: Int,
+        inputBudgetTokens: Int,
+        contextWindowTokens: Int,
+        didPrune: Bool
+    ) {
+        let mKey = modelKey(for: settings)
+        let ratio = calibrationRatios[mKey] ?? 1.0
+        let calibratedInput = max(0, Int(round(Double(estimatedInputTokens) * ratio)))
+        let calibratedToolSchema = max(0, Int(round(Double(toolSchemaTokens) * ratio)))
+        let previousSystem = entries[conversationId]?.systemAndToolsTokens ?? calibratedToolSchema
+        let systemTokens = min(calibratedInput, max(calibratedToolSchema, previousSystem))
+        let historyTokens = max(0, calibratedInput - systemTokens)
+
+        liveBaselines[conversationId] = LiveRequestBaseline(
+            modelKey: mKey,
+            systemAndToolsTokens: systemTokens,
+            toolSchemaTokens: calibratedToolSchema,
+            baseHistoryTokens: historyTokens,
+            inputBudgetTokens: inputBudgetTokens,
+            contextWindowTokens: contextWindowTokens,
+            didPrune: didPrune,
+            isServerAnchored: false
+        )
+
+        let entry = Entry(
+            count: calibratedInput,
+            contextWindowTokens: contextWindowTokens,
+            inputBudgetTokens: inputBudgetTokens,
+            systemAndToolsTokens: systemTokens,
+            historyTokens: historyTokens,
+            draftTokens: 0,
+            toolSchemaTokens: calibratedToolSchema,
+            isEstimated: true,
+            didPrune: didPrune,
+            modelName: settings.modelName,
+            calibrationRatio: ratio
+        )
+        setEntry(entry, for: conversationId, persistChanges: false)
+    }
+
+    func updateStreamingOutput(
+        conversationId: String,
+        settings: OpenAISettings,
+        partialText: String
+    ) {
+        guard let baseline = liveBaselines[conversationId] else { return }
+        let ratio = calibrationRatios[baseline.modelKey] ?? 1.0
+        let trimmed = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deltaTokens: Int
+        if trimmed.isEmpty {
+            deltaTokens = 0
+        } else {
+            let rawTokens = ContextPruner.estimatedTokenCount(partialText) + 4
+            deltaTokens = max(1, Int(round(Double(rawTokens) * ratio)))
+        }
+
+        let historyTokens = baseline.baseHistoryTokens + deltaTokens
+        let total = baseline.systemAndToolsTokens + historyTokens
+
+        let entry = Entry(
+            count: total,
+            contextWindowTokens: baseline.contextWindowTokens,
+            inputBudgetTokens: baseline.inputBudgetTokens,
+            systemAndToolsTokens: baseline.systemAndToolsTokens,
+            historyTokens: historyTokens,
+            draftTokens: 0,
+            toolSchemaTokens: baseline.toolSchemaTokens,
+            isEstimated: !baseline.isServerAnchored || deltaTokens > 0,
+            didPrune: baseline.didPrune,
+            modelName: settings.modelName,
+            calibrationRatio: ratio
+        )
+        setEntry(entry, for: conversationId, persistChanges: false)
+    }
+
+    func handleUsageReceived(
+        conversationId: String,
+        conversation: Conversation?,
+        settings: OpenAISettings,
+        servers: [MCPServer],
+        promptTokens: Int,
+        sentEstimatedInputTokens: Int,
+        outputContent: String,
+        outputReasoning: String?,
+        outputToolCalls: [ToolCallItem]?,
+        serverCompletionTokens: Int?
+    ) {
+        guard promptTokens > 0 else { return }
+        let mKey = modelKey(for: settings)
+
+        if sentEstimatedInputTokens >= 20 {
+            let rawSample = Double(promptTokens) / Double(sentEstimatedInputTokens)
+            let clampedSample = min(2.0, max(0.5, rawSample))
+            let updatedRatio: Double
+            if let existing = calibrationRatios[mKey], existing != 1.0 {
+                updatedRatio = existing * 0.35 + clampedSample * 0.65
+            } else {
+                updatedRatio = clampedSample
+            }
+            calibrationRatios[mKey] = updatedRatio
+        }
+
+        let ratio = calibrationRatios[mKey] ?? 1.0
+        let hasReasoning = !(outputReasoning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasTools = !(outputToolCalls?.isEmpty ?? true)
+        let hasContent = !outputContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let postStepDelta: Int
+        if !hasReasoning && !hasTools, let completion = serverCompletionTokens, completion >= 0 {
+            postStepDelta = completion
+        } else if hasContent || hasTools {
+            let assistantMsg = ChatMessage(
+                role: .assistant,
+                content: outputContent,
+                toolCalls: outputToolCalls
+            )
+            postStepDelta = max(0, Int(round(Double(ContextPruner.estimatedTokens(for: assistantMsg)) * ratio)))
+        } else {
+            postStepDelta = 0
+        }
+
+        let contextLimit = ContextPruner.effectiveContextLimit(for: settings)
+        let inputBudget = ContextPruner.inputBudgetTokens(for: contextLimit)
+        let baseline = liveBaselines[conversationId]
+        let systemTokens = min(promptTokens, baseline?.systemAndToolsTokens ?? 0)
+        let toolSchemaTokens = baseline?.toolSchemaTokens ?? 0
+        let historyTokens = max(0, promptTokens - systemTokens + postStepDelta)
+        let total = promptTokens + postStepDelta
+
+        liveBaselines[conversationId] = LiveRequestBaseline(
+            modelKey: mKey,
+            systemAndToolsTokens: systemTokens,
+            toolSchemaTokens: toolSchemaTokens,
+            baseHistoryTokens: max(0, promptTokens - systemTokens),
+            inputBudgetTokens: baseline?.inputBudgetTokens ?? inputBudget,
+            contextWindowTokens: baseline?.contextWindowTokens ?? contextLimit,
+            didPrune: baseline?.didPrune ?? false,
+            isServerAnchored: true
+        )
+
+        if let conversation {
+            exactAnchors[conversationId] = ExactAnchor(
+                messageFingerprint: messagesFingerprint(conversation.messages),
+                modelKey: mKey,
+                systemPromptHash: settings.systemPrompt.hashValue,
+                serversFingerprint: serversFingerprint(servers),
+                promptTokens: promptTokens,
+                postStepDeltaTokens: postStepDelta,
+                systemAndToolsTokens: systemTokens,
+                toolSchemaTokens: toolSchemaTokens,
+                inputBudgetTokens: baseline?.inputBudgetTokens ?? inputBudget,
+                contextWindowTokens: baseline?.contextWindowTokens ?? contextLimit,
+                didPrune: baseline?.didPrune ?? false
+            )
+        }
+
+        let entry = Entry(
+            count: total,
+            contextWindowTokens: baseline?.contextWindowTokens ?? contextLimit,
+            inputBudgetTokens: baseline?.inputBudgetTokens ?? inputBudget,
+            systemAndToolsTokens: systemTokens,
+            historyTokens: historyTokens,
+            draftTokens: 0,
+            toolSchemaTokens: toolSchemaTokens,
+            isEstimated: postStepDelta > 0,
+            didPrune: baseline?.didPrune ?? false,
+            modelName: settings.modelName,
+            calibrationRatio: ratio
+        )
+        setEntry(entry, for: conversationId, persistChanges: true)
+    }
+
+    func endLiveSession(conversationId: String) {
+        liveBaselines.removeValue(forKey: conversationId)
+        schedulePersist()
+    }
+
+    func remove(_ conversationId: String) {
+        exactAnchors.removeValue(forKey: conversationId)
+        liveBaselines.removeValue(forKey: conversationId)
+        guard entries.removeValue(forKey: conversationId) != nil else { return }
+        schedulePersist()
+    }
+
+    private func setEntry(_ entry: Entry, for conversationId: String, persistChanges: Bool) {
+        if entries[conversationId] != entry {
+            entries[conversationId] = entry
+        }
+        if persistChanges {
+            schedulePersist()
+        }
+    }
+
+    private func schedulePersist() {
+        pendingPersistWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.persistNow()
+        }
+        pendingPersistWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    private func persistNow() {
+        pendingPersistWorkItem = nil
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: entriesStorageKey)
+        }
+        if let ratioData = try? JSONEncoder().encode(calibrationRatios) {
+            UserDefaults.standard.set(ratioData, forKey: ratiosStorageKey)
+        }
+    }
+
+    private func modelKey(for settings: OpenAISettings) -> String {
+        "\(settings.activeProfileId)::\(settings.modelName)"
+    }
+
+    private func serversFingerprint(_ servers: [MCPServer]) -> String {
+        var hasher = Hasher()
+        let enabledServers = servers.filter { $0.isEnabled }
+        hasher.combine(enabledServers.count)
+        for server in enabledServers {
+            hasher.combine(server.id)
+            hasher.combine(server.name)
+            let enabledTools = server.tools.filter { $0.isEnabled }
+            hasher.combine(enabledTools.count)
+            for tool in enabledTools {
+                hasher.combine(tool.rawName)
+                hasher.combine(tool.name)
+                hasher.combine(tool.description)
+                hasher.combine(tool.inputSchemaJSON.utf8.count)
+            }
+        }
+        return String(hasher.finalize())
+    }
+
+    private func messagesFingerprint(_ messages: [ChatMessage]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(messages.count)
+        for msg in messages {
+            hasher.combine(msg.id)
+            hasher.combine(msg.role)
+            hasher.combine(msg.content.utf8.count)
+            hasher.combine(msg.content)
+            hasher.combine(msg.toolCallId)
+            hasher.combine(msg.attachments?.count ?? 0)
+            if let atts = msg.attachments {
+                for att in atts {
+                    hasher.combine(att.id)
+                    hasher.combine(att.textContent?.utf8.count ?? 0)
+                }
+            }
+            if let calls = msg.toolCalls {
+                hasher.combine(calls.count)
+                for call in calls {
+                    hasher.combine(call.id)
+                    hasher.combine(call.name)
+                    hasher.combine(call.arguments.utf8.count)
+                }
+            }
+        }
+        return hasher.finalize()
+    }
+
+    private func resolvedToolContext(
+        servers: [MCPServer],
+        serversFP: String,
+        inputBudget: Int
+    ) -> (schemaTokens: Int, extraNotice: String?) {
+        if let cached = cachedToolContext,
+           cached.fingerprint == serversFP,
+           cached.inputBudgetTokens == inputBudget {
+            return (cached.schemaTokens, cached.extraSystemNotice)
+        }
+
+        let prepared = OpenAIService.shared.prepareTools(servers: servers)
+        let availableTools = prepared.tools
+        guard !availableTools.isEmpty else {
+            cachedToolContext = CachedToolContext(
+                fingerprint: serversFP,
+                inputBudgetTokens: inputBudget,
+                schemaTokens: 0,
+                extraSystemNotice: nil
+            )
+            return (0, nil)
+        }
+
+        let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableTools, inputBudgetTokens: inputBudget)
+        let schemaTokens: Int
+        let extraNotice: String?
+        if useDiscovery {
+            schemaTokens = ContextPruner.toolSchemaTokens([MCPToolDiscovery.definition])
+            extraNotice = MCPToolDiscovery.catalogNotice(for: availableTools)
+        } else {
+            schemaTokens = ContextPruner.toolSchemaTokens(availableTools.map(\.definition))
+            extraNotice = nil
+        }
+
+        cachedToolContext = CachedToolContext(
+            fingerprint: serversFP,
+            inputBudgetTokens: inputBudget,
+            schemaTokens: schemaTokens,
+            extraSystemNotice: extraNotice
+        )
+        return (schemaTokens, extraNotice)
+    }
+}
