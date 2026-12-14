@@ -3,12 +3,13 @@ import UIKit
 
 struct TurnFoldState: Equatable {
     var isProcessExpanded: Bool = false
+    var isLivePreviewDismissed: Bool = false
     var isShowingAllToolCalls: Bool = false
     var expandedToolCallIndices: Set<Int> = []
 
     var cacheFingerprint: String {
         let calls = expandedToolCallIndices.sorted().map(String.init).joined(separator: ",")
-        return "\(isProcessExpanded ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(calls)"
+        return "\(isProcessExpanded ? 1 : 0)_\(isLivePreviewDismissed ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(calls)"
     }
 }
 
@@ -60,11 +61,14 @@ struct AssistantProcessFoldView: View, Equatable {
     let theme: AppThemePalette
     let width: CGFloat
     var isExpanded: Bool = false
+    var isLivePreviewDismissed: Bool = false
     var isShowingAllCalls: Bool = false
     var expandedCallIndices: Set<Int> = []
     var onToggleExpanded: () -> Void = {}
+    var onDismissLivePreview: () -> Void = {}
     var onToggleShowAll: () -> Void = {}
     var onToggleCall: (Int) -> Void = { _ in }
+    var onInspectToolCall: ((Int) -> Void)? = nil
 
     static func == (lhs: AssistantProcessFoldView, rhs: AssistantProcessFoldView) -> Bool {
         lhs.toolCalls == rhs.toolCalls &&
@@ -78,6 +82,7 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.theme == rhs.theme &&
         lhs.width == rhs.width &&
         lhs.isExpanded == rhs.isExpanded &&
+        lhs.isLivePreviewDismissed == rhs.isLivePreviewDismissed &&
         lhs.isShowingAllCalls == rhs.isShowingAllCalls &&
         lhs.expandedCallIndices == rhs.expandedCallIndices
     }
@@ -176,10 +181,62 @@ struct AssistantProcessFoldView: View, Equatable {
         hasTools || hasReasoning
     }
 
+    private var isShowingLivePreview: Bool {
+        !isExpanded && isLiveGenerating && !hasBodyText && hasExpandableContent && !isLivePreviewDismissed
+    }
+
+    private var isContentVisible: Bool {
+        hasExpandableContent && (isExpanded || isShowingLivePreview)
+    }
+
+    private var liveReasoningTail: String {
+        let tail = reasoningText.suffix(360)
+        let trimmed = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if reasoningText.count > 360, let firstNewline = trimmed.firstIndex(of: "\n") {
+            let afterNewline = trimmed[trimmed.index(after: firstNewline)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !afterNewline.isEmpty {
+                return afterNewline
+            }
+        }
+        return trimmed
+    }
+
+    private static func compactArgumentHint(_ raw: String) -> String? {
+        let prefix = raw.prefix(240)
+        var cleaned = prefix
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("{") { cleaned.removeFirst() }
+        if cleaned.hasSuffix("}") { cleaned.removeLast() }
+        cleaned = cleaned.replacingOccurrences(of: "\"", with: "")
+        while cleaned.contains("  ") {
+            cleaned = cleaned.replacingOccurrences(of: "  ", with: " ")
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.count > 64 {
+            return String(cleaned.prefix(64)) + "…"
+        }
+        return cleaned
+    }
+
+    private func handleHeaderTap() {
+        if isExpanded {
+            onToggleExpanded()
+        } else if isShowingLivePreview {
+            onDismissLivePreview()
+        } else {
+            onToggleExpanded()
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if hasExpandableContent {
-                Button(action: onToggleExpanded) {
+                Button(action: handleHeaderTap) {
                     headerRow
                 }
                 .buttonStyle(.plain)
@@ -200,14 +257,6 @@ struct AssistantProcessFoldView: View, Equatable {
                                 ? "...(仅显示末尾思考内容)\n" + String(reasoningText.suffix(12000))
                                 : reasoningText
                             let maxWindowHeight = min(195, max(110, UIScreen.main.bounds.height * 0.24))
-                            let attr = MarkdownRenderCache.shared.nsPlainText(
-                                displayReasoning,
-                                fontSize: 12.5,
-                                weight: .regular,
-                                lineSpacing: 3,
-                                color: UIColor(theme.secondaryText)
-                            )
-                            let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
 
                             VStack(alignment: .leading, spacing: 4) {
                                 if hasTools {
@@ -217,13 +266,30 @@ struct AssistantProcessFoldView: View, Equatable {
                                 }
 
                                 ScrollView(.vertical, showsIndicators: true) {
-                                    SelectableRichTextView(
-                                        attributedText: attr,
-                                        renderKey: renderKey,
-                                        accentColor: theme.accent,
-                                        wrapsLines: true
-                                    )
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    if isStreamingReasoning {
+                                        Text(displayReasoning)
+                                            .font(.system(size: 12.5))
+                                            .foregroundColor(theme.secondaryText)
+                                            .lineSpacing(3)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else {
+                                        let attr = MarkdownRenderCache.shared.nsPlainText(
+                                            displayReasoning,
+                                            fontSize: 12.5,
+                                            weight: .regular,
+                                            lineSpacing: 3,
+                                            color: UIColor(theme.secondaryText)
+                                        )
+                                        let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
+                                        SelectableRichTextView(
+                                            attributedText: attr,
+                                            renderKey: renderKey,
+                                            accentColor: theme.accent,
+                                            wrapsLines: true
+                                        )
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
                                 }
                                 .frame(height: maxWindowHeight)
                             }
@@ -276,13 +342,105 @@ struct AssistantProcessFoldView: View, Equatable {
                     .padding(.vertical, 2)
                 }
                 .transition(.identity)
+            } else if isShowingLivePreview {
+                livePreviewSection
+                    .transition(.identity)
             }
         }
         .frame(width: width, alignment: .leading)
         .animation(nil, value: isExpanded)
+        .animation(nil, value: isLivePreviewDismissed)
         .animation(nil, value: isShowingAllCalls)
         .transaction { transaction in
             transaction.animation = nil
+        }
+    }
+
+    private var livePreviewSection: some View {
+        let previewStart = max(0, toolCalls.count - 3)
+        let tailText = liveReasoningTail
+        let showReasoningSnippet = !tailText.isEmpty && (!hasTools || isStreamingReasoning)
+        let hasHiddenHistory = toolCalls.count > 3 || (hasReasoning && (!showReasoningSnippet || reasoningText.count > 160))
+
+        return HStack(alignment: .top, spacing: 10) {
+            Rectangle()
+                .fill(theme.border.opacity(0.85))
+                .frame(width: 1.5)
+                .padding(.leading, 6)
+
+            VStack(alignment: .leading, spacing: 6) {
+                if showReasoningSnippet {
+                    Text(tailText)
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.secondaryText.opacity(0.9))
+                        .lineSpacing(2.5)
+                        .lineLimit(4)
+                        .truncationMode(.head)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if hasTools {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(previewStart..<toolCalls.count, id: \.self) { index in
+                            let call = toolCalls[index]
+                            let isLatest = (index == toolCalls.count - 1)
+                            let argHint = isLatest ? Self.compactArgumentHint(call.arguments) : nil
+
+                            Button {
+                                if let onInspectToolCall {
+                                    onInspectToolCall(index)
+                                } else {
+                                    onToggleExpanded()
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    HStack(spacing: 6) {
+                                        Text("#\(index + 1)")
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(call.error != nil ? .orange : (call.isExecuting ? theme.accent : theme.mutedText))
+
+                                        Text(ToolCallSummaryGroupView.cleanToolDisplayName(call.name))
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                            .foregroundColor(call.isExecuting ? theme.primaryText : theme.secondaryText)
+                                            .lineLimit(1)
+
+                                        Spacer(minLength: 4)
+
+                                        Text(call.isExecuting ? "执行中" : (call.error != nil ? "异常" : "完成"))
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(call.isExecuting ? theme.accent : (call.error != nil ? .orange : theme.mutedText))
+                                    }
+
+                                    if let argHint {
+                                        Text(argHint)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(theme.mutedText)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .padding(.leading, 20)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 1.5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if hasHiddenHistory {
+                    Button(action: onToggleExpanded) {
+                        Text("查看完整思考与调用记录")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(theme.accent)
+                            .padding(.top, 1)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
         }
     }
 
@@ -313,7 +471,7 @@ struct AssistantProcessFoldView: View, Equatable {
                 }
 
                 if hasExpandableContent {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: isContentVisible ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(theme.mutedText.opacity(0.85))
                         .fixedSize()
