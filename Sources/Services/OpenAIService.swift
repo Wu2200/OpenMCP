@@ -86,7 +86,7 @@ class OpenAIService {
         stepIndex: Int? = nil,
         onPartialUpdate: (@MainActor (String) -> Void)? = nil,
         onReasoningUpdate: (@MainActor (String) -> Void)? = nil,
-        onContextTokenCount: (@MainActor (Int) -> Void)? = nil
+        onContextTokenEvent: (@MainActor (ContextTokenEvent) -> Void)? = nil
     ) async throws -> (content: String?, reasoning: String?, toolCalls: [ToolCallItem]?) {
         let startTime = CFAbsoluteTimeGetCurrent()
         var base = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,6 +111,15 @@ class OpenAIService {
                 userInfo: [NSLocalizedDescriptionKey: "当前请求的估算输入上下文为 \(contextPlan.estimatedInputTokens) tokens，超过预算 \(contextPlan.inputBudgetTokens) tokens。请减少启用工具、缩短系统提示词或调高上下文上限。"]
             )
         }
+        await onContextTokenEvent?(
+            .requestPrepared(
+                estimatedInputTokens: contextPlan.estimatedInputTokens,
+                toolSchemaTokens: contextPlan.toolSchemaTokens,
+                inputBudgetTokens: contextPlan.inputBudgetTokens,
+                contextWindowTokens: ContextPruner.effectiveContextLimit(for: settings),
+                didPrune: contextPlan.didPrune
+            )
+        )
         let openAIMessages = buildOpenAIMessages(
             settings: settings,
             messages: contextPlan.messages,
@@ -223,11 +232,21 @@ class OpenAIService {
                 rawData.append(byte)
             }
             if let json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
+                let parsed = try parseNonStreamingJSON(json)
                 if let usage = json["usage"] as? [String: Any],
                    let count = contextInputTokenCount(from: usage) {
-                    await onContextTokenCount?(count)
+                    let completionCount = completionTokenCount(from: usage)
+                    await onContextTokenEvent?(
+                        .usageReceived(
+                            promptTokens: count,
+                            sentEstimatedInputTokens: contextPlan.estimatedInputTokens,
+                            outputContent: parsed.content ?? "",
+                            outputReasoning: parsed.reasoning,
+                            outputToolCalls: parsed.toolCalls,
+                            serverCompletionTokens: completionCount
+                        )
+                    )
                 }
-                let parsed = try parseNonStreamingJSON(json)
                 let finishReason = ((json["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String) ?? "non_stream_json"
                 if let r = parsed.reasoning, !r.isEmpty {
                     await onReasoningUpdate?(r)
@@ -269,6 +288,8 @@ class OpenAIService {
         var sseChunkCount = 0
         var lastFinishReason: String? = nil
         var usageSummary: String = ""
+        var lastUsagePromptTokens: Int? = nil
+        var lastUsageCompletionTokens: Int? = nil
         var lastRawDataLine: String = ""
         var lastYieldTime = CFAbsoluteTimeGetCurrent()
         var lastReasoningYieldTime = CFAbsoluteTimeGetCurrent()
@@ -382,7 +403,18 @@ class OpenAIService {
             let usageObject = (json["usage"] as? [String: Any]) ?? ((json["response"] as? [String: Any])?["usage"] as? [String: Any])
             if let usage = usageObject {
                 if let count = contextInputTokenCount(from: usage) {
-                    await onContextTokenCount?(count)
+                    lastUsagePromptTokens = count
+                    lastUsageCompletionTokens = completionTokenCount(from: usage)
+                    await onContextTokenEvent?(
+                        .usageReceived(
+                            promptTokens: count,
+                            sentEstimatedInputTokens: contextPlan.estimatedInputTokens,
+                            outputContent: accumulatedContent,
+                            outputReasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                            outputToolCalls: nil,
+                            serverCompletionTokens: lastUsageCompletionTokens
+                        )
+                    )
                 }
                 let p = usage["prompt_tokens"] ?? usage["input_tokens"] ?? 0
                 let c = usage["completion_tokens"] ?? usage["output_tokens"] ?? 0
@@ -663,11 +695,20 @@ class OpenAIService {
             let joined = nonSSELines.joined(separator: "\n")
             if let data = joined.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let parsed = try parseNonStreamingJSON(json)
                 if let usage = json["usage"] as? [String: Any],
                    let count = contextInputTokenCount(from: usage) {
-                    await onContextTokenCount?(count)
+                    await onContextTokenEvent?(
+                        .usageReceived(
+                            promptTokens: count,
+                            sentEstimatedInputTokens: contextPlan.estimatedInputTokens,
+                            outputContent: parsed.content ?? "",
+                            outputReasoning: parsed.reasoning,
+                            outputToolCalls: parsed.toolCalls,
+                            serverCompletionTokens: completionTokenCount(from: usage)
+                        )
+                    )
                 }
-                let parsed = try parseNonStreamingJSON(json)
                 if let r = parsed.reasoning, !r.isEmpty {
                     await onReasoningUpdate?(r)
                 }
@@ -781,6 +822,18 @@ class OpenAIService {
         let trimmedReasoning = accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalReasoning: String? = trimmedReasoning.isEmpty ? nil : trimmedReasoning
         let finalContent: String? = accumulatedContent.isEmpty ? nil : accumulatedContent
+        if let promptTokens = lastUsagePromptTokens {
+            await onContextTokenEvent?(
+                .usageReceived(
+                    promptTokens: promptTokens,
+                    sentEstimatedInputTokens: contextPlan.estimatedInputTokens,
+                    outputContent: finalContent ?? "",
+                    outputReasoning: finalReasoning,
+                    outputToolCalls: finalToolCalls,
+                    serverCompletionTokens: lastUsageCompletionTokens
+                )
+            )
+        }
         return (finalContent, finalReasoning, finalToolCalls)
     }
 
@@ -1283,6 +1336,13 @@ class OpenAIService {
               let prompt = tokenCount(from: promptValue),
               prompt > 0 else { return nil }
         return prompt
+    }
+
+    private func completionTokenCount(from usage: [String: Any]) -> Int? {
+        guard let completionValue = usage["completion_tokens"] ?? usage["output_tokens"],
+              let count = tokenCount(from: completionValue),
+              count >= 0 else { return nil }
+        return count
     }
 
     private func tokenCount(from value: Any) -> Int? {
