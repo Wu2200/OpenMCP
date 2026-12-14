@@ -60,6 +60,35 @@ struct WorkspaceFilesSheet: View {
                                         }
                                         .tint(theme.accent)
                                     }
+                                    .contextMenu {
+                                        Button {
+                                            editingFile = item
+                                        } label: {
+                                            Label("打开 / 编辑", systemImage: "doc.text")
+                                        }
+
+                                        if let onAttachFile {
+                                            Button {
+                                                onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: item))
+                                                dismiss()
+                                            } label: {
+                                                Label("引用到当前对话", systemImage: "paperclip")
+                                            }
+                                        }
+
+                                        Button {
+                                            renamePathText = item.relativePath
+                                            renamingFile = item
+                                        } label: {
+                                            Label("重命名", systemImage: "pencil")
+                                        }
+
+                                        Button(role: .destructive) {
+                                            deletingFile = item
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                    }
                             }
                         }
                         .listStyle(.plain)
@@ -124,7 +153,12 @@ struct WorkspaceFilesSheet: View {
                     let trimmed = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
                     do {
-                        let created = try workspace.saveFile(relativePath: trimmed, content: "")
+                        let normalized = try workspace.normalizeRelativePath(trimmed)
+                        if workspace.item(for: normalized) != nil {
+                            errorMessage = "文件「\(normalized)」已存在，请直接点击打开编辑或更换文件名。"
+                            return
+                        }
+                        let created = try workspace.saveFile(relativePath: normalized, content: "")
                         editingFile = created
                     } catch {
                         errorMessage = error.localizedDescription
