@@ -10,11 +10,11 @@ on:
       runner:
         description: Runner image
         required: false
-        default: macos-15
+        default: macos-latest
         type: choice
         options:
-          - macos-15
           - macos-latest
+          - macos-15
           - macos-26
 
 concurrency:
@@ -27,7 +27,7 @@ permissions:
 jobs:
   build:
     name: Build IPA
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
 
     steps:
       - name: Checkout Code
