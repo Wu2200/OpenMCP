@@ -128,7 +128,12 @@ final class ContextTokenStore: ObservableObject {
             if let overrideTools {
                 return (ContextPruner.toolSchemaTokens(overrideTools), overrideExtraNotice)
             }
-            return resolvedToolContext(servers: servers, serversFP: serversFP, inputBudget: inputBudget)
+            return resolvedToolContext(
+                conversationId: conversation.id,
+                servers: servers,
+                serversFP: serversFP,
+                inputBudget: inputBudget
+            )
         }()
 
         let workingMessages: [ChatMessage] = {
@@ -492,11 +497,12 @@ final class ContextTokenStore: ObservableObject {
     }
 
     private func resolvedToolContext(
+        conversationId: String,
         servers: [MCPServer],
         serversFP: String,
         inputBudget: Int
     ) -> (schemaTokens: Int, extraNotice: String?) {
-        let workspaceNotice = LocalWorkspaceManager.shared.catalogNotice()
+        let workspaceNotice = LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
         if let cached = cachedToolContext,
            cached.fingerprint == serversFP,
            cached.inputBudgetTokens == inputBudget {
