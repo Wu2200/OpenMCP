@@ -204,7 +204,8 @@ struct ChatDetailView: View {
             editingTurnId: editingTurnId,
             statusText: coordinator.statusText,
             thinkingStartTime: coordinator.thinkingStartTime,
-            errorMessage: coordinator.errorMessage
+            errorMessage: coordinator.errorMessage,
+            conversationId: conversationId
         )
     }
 
@@ -291,15 +292,16 @@ struct ChatDetailView: View {
                 .frame(width: viewportWidth)
             }
         }
-        .environment(\.workspaceFileOpener, openWorkspaceFile)
+        .environment(\.chatConversationId, conversationId)
+        .environment(\.workspaceFileOpener, { openWorkspaceFile($0) })
         .environment(\.openURL, OpenURLAction { url in
-            if let path = WorkspaceLinkCodec.relativePath(from: url) {
-                openWorkspaceFile(path)
+            if let decoded = WorkspaceLinkCodec.decoded(from: url) {
+                openWorkspaceFile(decoded.path, preferredConversationId: decoded.conversationId)
                 return .handled
             }
             if url.scheme == nil,
-               let resolved = LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath) {
-                openWorkspaceFile(resolved)
+               let resolved = LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath, conversationId: conversationId) {
+                openWorkspaceFile(resolved, preferredConversationId: conversationId)
                 return .handled
             }
             return .systemAction
@@ -393,6 +395,7 @@ struct ChatDetailView: View {
         content
             .onAppear {
                 coordinator.streamingState.setUserScrolling(false)
+                LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
                 refreshContextTokens(debounced: false)
             }
             .onDisappear {
@@ -504,12 +507,16 @@ struct ChatDetailView: View {
                 activeToolsSheet
             }
             .sheet(isPresented: $showingWorkspaceSheet) {
-                WorkspaceFilesSheet(theme: theme) { att in
+                WorkspaceFilesSheet(conversationId: conversationId, theme: theme) { att in
                     appendPendingAttachment(att)
                 }
             }
             .sheet(item: $openingWorkspaceFile) { file in
-                WorkspaceFileEditorSheet(item: file, theme: theme) { att in
+                WorkspaceFileEditorSheet(
+                    item: file,
+                    currentConversationId: conversationId,
+                    theme: theme
+                ) { att in
                     appendPendingAttachment(att)
                 }
             }
@@ -550,7 +557,7 @@ struct ChatDetailView: View {
             .sheet(isPresented: $showingDocumentPicker) {
                 DocumentFilePicker { urls in
                     for url in urls {
-                        if let att = AttachmentProcessor.processFileURLToWorkspace(url) {
+                        if let att = AttachmentProcessor.processFileURLToWorkspace(url, conversationId: conversationId) {
                             appendPendingAttachment(att)
                         }
                     }
@@ -561,6 +568,7 @@ struct ChatDetailView: View {
                     AttachmentImagePreviewSheet(attachment: att, theme: theme)
                 } else {
                     AttachmentFilePreviewSheet(attachment: att, theme: theme)
+                        .environment(\.chatConversationId, conversationId)
                 }
             }
             .alert("确认删除此条消息？", isPresented: Binding(
@@ -610,19 +618,34 @@ struct ChatDetailView: View {
             }
     }
 
-    private func openWorkspaceFile(_ rawPath: String) {
+    private func openWorkspaceFile(_ rawPath: String, preferredConversationId: String? = nil) {
         let manager = LocalWorkspaceManager.shared
-        manager.refreshFiles()
-        if let file = manager.item(for: rawPath) {
+        let targetConv = preferredConversationId ?? conversationId
+        manager.refreshFiles(for: targetConv)
+        if let file = manager.item(for: rawPath, conversationId: targetConv) {
             dismissKeyboard()
             openingWorkspaceFile = file
             return
         }
-        if let resolved = LocalWorkspaceManager.resolveMentionedWorkspacePath(rawPath),
-           let file = manager.item(for: resolved) {
+        if let resolved = LocalWorkspaceManager.resolveMentionedWorkspacePath(rawPath, conversationId: targetConv),
+           let file = manager.item(for: resolved, conversationId: targetConv) {
             dismissKeyboard()
             openingWorkspaceFile = file
             return
+        }
+        if preferredConversationId == nil {
+            manager.refreshFiles(for: nil)
+            if let legacyFile = manager.item(for: rawPath, conversationId: nil) {
+                dismissKeyboard()
+                openingWorkspaceFile = legacyFile
+                return
+            }
+            if let resolvedLegacy = LocalWorkspaceManager.resolveMentionedWorkspacePath(rawPath, conversationId: nil),
+               let legacyFile = manager.item(for: resolvedLegacy, conversationId: nil) {
+                dismissKeyboard()
+                openingWorkspaceFile = legacyFile
+                return
+            }
         }
         missingWorkspaceFilePath = rawPath
     }
@@ -808,7 +831,7 @@ struct ChatDetailView: View {
                 }
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Menu {
                     Button(action: {
                         dismissKeyboard()
@@ -865,11 +888,6 @@ struct ChatDetailView: View {
                 .buttonStyle(.plain)
                 .fixedSize()
 
-                WorkspaceFilesButton(theme: theme) {
-                    dismissKeyboard()
-                    showingWorkspaceSheet = true
-                }
-
                 ContextTokenBadge(
                     conversationId: conversationId,
                     hasMessages: turnProjection.rawMessageCount > 0,
@@ -881,7 +899,7 @@ struct ChatDetailView: View {
                     }
                 )
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         handleBackgroundTap()
@@ -949,6 +967,7 @@ struct ChatDetailView: View {
                     .background(theme.elevatedBackground.opacity(0.65))
                     .clipShape(Capsule())
                 }
+                .layoutPriority(1)
             }
         }
         .padding(.horizontal, 13)
@@ -1152,34 +1171,6 @@ struct ChatDetailView: View {
             settings: workspace.settings,
             servers: workspace.servers
         )
-    }
-}
-
-private struct WorkspaceFilesButton: View {
-    @ObservedObject private var workspace = LocalWorkspaceManager.shared
-    let theme: AppThemePalette
-    let onTap: () -> Void
-
-    var body: some View {
-        let count = workspace.files.count
-        Button(action: onTap) {
-            HStack(spacing: 4) {
-                Image(systemName: "folder")
-                    .font(.system(size: 13.5, weight: .medium))
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                }
-            }
-            .foregroundColor(count > 0 ? theme.accent : theme.secondaryText)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(count > 0 ? theme.accent.opacity(0.12) : Color.clear)
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .accessibilityLabel("本地文件工作区")
     }
 }
 
@@ -1492,7 +1483,9 @@ private struct ContextTokenDetailSheet: View {
                                 .stroke(theme.border, lineWidth: 1)
                         )
                     }
-                    .padding(16)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+                    .padding(.bottom, 28)
                 }
             }
             .navigationTitle("上下文占用明细")
@@ -1517,7 +1510,7 @@ private struct ContextTokenDetailSheet: View {
                 Text("将使用当前模型把较早对话总结为结构化摘要并替换原记录，以释放上下文空间。")
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.68), .large])
         .presentationDragIndicator(.visible)
     }
 
