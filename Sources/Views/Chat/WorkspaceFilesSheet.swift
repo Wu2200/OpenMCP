@@ -2,11 +2,20 @@ import SwiftUI
 import UIKit
 
 struct WorkspaceFilesSheet: View {
+    private enum WorkspaceScope: String, CaseIterable {
+        case current = "当前对话"
+        case others = "其他对话"
+    }
+
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var workspace = LocalWorkspaceManager.shared
+    @ObservedObject private var storage = DataStorage.shared
+
+    let conversationId: String
     let theme: AppThemePalette
     var onAttachFile: ((ChatAttachment) -> Void)? = nil
 
+    @State private var scope: WorkspaceScope = .current
     @State private var searchQuery: String = ""
     @State private var showingImporter: Bool = false
     @State private var showingNewFileAlert: Bool = false
@@ -17,11 +26,37 @@ struct WorkspaceFilesSheet: View {
     @State private var deletingFile: WorkspaceFileItem? = nil
     @State private var errorMessage: String? = nil
 
-    private var filteredFiles: [WorkspaceFileItem] {
+    private var currentFiles: [WorkspaceFileItem] {
+        workspace.files(for: conversationId)
+    }
+
+    private var filteredCurrentFiles: [WorkspaceFileItem] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return workspace.files }
-        return workspace.files.filter {
+        guard !q.isEmpty else { return currentFiles }
+        return currentFiles.filter {
             $0.relativePath.lowercased().contains(q) || $0.name.lowercased().contains(q)
+        }
+    }
+
+    private var filteredOtherGroups: [WorkspaceConversationGroup] {
+        let groups = workspace.otherWorkspaceGroups(
+            excluding: conversationId,
+            conversations: storage.conversations
+        )
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return groups }
+        return groups.compactMap { group in
+            let matched = group.files.filter {
+                $0.relativePath.lowercased().contains(q) ||
+                $0.name.lowercased().contains(q) ||
+                group.title.lowercased().contains(q)
+            }
+            guard !matched.isEmpty else { return nil }
+            return WorkspaceConversationGroup(
+                conversationId: group.conversationId,
+                title: group.title,
+                files: matched
+            )
         }
     }
 
@@ -31,68 +66,81 @@ struct WorkspaceFilesSheet: View {
                 theme.background.ignoresSafeArea()
 
                 VStack(spacing: 0) {
+                    Picker("工作区范围", selection: $scope) {
+                        ForEach(WorkspaceScope.allCases, id: \.self) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+
                     searchBar
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 8)
 
-                    if filteredFiles.isEmpty {
-                        emptyView
-                    } else {
-                        List {
-                            ForEach(filteredFiles) { item in
-                                fileRow(item)
-                                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                                    .listRowSeparator(.hidden)
-                                    .listRowBackground(Color.clear)
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        Button(role: .destructive) {
-                                            deletingFile = item
-                                        } label: {
-                                            Label("删除", systemImage: "trash")
-                                        }
-
-                                        Button {
-                                            renamePathText = item.relativePath
-                                            renamingFile = item
-                                        } label: {
-                                            Label("重命名", systemImage: "pencil")
-                                        }
-                                        .tint(theme.accent)
-                                    }
-                                    .contextMenu {
-                                        Button {
-                                            editingFile = item
-                                        } label: {
-                                            Label("打开 / 编辑", systemImage: "doc.text")
-                                        }
-
-                                        if let onAttachFile {
-                                            Button {
-                                                onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: item))
-                                                dismiss()
+                    if scope == .current {
+                        if filteredCurrentFiles.isEmpty {
+                            currentEmptyView
+                        } else {
+                            List {
+                                ForEach(filteredCurrentFiles) { item in
+                                    fileRow(item, isFromOtherConversation: false)
+                                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                                        .listRowSeparator(.hidden)
+                                        .listRowBackground(Color.clear)
+                                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                            Button(role: .destructive) {
+                                                deletingFile = item
                                             } label: {
-                                                Label("引用到当前对话", systemImage: "paperclip")
+                                                Label("删除", systemImage: "trash")
+                                            }
+
+                                            Button {
+                                                renamePathText = item.relativePath
+                                                renamingFile = item
+                                            } label: {
+                                                Label("重命名", systemImage: "pencil")
+                                            }
+                                            .tint(theme.accent)
+                                        }
+                                        .contextMenu {
+                                            Button {
+                                                editingFile = item
+                                            } label: {
+                                                Label("打开 / 编辑", systemImage: "doc.text")
+                                            }
+
+                                            if let onAttachFile {
+                                                Button {
+                                                    onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: item, conversationId: conversationId))
+                                                    dismiss()
+                                                } label: {
+                                                    Label("引用到当前对话", systemImage: "paperclip")
+                                                }
+                                            }
+
+                                            Button {
+                                                renamePathText = item.relativePath
+                                                renamingFile = item
+                                            } label: {
+                                                Label("重命名", systemImage: "pencil")
+                                            }
+
+                                            Button(role: .destructive) {
+                                                deletingFile = item
+                                            } label: {
+                                                Label("删除", systemImage: "trash")
                                             }
                                         }
-
-                                        Button {
-                                            renamePathText = item.relativePath
-                                            renamingFile = item
-                                        } label: {
-                                            Label("重命名", systemImage: "pencil")
-                                        }
-
-                                        Button(role: .destructive) {
-                                            deletingFile = item
-                                        } label: {
-                                            Label("删除", systemImage: "trash")
-                                        }
-                                    }
+                                }
                             }
+                            .listStyle(.plain)
+                            .scrollContentBackground(.hidden)
                         }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
+                    } else {
+                        otherWorkspacesContent
                     }
                 }
             }
@@ -100,23 +148,25 @@ struct WorkspaceFilesSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Button {
-                            showingImporter = true
-                        } label: {
-                            Label("导入本地文件", systemImage: "square.and.arrow.down")
-                        }
+                    if scope == .current {
+                        Menu {
+                            Button {
+                                showingImporter = true
+                            } label: {
+                                Label("导入本地文件", systemImage: "square.and.arrow.down")
+                            }
 
-                        Button {
-                            newFileName = ""
-                            showingNewFileAlert = true
+                            Button {
+                                newFileName = ""
+                                showingNewFileAlert = true
+                            } label: {
+                                Label("新建空白文件", systemImage: "doc.badge.plus")
+                            }
                         } label: {
-                            Label("新建空白文件", systemImage: "doc.badge.plus")
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(theme.accent)
                         }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(theme.accent)
                     }
                 }
 
@@ -127,12 +177,20 @@ struct WorkspaceFilesSheet: View {
                 }
             }
             .onAppear {
-                workspace.refreshFiles()
+                workspace.refreshFiles(for: conversationId)
+                workspace.refreshAllWorkspaces(knownConversationIds: storage.conversations.map(\.id))
+            }
+            .onChange(of: scope) { newScope in
+                if newScope == .others {
+                    workspace.refreshAllWorkspaces(knownConversationIds: storage.conversations.map(\.id))
+                } else {
+                    workspace.refreshFiles(for: conversationId)
+                }
             }
             .sheet(isPresented: $showingImporter) {
                 DocumentFilePicker { urls in
                     for url in urls {
-                        if let att = AttachmentProcessor.processFileURLToWorkspace(url),
+                        if let att = AttachmentProcessor.processFileURLToWorkspace(url, conversationId: conversationId),
                            let onAttachFile {
                             onAttachFile(att)
                         }
@@ -142,6 +200,7 @@ struct WorkspaceFilesSheet: View {
             .sheet(item: $editingFile) { file in
                 WorkspaceFileEditorSheet(
                     item: file,
+                    currentConversationId: conversationId,
                     theme: theme,
                     onAttachFile: onAttachFile
                 )
@@ -154,18 +213,22 @@ struct WorkspaceFilesSheet: View {
                     guard !trimmed.isEmpty else { return }
                     do {
                         let normalized = try workspace.normalizeRelativePath(trimmed)
-                        if workspace.item(for: normalized) != nil {
+                        if workspace.item(for: normalized, conversationId: conversationId) != nil {
                             errorMessage = "文件「\(normalized)」已存在，请直接点击打开编辑或更换文件名。"
                             return
                         }
-                        let created = try workspace.saveFile(relativePath: normalized, content: "")
+                        let created = try workspace.saveFile(
+                            relativePath: normalized,
+                            content: "",
+                            conversationId: conversationId
+                        )
                         editingFile = created
                     } catch {
                         errorMessage = error.localizedDescription
                     }
                 }
             } message: {
-                Text("输入相对文件路径或文件名")
+                Text("输入相对文件路径或文件名（仅保存在当前对话）")
             }
             .alert("重命名文件", isPresented: Binding(
                 get: { renamingFile != nil },
@@ -179,7 +242,11 @@ struct WorkspaceFilesSheet: View {
                     guard let target = renamingFile else { return }
                     renamingFile = nil
                     do {
-                        try workspace.renameFile(from: target.relativePath, to: renamePathText)
+                        try workspace.renameFile(
+                            from: target.relativePath,
+                            to: renamePathText,
+                            conversationId: target.conversationId ?? conversationId
+                        )
                     } catch {
                         errorMessage = error.localizedDescription
                     }
@@ -196,7 +263,10 @@ struct WorkspaceFilesSheet: View {
                     guard let target = deletingFile else { return }
                     deletingFile = nil
                     do {
-                        try workspace.deleteFile(relativePath: target.relativePath)
+                        try workspace.deleteFile(
+                            relativePath: target.relativePath,
+                            conversationId: target.conversationId
+                        )
                     } catch {
                         errorMessage = error.localizedDescription
                     }
@@ -219,12 +289,104 @@ struct WorkspaceFilesSheet: View {
         .presentationDragIndicator(.visible)
     }
 
+    @ViewBuilder
+    private var otherWorkspacesContent: some View {
+        let groups = filteredOtherGroups
+        if groups.isEmpty {
+            VStack(spacing: 12) {
+                Spacer()
+                Image(systemName: "folder.badge.questionmark")
+                    .font(.system(size: 34))
+                    .foregroundColor(theme.mutedText)
+                Text(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "其他对话暂无本地文件" : "未找到匹配的文件")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(theme.primaryText)
+                Text("各对话的工作区默认相互隔离；当其他对话生成或上传过文件时，可在此手动引用到当前对话。")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(theme.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+                Spacer()
+            }
+        } else {
+            List {
+                Text("各对话工作区默认相互隔离，点击「引用」可将目标文件复制到当前对话工作区并附带引用。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.secondaryText)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+
+                ForEach(groups) { group in
+                    Section {
+                        ForEach(group.files) { item in
+                            fileRow(item, isFromOtherConversation: true)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .contextMenu {
+                                    Button {
+                                        editingFile = item
+                                    } label: {
+                                        Label("查看内容", systemImage: "doc.text")
+                                    }
+
+                                    Button {
+                                        importAndAttachFromOtherWorkspace(item)
+                                    } label: {
+                                        Label("引入并引用到当前对话", systemImage: "paperclip")
+                                    }
+
+                                    Button(role: .destructive) {
+                                        deletingFile = item
+                                    } label: {
+                                        Label("删除原文件", systemImage: "trash")
+                                    }
+                                }
+                        }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Image(systemName: group.conversationId == nil ? "tray.full" : "bubble.left.and.bubble.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                            Text(group.title)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(group.files.count) 个文件")
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundColor(theme.mutedText)
+                        }
+                        .textCase(nil)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+    }
+
+    private func importAndAttachFromOtherWorkspace(_ item: WorkspaceFileItem) {
+        do {
+            let imported = try workspace.importFileFromOtherWorkspace(item, into: conversationId)
+            if let onAttachFile {
+                onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: imported, conversationId: conversationId))
+                dismiss()
+            } else {
+                scope = .current
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13))
                 .foregroundColor(theme.mutedText)
-            TextField("搜索本地文件...", text: $searchQuery)
+            TextField(scope == .current ? "搜索当前对话文件..." : "搜索其他对话文件名或标题...", text: $searchQuery)
                 .font(.system(size: 13.5))
                 .foregroundColor(theme.primaryText)
             if !searchQuery.isEmpty {
@@ -248,16 +410,16 @@ struct WorkspaceFilesSheet: View {
         )
     }
 
-    private var emptyView: some View {
+    private var currentEmptyView: some View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: "folder")
                 .font(.system(size: 34))
                 .foregroundColor(theme.mutedText)
-            Text(workspace.files.isEmpty ? "本地工作区暂无文件" : "未找到匹配的文件")
+            Text(currentFiles.isEmpty ? "当前对话工作区暂无文件" : "未找到匹配的文件")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(theme.primaryText)
-            Text("上传的脚本、AI 生成并保存的代码会存放在此处，后续对话可直接原地修改而不重复占用上下文。")
+            Text("不同对话的文件默认相互隔离；本对话上传或生成的代码会存放在此处，也可从「其他对话」手动引用。")
                 .font(.system(size: 12.5))
                 .foregroundColor(theme.secondaryText)
                 .multilineTextAlignment(.center)
@@ -296,7 +458,7 @@ struct WorkspaceFilesSheet: View {
         }
     }
 
-    private func fileRow(_ item: WorkspaceFileItem) -> some View {
+    private func fileRow(_ item: WorkspaceFileItem, isFromOtherConversation: Bool) -> some View {
         HStack(spacing: 10) {
             Button {
                 editingFile = item
@@ -328,9 +490,22 @@ struct WorkspaceFilesSheet: View {
             }
             .buttonStyle(.plain)
 
-            if let onAttachFile {
+            if isFromOtherConversation {
                 Button {
-                    onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: item))
+                    importAndAttachFromOtherWorkspace(item)
+                } label: {
+                    Text(onAttachFile == nil ? "引入" : "引用")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(theme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(theme.accent.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            } else if let onAttachFile {
+                Button {
+                    onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: item, conversationId: conversationId))
                     dismiss()
                 } label: {
                     Text("引用")
@@ -357,6 +532,7 @@ struct WorkspaceFilesSheet: View {
 struct WorkspaceFileEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     let item: WorkspaceFileItem
+    var currentConversationId: String? = nil
     let theme: AppThemePalette
     var onAttachFile: ((ChatAttachment) -> Void)? = nil
 
@@ -365,6 +541,17 @@ struct WorkspaceFileEditorSheet: View {
     @State private var isCopied: Bool = false
     @State private var wrapLines: Bool = true
     @State private var errorMessage: String? = nil
+
+    private var fileScopeConversationId: String? {
+        item.conversationId
+    }
+
+    private var isFromOtherWorkspace: Bool {
+        guard let cur = LocalWorkspaceManager.normalizedConversationId(currentConversationId) else {
+            return false
+        }
+        return LocalWorkspaceManager.normalizedConversationId(item.conversationId) != cur
+    }
 
     var body: some View {
         NavigationStack {
@@ -413,22 +600,24 @@ struct WorkspaceFileEditorSheet: View {
                         }
                         .buttonStyle(.plain)
 
-                        Button {
-                            if isEditing {
-                                saveChanges()
-                            } else {
-                                isEditing = true
+                        if !isFromOtherWorkspace {
+                            Button {
+                                if isEditing {
+                                    saveChanges()
+                                } else {
+                                    isEditing = true
+                                }
+                            } label: {
+                                Text(isEditing ? "保存" : "编辑")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(theme.accent)
+                                    .clipShape(Capsule())
                             }
-                        } label: {
-                            Text(isEditing ? "保存" : "编辑")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(theme.accent)
-                                .clipShape(Capsule())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
@@ -465,13 +654,30 @@ struct WorkspaceFileEditorSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     HStack(spacing: 12) {
                         if let onAttachFile {
-                            Button("引用") {
+                            Button(isFromOtherWorkspace ? "引入并引用" : "引用") {
                                 if isEditing {
                                     saveChanges()
                                 }
-                                let latest = LocalWorkspaceManager.shared.item(for: item.relativePath) ?? item
-                                onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: latest))
-                                dismiss()
+                                if isFromOtherWorkspace,
+                                   let targetConvId = currentConversationId {
+                                    do {
+                                        let imported = try LocalWorkspaceManager.shared.importFileFromOtherWorkspace(
+                                            item,
+                                            into: targetConvId
+                                        )
+                                        onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: imported, conversationId: targetConvId))
+                                        dismiss()
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
+                                } else {
+                                    let latest = LocalWorkspaceManager.shared.item(
+                                        for: item.relativePath,
+                                        conversationId: fileScopeConversationId
+                                    ) ?? item
+                                    onAttachFile(ChatAttachment.makeWorkspaceAttachment(from: latest, conversationId: fileScopeConversationId))
+                                    dismiss()
+                                }
                             }
                         }
                         Button("关闭") {
@@ -481,7 +687,10 @@ struct WorkspaceFileEditorSheet: View {
                 }
             }
             .onAppear {
-                text = LocalWorkspaceManager.shared.readRawText(relativePath: item.relativePath) ?? ""
+                text = LocalWorkspaceManager.shared.readRawText(
+                    relativePath: item.relativePath,
+                    conversationId: fileScopeConversationId
+                ) ?? ""
             }
             .alert("保存失败", isPresented: Binding(
                 get: { errorMessage != nil },
@@ -498,7 +707,11 @@ struct WorkspaceFileEditorSheet: View {
 
     private func saveChanges() {
         do {
-            try LocalWorkspaceManager.shared.saveFile(relativePath: item.relativePath, content: text)
+            try LocalWorkspaceManager.shared.saveFile(
+                relativePath: item.relativePath,
+                content: text,
+                conversationId: fileScopeConversationId
+            )
             isEditing = false
         } catch {
             errorMessage = error.localizedDescription
