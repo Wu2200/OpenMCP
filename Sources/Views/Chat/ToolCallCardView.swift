@@ -619,7 +619,7 @@ struct AssistantProcessFoldView: View, Equatable {
                 .layoutPriority(2)
             }
         }
-        .frame(height: hasExpandableContent || isLiveGenerating ? 26 : 20)
+        .frame(height: hasExpandableContent || isLiveGenerating ? 24 : 18)
         .contentShape(Rectangle())
     }
 }
