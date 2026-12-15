@@ -308,17 +308,47 @@ struct AssistantProcessFoldView: View, Equatable {
         }
     }
 
+    private func hasVisibleShimmeringChild(in entries: [ProcessTimelineEntry]) -> Bool {
+        guard isLiveGenerating, isContentVisible else { return false }
+        let displayedEntries: [ProcessTimelineEntry]
+        if isExpanded {
+            if !hasTools && entries.count == 1 {
+                return false
+            }
+            let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, entries.count - Self.recentTimelineLimit)
+            displayedEntries = Array(entries[firstDisplayedIndex...])
+        } else {
+            displayedEntries = Array(entries.suffix(Self.recentTimelineLimit))
+        }
+        return displayedEntries.contains { entry in
+            switch entry {
+            case .reasoning(_, _, _, _, let isStreamingStep):
+                return isStreamingStep
+            case .toolCall(_, _, let call):
+                return call.isExecuting
+            }
+        }
+    }
+
+    private func shouldAnimateHeaderRow(in entries: [ProcessTimelineEntry]) -> Bool {
+        guard isLiveGenerating else { return false }
+        if hasVisibleShimmeringChild(in: entries) {
+            return false
+        }
+        return isActivePhase
+    }
+
     var body: some View {
         let entries = (isExpanded || isShowingLivePreview) ? timelineEntries : []
 
         VStack(alignment: .leading, spacing: 6) {
             if hasExpandableContent {
                 Button(action: handleHeaderTap) {
-                    headerRow
+                    headerRow(entries: entries)
                 }
                 .buttonStyle(.plain)
             } else {
-                headerRow
+                headerRow(entries: entries)
             }
 
             if hasExpandableContent && isExpanded {
@@ -451,10 +481,15 @@ struct AssistantProcessFoldView: View, Equatable {
                                 .foregroundColor(isStreamingStep ? theme.accent : theme.mutedText)
                                 .frame(width: 14, alignment: .center)
 
-                            Text(isStreamingStep ? "深度思考中" : "思考内容")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(isStreamingStep ? theme.primaryText : theme.secondaryText)
-                                .lineLimit(1)
+                            ShimmeringStatusText(
+                                text: isStreamingStep ? "深度思考中" : "思考内容",
+                                font: .system(size: 12, weight: .medium),
+                                baseColor: isStreamingStep ? theme.primaryText : theme.secondaryText,
+                                highlightColor: theme.accent,
+                                peakColor: theme.isDark ? .white : .white.opacity(0.95),
+                                isDark: theme.isDark,
+                                isAnimating: isStreamingStep
+                            )
 
                             Spacer(minLength: 4)
 
@@ -498,10 +533,15 @@ struct AssistantProcessFoldView: View, Equatable {
                                     .foregroundColor(call.error != nil ? .orange : (call.isExecuting ? theme.accent : theme.mutedText))
                                     .frame(width: 14, alignment: .center)
 
-                                Text(ToolCallSummaryGroupView.cleanToolDisplayName(call.name))
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .foregroundColor(call.isExecuting ? theme.primaryText : theme.secondaryText)
-                                    .lineLimit(1)
+                                ShimmeringStatusText(
+                                    text: ToolCallSummaryGroupView.cleanToolDisplayName(call.name),
+                                    font: .system(size: 12, weight: .medium, design: .monospaced),
+                                    baseColor: call.isExecuting ? theme.primaryText : theme.secondaryText,
+                                    highlightColor: theme.accent,
+                                    peakColor: theme.isDark ? .white : .white.opacity(0.95),
+                                    isDark: theme.isDark,
+                                    isAnimating: call.isExecuting
+                                )
 
                                 Spacer(minLength: 4)
 
@@ -566,8 +606,9 @@ struct AssistantProcessFoldView: View, Equatable {
         }
     }
 
-    private var headerRow: some View {
-        HStack(spacing: 6) {
+    private func headerRow(entries: [ProcessTimelineEntry]) -> some View {
+        let animateHeader = shouldAnimateHeaderRow(in: entries)
+        return HStack(spacing: 6) {
             if hasExpandableContent || isLiveGenerating {
                 Image(systemName: statusIconName)
                     .font(.system(size: 11.5, weight: .medium))
@@ -581,7 +622,7 @@ struct AssistantProcessFoldView: View, Equatable {
                     highlightColor: theme.accent,
                     peakColor: theme.isDark ? .white : .white.opacity(0.95),
                     isDark: theme.isDark,
-                    isAnimating: isLiveGenerating
+                    isAnimating: animateHeader
                 )
 
                 if anyExecuting && hasTools {
@@ -699,10 +740,15 @@ private struct ReasoningTimelineRowView: View {
                         .foregroundColor(isStreamingStep ? theme.accent : theme.mutedText)
                         .frame(width: 14, alignment: .center)
 
-                    Text(isStreamingStep ? "深度思考中" : "思考内容")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(isStreamingStep ? theme.primaryText : theme.secondaryText)
-                        .lineLimit(1)
+                    ShimmeringStatusText(
+                        text: isStreamingStep ? "深度思考中" : "思考内容",
+                        font: .system(size: 12, weight: .medium),
+                        baseColor: isStreamingStep ? theme.primaryText : theme.secondaryText,
+                        highlightColor: theme.accent,
+                        peakColor: theme.isDark ? .white : .white.opacity(0.95),
+                        isDark: theme.isDark,
+                        isAnimating: isStreamingStep
+                    )
 
                     Spacer(minLength: 4)
 
@@ -791,10 +837,15 @@ struct ToolCallCardView: View {
                             .frame(width: 14, alignment: .center)
                     }
 
-                    Text(ToolCallSummaryGroupView.cleanToolDisplayName(toolCall.name))
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundColor(theme.primaryText)
-                        .lineLimit(1)
+                    ShimmeringStatusText(
+                        text: ToolCallSummaryGroupView.cleanToolDisplayName(toolCall.name),
+                        font: .system(size: 12, weight: .medium, design: .monospaced),
+                        baseColor: theme.primaryText,
+                        highlightColor: theme.accent,
+                        peakColor: theme.isDark ? .white : .white.opacity(0.95),
+                        isDark: theme.isDark,
+                        isAnimating: toolCall.isExecuting
+                    )
 
                     Spacer(minLength: 4)
 
