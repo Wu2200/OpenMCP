@@ -153,7 +153,8 @@ enum ChatListRowBuilder {
         editingTurnId: String?,
         statusText: String,
         thinkingStartTime: Date?,
-        errorMessage: String?
+        errorMessage: String?,
+        conversationId: String? = nil
     ) -> [ChatListRowItem] {
         var items: [ChatListRowItem] = []
         items.reserveCapacity(turns.count * 3 + 2)
@@ -195,7 +196,7 @@ enum ChatListRowBuilder {
 
             let hasProcess = !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let trimmedText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            let segments = trimmedText.isEmpty ? [] : MarkdownRenderCache.shared.segments(for: turn.content, theme: theme)
+            let segments = trimmedText.isEmpty ? [] : MarkdownRenderCache.shared.segments(for: turn.content, theme: theme, conversationId: conversationId)
             let showTopProcessBar = hasProcess || (!segments.isEmpty && turn.totalDurationSeconds != nil)
 
             if showTopProcessBar {
@@ -940,6 +941,7 @@ private final class ChatDividerTableViewCell: UITableViewCell {
 }
 
 private struct ChatRowHostedView: View {
+    let conversationId: String
     let item: ChatListRowItem
     let theme: AppThemePalette
     let rowAvailableWidth: CGFloat
@@ -1159,6 +1161,7 @@ private struct ChatRowHostedView: View {
         .environment(\.chatCellLayoutInvalidator, onIntrinsicLayoutInvalidated)
         .environment(\.chatAttachmentPreviewer, onPreviewAttachment)
         .environment(\.workspaceFileOpener, onOpenWorkspaceFile)
+        .environment(\.chatConversationId, conversationId)
     }
 }
 
@@ -1750,7 +1753,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             )
 
             if hasBodyText {
-                let segments = MarkdownRenderCache.shared.streamingSegments(for: currentText, theme: theme)
+                let segments = MarkdownRenderCache.shared.streamingSegments(for: currentText, theme: theme, conversationId: conversationId)
                 for (segIdx, seg) in segments.enumerated() {
                     let isLastSeg = (segIdx == segments.count - 1)
                     let topInset: CGFloat = (segIdx == 0) ? 2 : 4
@@ -1831,14 +1834,15 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             }
         }
         guard !tablePayloads.isEmpty else { return }
+        let convId = conversationId
         Self.markdownPrewarmQueue.async {
             for payload in tablePayloads {
-                for h in payload.headers where MarkdownParser.mayNeedRichInlineParsing(h) {
-                    _ = MarkdownRenderCache.shared.nsCellText(h, isHeader: true, alignment: .leading, theme: currentTheme)
+                for h in payload.headers where MarkdownParser.mayNeedRichInlineParsing(h, conversationId: convId) {
+                    _ = MarkdownRenderCache.shared.nsCellText(h, isHeader: true, alignment: .leading, theme: currentTheme, conversationId: convId)
                 }
                 for row in payload.rows {
-                    for cell in row where MarkdownParser.mayNeedRichInlineParsing(cell) {
-                        _ = MarkdownRenderCache.shared.nsCellText(cell, isHeader: false, alignment: .leading, theme: currentTheme)
+                    for cell in row where MarkdownParser.mayNeedRichInlineParsing(cell, conversationId: convId) {
+                        _ = MarkdownRenderCache.shared.nsCellText(cell, isHeader: false, alignment: .leading, theme: currentTheme, conversationId: convId)
                     }
                 }
             }
@@ -2527,6 +2531,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     ) -> ChatRowHostedView {
         let itemFoldState: TurnFoldState = item.turnId.map { foldState(for: $0) } ?? TurnFoldState()
         return ChatRowHostedView(
+            conversationId: conversationId,
             item: item,
             theme: theme,
             rowAvailableWidth: width,
