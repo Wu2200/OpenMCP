@@ -733,7 +733,7 @@ class AgentCoordinator: ObservableObject {
         thinkingStartTime = turnStartDate
         statusText = "等待响应"
 
-        LocalWorkspaceManager.shared.refreshFiles()
+        LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableMCPTools = prepared.tools
@@ -764,7 +764,7 @@ class AgentCoordinator: ObservableObject {
             )
             let combinedExtraNotice = Self.combineExtraSystemNotices(
                 mcpCatalogNotice,
-                LocalWorkspaceManager.shared.catalogNotice()
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
             )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
@@ -931,7 +931,11 @@ class AgentCoordinator: ObservableObject {
                         var toolOutput = ""
                         if LocalWorkspaceTools.isWorkspaceTool(call.name) {
                             let callStart = CFAbsoluteTimeGetCurrent()
-                            let execResult = LocalWorkspaceTools.execute(name: call.name, argumentsJSON: call.arguments)
+                            let execResult = LocalWorkspaceTools.execute(
+                                name: call.name,
+                                argumentsJSON: call.arguments,
+                                conversationId: conversationId
+                            )
                             let duration = CFAbsoluteTimeGetCurrent() - callStart
                             let callElapsed = String(format: "%.2fs", duration)
                             toolOutput = execResult.output
@@ -1060,7 +1064,7 @@ class AgentCoordinator: ObservableObject {
                         )
                         let nextExtraNotice = Self.combineExtraSystemNotices(
                             mcpCatalogNotice,
-                            LocalWorkspaceManager.shared.catalogNotice()
+                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
                         )
                         ContextTokenStore.shared.refreshBaseline(
                             conversation: conversation,
