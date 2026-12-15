@@ -22,6 +22,7 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
     var imageDataBase64: String? = nil
     var textContent: String? = nil
     var workspacePath: String? = nil
+    var workspaceConversationId: String? = nil
     var cachedLineCount: Int? = nil
 
     var formattedByteSize: String {
@@ -53,7 +54,11 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
             } else {
                 fallback = "本地文件 · \(formattedByteSize)"
             }
-            return LocalWorkspaceManager.liveSummaryText(for: wp, fallback: fallback)
+            return LocalWorkspaceManager.liveSummaryText(
+                for: wp,
+                conversationId: workspaceConversationId,
+                fallback: fallback
+            )
         }
         if let text = textContent, !text.isEmpty {
             return "\(text.count) 字符 · \(lineCount) 行 · \(formattedByteSize)"
@@ -108,7 +113,7 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
         )
     }
 
-    static func makeWorkspaceAttachment(from item: WorkspaceFileItem) -> ChatAttachment {
+    static func makeWorkspaceAttachment(from item: WorkspaceFileItem, conversationId: String? = nil) -> ChatAttachment {
         ChatAttachment(
             kind: .file,
             fileName: item.name,
@@ -116,6 +121,7 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
             fileSize: item.fileSize,
             textContent: nil,
             workspacePath: item.relativePath,
+            workspaceConversationId: conversationId ?? item.conversationId,
             cachedLineCount: item.lineCount
         )
     }
