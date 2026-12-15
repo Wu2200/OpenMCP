@@ -9,6 +9,10 @@ private struct WorkspaceFileOpenerKey: EnvironmentKey {
     static let defaultValue: (String) -> Void = { _ in }
 }
 
+private struct ChatConversationIdKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
 extension EnvironmentValues {
     var chatAttachmentPreviewer: (ChatAttachment) -> Void {
         get { self[ChatAttachmentPreviewerKey.self] }
@@ -18,6 +22,11 @@ extension EnvironmentValues {
     var workspaceFileOpener: (String) -> Void {
         get { self[WorkspaceFileOpenerKey.self] }
         set { self[WorkspaceFileOpenerKey.self] = newValue }
+    }
+
+    var chatConversationId: String? {
+        get { self[ChatConversationIdKey.self] }
+        set { self[ChatConversationIdKey.self] = newValue }
     }
 }
 
@@ -306,27 +315,28 @@ final class MarkdownRenderCache {
         return parsed
     }
 
-    func prewarm(content: String, theme: AppThemePalette) {
+    func prewarm(content: String, theme: AppThemePalette, conversationId: String? = nil) {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, content.utf8.count <= 256_000 else { return }
-        let builtSegments = segments(for: content, theme: theme)
+        let builtSegments = segments(for: content, theme: theme, conversationId: conversationId)
         for segment in builtSegments {
             if case .table(_, let headers, _, let rows) = segment {
                 for h in headers {
-                    _ = nsCellText(h, isHeader: true, alignment: .leading, theme: theme)
+                    _ = nsCellText(h, isHeader: true, alignment: .leading, theme: theme, conversationId: conversationId)
                 }
                 for row in rows {
                     for cell in row {
-                        _ = nsCellText(cell, isHeader: false, alignment: .leading, theme: theme)
+                        _ = nsCellText(cell, isHeader: false, alignment: .leading, theme: theme, conversationId: conversationId)
                     }
                 }
             }
         }
     }
 
-    func segments(for content: String, theme: AppThemePalette) -> [MarkdownDisplaySegment] {
-        let wsVer = LocalWorkspaceManager.workspaceVersion()
-        let cacheKey = "\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(content.utf8.count)|\(content.hashValue)" as NSString
+    func segments(for content: String, theme: AppThemePalette, conversationId: String? = nil) -> [MarkdownDisplaySegment] {
+        let wsScope = conversationId ?? "__legacy__"
+        let wsVer = LocalWorkspaceManager.workspaceVersion(for: conversationId)
+        let cacheKey = "\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(content.utf8.count)|\(content.hashValue)" as NSString
         if content.utf8.count <= 256_000,
            let cached = segmentCache.object(forKey: cacheKey),
            cached.source == content {
@@ -342,9 +352,9 @@ final class MarkdownRenderCache {
         func flushProse() {
             guard !proseBuffer.isEmpty else { return }
             let firstId = proseBuffer[0].id
-            let combined = buildProseAttributedString(from: proseBuffer, theme: theme)
+            let combined = buildProseAttributedString(from: proseBuffer, theme: theme, conversationId: conversationId)
             let rawText = combined.string
-            let segKey = "prose|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(firstId)|\(combined.length)|\(rawText.hashValue)"
+            let segKey = "prose|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(firstId)|\(combined.length)|\(rawText.hashValue)"
             result.append(.prose(id: firstId, text: CachedNSAttributedText(key: segKey, sourceText: rawText, attr: combined)))
             proseBuffer.removeAll(keepingCapacity: true)
         }
@@ -366,9 +376,10 @@ final class MarkdownRenderCache {
                     headIndent: 0,
                     theme: theme,
                     isSecondary: true,
-                    alignment: .natural
+                    alignment: .natural,
+                    conversationId: conversationId
                 )
-                let segKey = "bq|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(id)|\(attr.length)|\(text.hashValue)"
+                let segKey = "bq|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(id)|\(attr.length)|\(text.hashValue)"
                 result.append(.blockquote(id: id, text: CachedNSAttributedText(key: segKey, sourceText: text, attr: attr)))
             case .codeBlock(let id, let language, let code):
                 flushProse()
@@ -389,8 +400,9 @@ final class MarkdownRenderCache {
         return result
     }
 
-    func streamingSegments(for content: String, theme: AppThemePalette) -> [MarkdownDisplaySegment] {
-        let wsVer = LocalWorkspaceManager.workspaceVersion()
+    func streamingSegments(for content: String, theme: AppThemePalette, conversationId: String? = nil) -> [MarkdownDisplaySegment] {
+        let wsScope = conversationId ?? "__legacy__"
+        let wsVer = LocalWorkspaceManager.workspaceVersion(for: conversationId)
         let parsed = blocks(for: content, isStreaming: true)
         guard !parsed.isEmpty else { return [] }
 
@@ -402,11 +414,11 @@ final class MarkdownRenderCache {
             switch block {
             case .heading(let id, let level, let rawText):
                 let text = isLast ? MarkdownParser.stabilizeStreamingInline(rawText) : rawText
-                let cacheKey = "shdr|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(id)|\(level)|\(text.utf8.count)|\(text.hashValue)" as NSString
+                let cacheKey = "shdr|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(id)|\(level)|\(text.utf8.count)|\(text.hashValue)" as NSString
                 if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == text {
                     result.append(.prose(id: id, text: box.cached))
                 } else {
-                    let attr = buildProseAttributedString(from: [.heading(id: id, level: level, text: text)], theme: theme)
+                    let attr = buildProseAttributedString(from: [.heading(id: id, level: level, text: text)], theme: theme, conversationId: conversationId)
                     let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: text, attr: attr)
                     if !isLast && text.utf8.count < 24_000 {
                         streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
@@ -416,11 +428,11 @@ final class MarkdownRenderCache {
 
             case .paragraph(let id, let rawText):
                 let text = isLast ? MarkdownParser.stabilizeStreamingInline(rawText) : rawText
-                let cacheKey = "spara|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(id)|\(text.utf8.count)|\(text.hashValue)" as NSString
+                let cacheKey = "spara|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(id)|\(text.utf8.count)|\(text.hashValue)" as NSString
                 if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == text {
                     result.append(.prose(id: id, text: box.cached))
                 } else {
-                    let attr = buildProseAttributedString(from: [.paragraph(id: id, text: text)], theme: theme)
+                    let attr = buildProseAttributedString(from: [.paragraph(id: id, text: text)], theme: theme, conversationId: conversationId)
                     let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: text, attr: attr)
                     if !isLast && text.utf8.count < 24_000 {
                         streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
@@ -434,11 +446,11 @@ final class MarkdownRenderCache {
                     items[lastIdx].text = MarkdownParser.stabilizeStreamingInline(items[lastIdx].text)
                 }
                 let joinedSource = items.map { "\($0.indent):\($0.text)" }.joined(separator: "\n")
-                let cacheKey = "slist|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(id)|\(items.count)|\(joinedSource.utf8.count)|\(joinedSource.hashValue)" as NSString
+                let cacheKey = "slist|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(id)|\(items.count)|\(joinedSource.utf8.count)|\(joinedSource.hashValue)" as NSString
                 if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == joinedSource {
                     result.append(.prose(id: id, text: box.cached))
                 } else {
-                    let attr = buildProseAttributedString(from: [.list(id: id, items: items)], theme: theme)
+                    let attr = buildProseAttributedString(from: [.list(id: id, items: items)], theme: theme, conversationId: conversationId)
                     let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: joinedSource, attr: attr)
                     if !isLast && joinedSource.utf8.count < 24_000 {
                         streamingBlockSegCache.setObject(CachedSegmentTextBox(cached: cached), forKey: cacheKey)
@@ -448,7 +460,7 @@ final class MarkdownRenderCache {
 
             case .blockquote(let id, let rawText):
                 let text = isLast ? MarkdownParser.stabilizeStreamingInline(rawText) : rawText
-                let cacheKey = "sbq|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(id)|\(text.utf8.count)|\(text.hashValue)" as NSString
+                let cacheKey = "sbq|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(id)|\(text.utf8.count)|\(text.hashValue)" as NSString
                 if !isLast, let box = streamingBlockSegCache.object(forKey: cacheKey), box.cached.sourceText == text {
                     result.append(.blockquote(id: id, text: box.cached))
                 } else {
@@ -463,7 +475,8 @@ final class MarkdownRenderCache {
                         headIndent: 0,
                         theme: theme,
                         isSecondary: true,
-                        alignment: .natural
+                        alignment: .natural,
+                        conversationId: conversationId
                     )
                     let cached = CachedNSAttributedText(key: cacheKey as String, sourceText: text, attr: attr)
                     if !isLast && text.utf8.count < 24_000 {
@@ -485,7 +498,11 @@ final class MarkdownRenderCache {
         return result
     }
 
-    private func buildProseAttributedString(from proseBlocks: [MarkdownBlock], theme: AppThemePalette) -> NSAttributedString {
+    private func buildProseAttributedString(
+        from proseBlocks: [MarkdownBlock],
+        theme: AppThemePalette,
+        conversationId: String? = nil
+    ) -> NSAttributedString {
         let out = NSMutableAttributedString()
         let newline = NSAttributedString(string: "\n")
 
@@ -517,7 +534,8 @@ final class MarkdownRenderCache {
                     headIndent: 0,
                     theme: theme,
                     isSecondary: false,
-                    alignment: .natural
+                    alignment: .natural,
+                    conversationId: conversationId
                 )
                 out.append(attr)
 
@@ -533,7 +551,8 @@ final class MarkdownRenderCache {
                     headIndent: 0,
                     theme: theme,
                     isSecondary: false,
-                    alignment: .natural
+                    alignment: .natural,
+                    conversationId: conversationId
                 )
                 out.append(attr)
 
@@ -594,7 +613,8 @@ final class MarkdownRenderCache {
                         headIndent: baseLeft + markerWidth,
                         theme: theme,
                         isSecondary: false,
-                        alignment: .natural
+                        alignment: .natural,
+                        conversationId: conversationId
                     )
                     out.append(markerAttr)
                     out.append(bodyAttr)
@@ -634,7 +654,8 @@ final class MarkdownRenderCache {
         _ text: String,
         isHeader: Bool,
         alignment: HorizontalAlignment,
-        theme: AppThemePalette
+        theme: AppThemePalette,
+        conversationId: String? = nil
     ) -> NSAttributedString {
         let fontSize: CGFloat = isHeader ? 13 : 13.5
         let weight: UIFont.Weight = isHeader ? .semibold : .regular
@@ -656,7 +677,8 @@ final class MarkdownRenderCache {
             headIndent: 0,
             theme: theme,
             isSecondary: false,
-            alignment: nsAlign
+            alignment: nsAlign,
+            conversationId: conversationId
         )
     }
 
@@ -671,10 +693,12 @@ final class MarkdownRenderCache {
         headIndent: CGFloat,
         theme: AppThemePalette,
         isSecondary: Bool,
-        alignment: NSTextAlignment
+        alignment: NSTextAlignment,
+        conversationId: String? = nil
     ) -> NSAttributedString {
-        let wsVer = LocalWorkspaceManager.workspaceVersion()
-        let key = "\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(Int(fontSize * 10))|\(Int(baseWeight.rawValue * 100))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(paragraphSpacingBefore * 10))|\(Int(firstLineHeadIndent))|\(Int(headIndent))|\(isSecondary ? 1 : 0)|\(alignment.rawValue)|\(input)" as NSString
+        let wsScope = conversationId ?? "__legacy__"
+        let wsVer = LocalWorkspaceManager.workspaceVersion(for: conversationId)
+        let key = "\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(Int(fontSize * 10))|\(Int(baseWeight.rawValue * 100))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(paragraphSpacingBefore * 10))|\(Int(firstLineHeadIndent))|\(Int(headIndent))|\(isSecondary ? 1 : 0)|\(alignment.rawValue)|\(input)" as NSString
         if input.utf8.count < 24_000, let cached = nsAttrCache.object(forKey: key) {
             return cached.attr
         }
@@ -690,7 +714,7 @@ final class MarkdownRenderCache {
         let baseColor = isSecondary ? UIColor(theme.secondaryText) : UIColor(theme.primaryText)
         let baseFont = UIFont.systemFont(ofSize: fontSize, weight: baseWeight)
 
-        guard MarkdownParser.mayNeedRichInlineParsing(input) else {
+        guard MarkdownParser.mayNeedRichInlineParsing(input, conversationId: conversationId) else {
             let plain = NSAttributedString(
                 string: input,
                 attributes: [
@@ -772,16 +796,16 @@ final class MarkdownRenderCache {
 
             if let url = run.link {
                 let resolvedWSPath: String? = {
-                    if let path = WorkspaceLinkCodec.relativePath(from: url) {
-                        return path
+                    if let decoded = WorkspaceLinkCodec.decoded(from: url) {
+                        return decoded.path
                     }
                     if url.scheme == nil {
-                        return LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath)
+                        return LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath, conversationId: conversationId)
                     }
                     return nil
                 }()
                 if let matchedPath = resolvedWSPath,
-                   let wsURL = WorkspaceLinkCodec.url(for: matchedPath) {
+                   let wsURL = WorkspaceLinkCodec.url(for: matchedPath, conversationId: conversationId) {
                     result.append(
                         Self.workspaceFileAttributedString(
                             displayText: segmentText,
@@ -804,8 +828,8 @@ final class MarkdownRenderCache {
             }
 
             if isCodeRun,
-               let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(segmentText),
-               let wsURL = WorkspaceLinkCodec.url(for: matchedPath) {
+               let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(segmentText, conversationId: conversationId),
+               let wsURL = WorkspaceLinkCodec.url(for: matchedPath, conversationId: conversationId) {
                 result.append(
                     Self.workspaceFileAttributedString(
                         displayText: segmentText,
@@ -820,14 +844,14 @@ final class MarkdownRenderCache {
             }
 
             if !isCodeRun {
-                let matches = MarkdownParser.workspaceMentionMatches(in: segmentText)
+                let matches = MarkdownParser.workspaceMentionMatches(in: segmentText, conversationId: conversationId)
                 if !matches.isEmpty {
                     var cursor = segmentText.startIndex
                     for match in matches {
                         if cursor < match.range.lowerBound {
                             result.append(NSAttributedString(string: String(segmentText[cursor..<match.range.lowerBound]), attributes: attrs))
                         }
-                        if let wsURL = WorkspaceLinkCodec.url(for: match.relativePath) {
+                        if let wsURL = WorkspaceLinkCodec.url(for: match.relativePath, conversationId: conversationId) {
                             result.append(
                                 Self.workspaceFileAttributedString(
                                     displayText: String(segmentText[match.range]),
@@ -958,10 +982,12 @@ final class MarkdownRenderCache {
     func richInline(
         for normalizedInput: String,
         fontSize: CGFloat,
-        theme: AppThemePalette
+        theme: AppThemePalette,
+        conversationId: String? = nil
     ) -> (attr: AttributedString, urls: [URL]) {
-        let wsVer = LocalWorkspaceManager.workspaceVersion()
-        let cacheKey = "\(theme.backgroundHex)-\(theme.accentHex)-ws\(wsVer)-\(Int(fontSize * 10))-\(normalizedInput)" as NSString
+        let wsScope = conversationId ?? "__legacy__"
+        let wsVer = LocalWorkspaceManager.workspaceVersion(for: conversationId)
+        let cacheKey = "\(theme.backgroundHex)-\(theme.accentHex)-ws\(wsScope)#\(wsVer)-\(Int(fontSize * 10))-\(normalizedInput)" as NSString
         if normalizedInput.utf8.count < 24_000, let cached = attrCache.object(forKey: cacheKey) {
             return (cached.attr, cached.urls)
         }
@@ -995,8 +1021,8 @@ final class MarkdownRenderCache {
             }
             if let url = run.link {
                 if url.scheme == nil,
-                   let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath),
-                   let wsURL = WorkspaceLinkCodec.url(for: matchedPath) {
+                   let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath, conversationId: conversationId),
+                   let wsURL = WorkspaceLinkCodec.url(for: matchedPath, conversationId: conversationId) {
                     workspaceLinkEdits.append((range: range, url: wsURL))
                 } else {
                     attr[range].foregroundColor = linkFg
@@ -1010,16 +1036,16 @@ final class MarkdownRenderCache {
             }
             if isCode {
                 let codeText = String(attr[range].characters)
-                if let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(codeText),
-                   let wsURL = WorkspaceLinkCodec.url(for: matchedPath) {
+                if let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(codeText, conversationId: conversationId),
+                   let wsURL = WorkspaceLinkCodec.url(for: matchedPath, conversationId: conversationId) {
                     workspaceLinkEdits.append((range: range, url: wsURL))
                 }
                 continue
             }
             let segmentText = String(attr[range].characters)
-            let matches = MarkdownParser.workspaceMentionMatches(in: segmentText)
+            let matches = MarkdownParser.workspaceMentionMatches(in: segmentText, conversationId: conversationId)
             for match in matches {
-                guard let wsURL = WorkspaceLinkCodec.url(for: match.relativePath) else { continue }
+                guard let wsURL = WorkspaceLinkCodec.url(for: match.relativePath, conversationId: conversationId) else { continue }
                 let startOffset = segmentText.distance(from: segmentText.startIndex, to: match.range.lowerBound)
                 let endOffset = segmentText.distance(from: segmentText.startIndex, to: match.range.upperBound)
                 let subStart = attr.characters.index(range.lowerBound, offsetBy: startOffset)
@@ -1044,13 +1070,14 @@ final class MarkdownRenderCache {
         for text: String,
         fontSize: CGFloat,
         theme: AppThemePalette,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        conversationId: String? = nil
     ) -> AttributedString {
         let normalizedInput = isStreaming ? MarkdownParser.stabilizeStreamingInline(text) : text
-        if !MarkdownParser.mayNeedRichInlineParsing(normalizedInput) {
+        if !MarkdownParser.mayNeedRichInlineParsing(normalizedInput, conversationId: conversationId) {
             return AttributedString(normalizedInput)
         }
-        return richInline(for: normalizedInput, fontSize: fontSize, theme: theme).attr
+        return richInline(for: normalizedInput, fontSize: fontSize, theme: theme, conversationId: conversationId).attr
     }
 }
 
@@ -1206,6 +1233,7 @@ private struct MarkdownLinkCopyContextMenu: ViewModifier {
 }
 
 struct MarkdownDocumentView: View {
+    @Environment(\.chatConversationId) private var conversationId
     let content: String
     let theme: AppThemePalette
     var contentWidth: CGFloat? = nil
@@ -1234,7 +1262,7 @@ struct MarkdownDocumentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
         } else {
-            let segments = MarkdownRenderCache.shared.segments(for: content, theme: theme)
+            let segments = MarkdownRenderCache.shared.segments(for: content, theme: theme, conversationId: conversationId)
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(segments) { segment in
                     switch segment {
@@ -1596,6 +1624,7 @@ private struct StreamingSoftRevealText: View {
 }
 
 struct MarkdownInlineText: View, Equatable {
+    @Environment(\.chatConversationId) private var conversationId
     let text: String
     var fontSize: CGFloat = 15
     var weight: Font.Weight = .regular
@@ -1615,11 +1644,11 @@ struct MarkdownInlineText: View, Equatable {
     var body: some View {
         let normalizedInput = isStreaming ? MarkdownParser.stabilizeStreamingInline(text) : text
         let baseColor: Color = isSecondary ? theme.secondaryText : theme.primaryText
-        let needsRich = MarkdownParser.mayNeedRichInlineParsing(normalizedInput)
+        let needsRich = MarkdownParser.mayNeedRichInlineParsing(normalizedInput, conversationId: conversationId)
 
         if isStreaming {
             let rich: (attr: AttributedString, urls: [URL]) = needsRich
-                ? MarkdownRenderCache.shared.richInline(for: normalizedInput, fontSize: fontSize, theme: theme)
+                ? MarkdownRenderCache.shared.richInline(for: normalizedInput, fontSize: fontSize, theme: theme, conversationId: conversationId)
                 : (AttributedString(normalizedInput), [])
             StreamingSoftRevealText(
                 attributedText: rich.attr,
@@ -1638,7 +1667,8 @@ struct MarkdownInlineText: View, Equatable {
             let rich = MarkdownRenderCache.shared.richInline(
                 for: normalizedInput,
                 fontSize: fontSize,
-                theme: theme
+                theme: theme,
+                conversationId: conversationId
             )
             Text(rich.attr)
                 .font(.system(size: fontSize, weight: weight))
@@ -1651,6 +1681,7 @@ struct MarkdownInlineText: View, Equatable {
 }
 
 struct MarkdownTableView: View {
+    @Environment(\.chatConversationId) private var conversationId
     let headers: [String]
     let alignments: [HorizontalAlignment]
     let rows: [[String]]
@@ -1758,9 +1789,10 @@ struct MarkdownTableView: View {
 
     @ViewBuilder
     private func cellContent(text: String, isHeader: Bool, alignment: HorizontalAlignment) -> some View {
-        let attr = MarkdownRenderCache.shared.nsCellText(text, isHeader: isHeader, alignment: alignment, theme: theme)
-        let wsVer = LocalWorkspaceManager.workspaceVersion()
-        let key = "tbl|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsVer)|\(isHeader ? 1 : 0)|\(text.hashValue)|\(text.utf8.count)"
+        let attr = MarkdownRenderCache.shared.nsCellText(text, isHeader: isHeader, alignment: alignment, theme: theme, conversationId: conversationId)
+        let wsScope = conversationId ?? "__legacy__"
+        let wsVer = LocalWorkspaceManager.workspaceVersion(for: conversationId)
+        let key = "tbl|\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(isHeader ? 1 : 0)|\(text.hashValue)|\(text.utf8.count)"
         SelectableRichTextView(
             attributedText: attr,
             renderKey: key,
@@ -1804,8 +1836,8 @@ enum MarkdownParser {
             || v == 0x2D
     }
 
-    static func workspaceMentionMatches(in text: String) -> [WorkspaceMentionMatch] {
-        let searchTerms = LocalWorkspaceManager.workspaceLinkSearchTerms()
+    static func workspaceMentionMatches(in text: String, conversationId: String? = nil) -> [WorkspaceMentionMatch] {
+        let searchTerms = LocalWorkspaceManager.workspaceLinkSearchTerms(for: conversationId)
         guard !searchTerms.isEmpty, !text.isEmpty else { return [] }
         var occupied: [Range<String.Index>] = []
         var matches: [WorkspaceMentionMatch] = []
@@ -1837,7 +1869,7 @@ enum MarkdownParser {
     }
 
     /// 零分配 UTF-8 扫描：判断字符串是否可能包含任何 Markdown 内联标记或缩进/自动链接
-    static func mayNeedRichInlineParsing(_ text: String) -> Bool {
+    static func mayNeedRichInlineParsing(_ text: String, conversationId: String? = nil) -> Bool {
         let utf8 = text.utf8
         guard let first = utf8.first else { return false }
         if first == 0x20 || first == 0x09 {
@@ -1863,7 +1895,7 @@ enum MarkdownParser {
         if hasSlash && (text.contains("http://") || text.contains("https://") || text.contains("github.com/")) {
             return true
         }
-        let searchTerms = LocalWorkspaceManager.workspaceLinkSearchTerms()
+        let searchTerms = LocalWorkspaceManager.workspaceLinkSearchTerms(for: conversationId)
         if !searchTerms.isEmpty {
             for entry in searchTerms where text.contains(entry.term) {
                 return true
