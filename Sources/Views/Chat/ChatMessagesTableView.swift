@@ -213,7 +213,7 @@ enum ChatListRowBuilder {
             }
 
             for (segIdx, seg) in segments.enumerated() {
-                let topInset: CGFloat = (segIdx == 0) ? (showTopProcessBar ? 4 : 3) : 4
+                let topInset: CGFloat = (segIdx == 0) ? (showTopProcessBar ? 2 : 3) : 4
                 let bottomInset: CGFloat = (segIdx == segments.count - 1) ? 3 : 4
                 let segRowId = "seg_\(turn.id)_\(seg.id)_\(segIdx)"
 
@@ -406,12 +406,12 @@ private final class ChatRowHeightCache {
             let trimmedR = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasProcess = !turn.toolCalls.isEmpty || !trimmedR.isEmpty
             if !hasProcess {
-                return 35
+                return 30
             }
             if hasBodyText && !foldState.isProcessExpanded {
-                return 35
+                return 30
             }
-            var total: CGFloat = 39
+            var total: CGFloat = 37
             let entriesCount = turn.toolCalls.count + max(trimmedR.isEmpty ? 0 : 1, turn.steps.filter { !$0.trimmedReasoning.isEmpty }.count)
             total += CGFloat(min(4, entriesCount)) * 28
             return total
@@ -422,10 +422,10 @@ private final class ChatRowHeightCache {
         case .assistantProcess(_, let toolCalls, let reasoningContent, let steps, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if toolCalls.isEmpty && !hasReasoning {
-                return 29
+                return 24
             }
             if !foldState.isProcessExpanded {
-                return 35
+                return 30
             }
             if toolCalls.isEmpty && hasReasoning && steps.filter({ !$0.trimmedReasoning.isEmpty }).count <= 1 {
                 return 36 + min(480, max(60, CGFloat(reasoningContent.count) * 0.25))
@@ -1739,7 +1739,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 let segments = MarkdownRenderCache.shared.streamingSegments(for: currentText, theme: theme)
                 for (segIdx, seg) in segments.enumerated() {
                     let isLastSeg = (segIdx == segments.count - 1)
-                    let topInset: CGFloat = 4
+                    let topInset: CGFloat = (segIdx == 0) ? 2 : 4
                     let bottomInset: CGFloat = isLastSeg ? 6 : 4
                     let segRowId = "sseg_\(turn.id)_\(seg.kindTag)_\(seg.id)"
 
@@ -1867,7 +1867,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private func verticalInsets(for item: ChatListRowItem) -> (top: CGFloat, bottom: CGFloat) {
         switch item {
         case .assistantProcess, .streamingProcess:
-            return (4, 3)
+            return (4, 2)
         case .assistantProse(_, _, _, let top, let bottom, _),
              .assistantBlockquote(_, _, _, let top, let bottom, _),
              .assistantCode(_, _, _, _, let top, let bottom, _),
@@ -2428,10 +2428,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if toolCalls.isEmpty && !hasReasoning {
-                return 29
+                return 24
             }
             if !foldState(for: turnId).isProcessExpanded {
-                return 35
+                return 30
             }
             let width = rowAvailableWidth
             let key = stateKey(for: item)
@@ -2442,10 +2442,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .streamingProcess(let turn, _, _, let hasBodyText, let liveReasoning, _, _, _):
             let hasProcess = !turn.toolCalls.isEmpty || !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if !hasProcess {
-                return 35
+                return 30
             }
             if hasBodyText && !foldState(for: turn.id).isProcessExpanded {
-                return 35
+                return 30
             }
             return UITableView.automaticDimension
         case .userTurn(_, let isEditing, _):
@@ -2644,10 +2644,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _) = item {
                 let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 if toolCalls.isEmpty && !hasReasoning {
-                    return 29
+                    return 24
                 }
                 if !foldState(for: turnId).isProcessExpanded {
-                    return 35
+                    return 30
                 }
             }
             return ChatRowHeightCache.shared.height(
