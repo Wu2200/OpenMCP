@@ -582,6 +582,7 @@ struct CodeBlockCard: View {
     var cardWidth: CGFloat? = nil
     var isStreaming: Bool = false
     @Environment(\.chatAttachmentPreviewer) private var previewAttachment
+    @Environment(\.chatConversationId) private var conversationId
     @State private var copied: Bool = false
     @State private var savedToWorkspace: Bool = false
     @State private var showingSaveAlert: Bool = false
@@ -611,7 +612,7 @@ struct CodeBlockCard: View {
         case "", "code": ext = "txt"
         default: ext = lang
         }
-        return LocalWorkspaceManager.shared.uniqueSuggestedPath(preferredName: "script.\(ext)")
+        return LocalWorkspaceManager.shared.uniqueSuggestedPath(preferredName: "script.\(ext)", conversationId: conversationId)
     }
 
     private var totalLines: Int {
@@ -899,11 +900,15 @@ struct CodeBlockCard: View {
                 guard !target.isEmpty else { return }
                 do {
                     let normalized = try LocalWorkspaceManager.shared.normalizeRelativePath(target)
-                    if LocalWorkspaceManager.shared.item(for: normalized) != nil {
+                    if LocalWorkspaceManager.shared.item(for: normalized, conversationId: conversationId) != nil {
                         pendingOverwritePath = normalized
                         return
                     }
-                    try LocalWorkspaceManager.shared.saveFile(relativePath: normalized, content: code)
+                    try LocalWorkspaceManager.shared.saveFile(
+                        relativePath: normalized,
+                        content: code,
+                        conversationId: conversationId
+                    )
                     markSavedToWorkspace()
                 } catch {
                     saveErrorMessage = error.localizedDescription
@@ -923,7 +928,11 @@ struct CodeBlockCard: View {
                 guard let target = pendingOverwritePath else { return }
                 pendingOverwritePath = nil
                 do {
-                    try LocalWorkspaceManager.shared.saveFile(relativePath: target, content: code)
+                    try LocalWorkspaceManager.shared.saveFile(
+                        relativePath: target,
+                        content: code,
+                        conversationId: conversationId
+                    )
                     markSavedToWorkspace()
                 } catch {
                     saveErrorMessage = error.localizedDescription
