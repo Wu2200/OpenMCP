@@ -33,6 +33,17 @@ struct SettingsView: View {
         storage.settings.currentTheme
     }
 
+    private var appVersionFooter: some View {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let buildNumber = info?["CFBundleVersion"] as? String ?? "2"
+        return Text("OpenMCP v\(shortVersion) (\(buildNumber))")
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+            .foregroundColor(theme.mutedText)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 4)
+    }
+
     private var activeProfileNameBinding: Binding<String> {
         Binding(
             get: { storage.settings.activeProfile?.name ?? "默认接口配置" },
@@ -94,6 +105,8 @@ struct SettingsView: View {
                         generationParametersCard
 
                         diagnosticLogCard
+
+                        appVersionFooter
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
