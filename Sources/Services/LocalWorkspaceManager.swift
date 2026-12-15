@@ -4,18 +4,30 @@ import UIKit
 enum WorkspaceLinkCodec {
     static let scheme = "openmcp-workspace"
 
-    static func url(for relativePath: String) -> URL? {
+    static func url(for relativePath: String, conversationId: String? = nil) -> URL? {
         var components = URLComponents()
         components.scheme = scheme
         components.host = "file"
-        components.queryItems = [URLQueryItem(name: "path", value: relativePath)]
+        var items = [URLQueryItem(name: "path", value: relativePath)]
+        if let conversationId, !conversationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "conv", value: conversationId))
+        }
+        components.queryItems = items
         return components.url
     }
 
     static func relativePath(from url: URL) -> String? {
+        decoded(from: url)?.path
+    }
+
+    static func decoded(from url: URL) -> (path: String, conversationId: String?)? {
         guard url.scheme?.lowercased() == scheme else { return nil }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        return components?.queryItems?.first(where: { $0.name == "path" })?.value
+        guard let path = components?.queryItems?.first(where: { $0.name == "path" })?.value else {
+            return nil
+        }
+        let conv = components?.queryItems?.first(where: { $0.name == "conv" })?.value
+        return (path, (conv?.isEmpty == true) ? nil : conv)
     }
 }
 
@@ -29,13 +41,24 @@ private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
         let fileSize: Int
     }
 
-    private let lock = NSLock()
-    private var hasPopulated = false
-    private var version: Int = 0
-    private var entriesByPath: [String: Entry] = [:]
-    private var orderedEntries: [Entry] = []
+    private struct ScopeBucket {
+        var hasPopulated = false
+        var version: Int = 0
+        var entriesByPath: [String: Entry] = [:]
+        var orderedEntries: [Entry] = []
+    }
 
-    func update(from items: [WorkspaceFileItem]) {
+    private let lock = NSLock()
+    private var buckets: [String: ScopeBucket] = [:]
+
+    private static func scopeKey(for conversationId: String?) -> String {
+        if let id = LocalWorkspaceManager.normalizedConversationId(conversationId) {
+            return id
+        }
+        return "__legacy__"
+    }
+
+    private static func makeMaps(from items: [WorkspaceFileItem]) -> ([String: Entry], [Entry]) {
         var nextMap: [String: Entry] = [:]
         nextMap.reserveCapacity(items.count)
         var nextList: [Entry] = []
@@ -50,38 +73,72 @@ private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
             nextMap[item.relativePath] = entry
             nextList.append(entry)
         }
+        return (nextMap, nextList)
+    }
+
+    func update(from items: [WorkspaceFileItem], for conversationId: String?) {
+        let key = Self.scopeKey(for: conversationId)
+        let (nextMap, nextList) = Self.makeMaps(from: items)
         lock.lock()
-        entriesByPath = nextMap
-        orderedEntries = nextList
-        hasPopulated = true
-        version &+= 1
+        var bucket = buckets[key] ?? ScopeBucket()
+        bucket.entriesByPath = nextMap
+        bucket.orderedEntries = nextList
+        bucket.hasPopulated = true
+        bucket.version &+= 1
+        buckets[key] = bucket
         lock.unlock()
     }
 
-    func lookup(_ relativePath: String) -> (populated: Bool, entry: Entry?) {
+    func ensurePopulated(for conversationId: String?, scan: () -> [WorkspaceFileItem]) {
+        let key = Self.scopeKey(for: conversationId)
         lock.lock()
-        let result = (hasPopulated, entriesByPath[relativePath])
+        let alreadyPopulated = buckets[key]?.hasPopulated ?? false
+        lock.unlock()
+        guard !alreadyPopulated else { return }
+
+        let scanned = scan()
+        let (nextMap, nextList) = Self.makeMaps(from: scanned)
+        lock.lock()
+        if !(buckets[key]?.hasPopulated ?? false) {
+            var bucket = buckets[key] ?? ScopeBucket()
+            bucket.entriesByPath = nextMap
+            bucket.orderedEntries = nextList
+            bucket.hasPopulated = true
+            bucket.version &+= 1
+            buckets[key] = bucket
+        }
+        lock.unlock()
+    }
+
+    func lookup(_ relativePath: String, conversationId: String?) -> (populated: Bool, entry: Entry?) {
+        let key = Self.scopeKey(for: conversationId)
+        lock.lock()
+        let bucket = buckets[key]
+        let result = (bucket?.hasPopulated ?? false, bucket?.entriesByPath[relativePath])
         lock.unlock()
         return result
     }
 
-    func allEntries() -> [Entry] {
+    func allEntries(for conversationId: String?) -> [Entry] {
+        let key = Self.scopeKey(for: conversationId)
         lock.lock()
-        let result = orderedEntries
+        let result = buckets[key]?.orderedEntries ?? []
         lock.unlock()
         return result
     }
 
-    func currentVersion() -> Int {
+    func currentVersion(for conversationId: String?) -> Int {
+        let key = Self.scopeKey(for: conversationId)
         lock.lock()
-        let v = version
+        let v = buckets[key]?.version ?? 0
         lock.unlock()
         return v
     }
 }
 
 struct WorkspaceFileItem: Identifiable, Equatable, Hashable {
-    var id: String { relativePath }
+    var id: String { "\(conversationId ?? "__legacy__")::\(relativePath)" }
+    var conversationId: String? = nil
     let name: String
     let relativePath: String
     let fileSize: Int
@@ -112,15 +169,45 @@ struct WorkspaceFileItem: Identifiable, Equatable, Hashable {
     }
 }
 
+struct WorkspaceConversationGroup: Identifiable, Equatable {
+    var id: String { conversationId ?? "__legacy__" }
+    let conversationId: String?
+    let title: String
+    let files: [WorkspaceFileItem]
+}
+
 @MainActor
 final class LocalWorkspaceManager: ObservableObject {
     static let shared = LocalWorkspaceManager()
 
-    @Published private(set) var files: [WorkspaceFileItem] = []
+    @Published private(set) var filesByConversation: [String: [WorkspaceFileItem]] = [:]
+    @Published private(set) var legacyFiles: [WorkspaceFileItem] = []
+
+    nonisolated static let conversationsDirectoryName = "Conversations"
 
     nonisolated static var workspaceRootURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent("Workspace", isDirectory: true)
+    }
+
+    nonisolated static func normalizedConversationId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else { return nil }
+        return trimmed
+    }
+
+    nonisolated static func rootURL(for conversationId: String?) -> URL {
+        if let safeId = normalizedConversationId(conversationId) {
+            return workspaceRootURL
+                .appendingPathComponent(conversationsDirectoryName, isDirectory: true)
+                .appendingPathComponent(safeId, isDirectory: true)
+        }
+        return workspaceRootURL
     }
 
     let rootURL: URL
@@ -129,16 +216,23 @@ final class LocalWorkspaceManager: ObservableObject {
     private init() {
         self.rootURL = Self.workspaceRootURL
         ensureRootDirectory()
-        refreshFiles()
+        refreshAllWorkspaces()
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
             queue: .main
         ) { _ in
             Task { @MainActor in
-                LocalWorkspaceManager.shared.refreshFiles()
+                LocalWorkspaceManager.shared.refreshAllWorkspaces()
             }
         }
+    }
+
+    func files(for conversationId: String?) -> [WorkspaceFileItem] {
+        if let id = Self.normalizedConversationId(conversationId) {
+            return filesByConversation[id] ?? []
+        }
+        return legacyFiles
     }
 
     nonisolated static func formatByteSize(_ byteCount: Int) -> String {
@@ -151,11 +245,16 @@ final class LocalWorkspaceManager: ObservableObject {
         }
     }
 
-    nonisolated static func liveSummaryText(for relativePath: String, fallback: String) -> String {
+    nonisolated static func liveSummaryText(
+        for relativePath: String,
+        conversationId: String? = nil,
+        fallback: String
+    ) -> String {
         guard let normalized = try? normalizeRelativePath(relativePath) else {
             return fallback
         }
-        let snapshot = WorkspaceMetadataCacheBox.shared.lookup(normalized)
+        ensureCachePopulated(for: conversationId)
+        let snapshot = WorkspaceMetadataCacheBox.shared.lookup(normalized, conversationId: conversationId)
 
         if snapshot.populated {
             if let cached = snapshot.entry {
@@ -164,7 +263,7 @@ final class LocalWorkspaceManager: ObservableObject {
             return "本地文件（已移除）"
         }
 
-        if let url = try? resolvedURL(for: normalized),
+        if let url = try? resolvedURL(for: normalized, conversationId: conversationId),
            FileManager.default.fileExists(atPath: url.path),
            let data = try? Data(contentsOf: url) {
             return "本地文件 · \(countLines(in: data)) 行 · \(formatByteSize(data.count))"
@@ -172,22 +271,34 @@ final class LocalWorkspaceManager: ObservableObject {
         return fallback
     }
 
-    nonisolated static func workspaceVersion() -> Int {
-        WorkspaceMetadataCacheBox.shared.currentVersion()
+    nonisolated static func ensureCachePopulated(for conversationId: String?) {
+        WorkspaceMetadataCacheBox.shared.ensurePopulated(for: conversationId) {
+            scanFiles(for: conversationId)
+        }
     }
 
-    nonisolated static func cachedRelativePaths() -> [String] {
-        WorkspaceMetadataCacheBox.shared.allEntries().map(\.relativePath)
+    nonisolated static func workspaceVersion(for conversationId: String? = nil) -> Int {
+        ensureCachePopulated(for: conversationId)
+        return WorkspaceMetadataCacheBox.shared.currentVersion(for: conversationId)
     }
 
-    nonisolated static func resolveMentionedWorkspacePath(_ rawToken: String) -> String? {
+    nonisolated static func cachedRelativePaths(for conversationId: String? = nil) -> [String] {
+        ensureCachePopulated(for: conversationId)
+        return WorkspaceMetadataCacheBox.shared.allEntries(for: conversationId).map(\.relativePath)
+    }
+
+    nonisolated static func resolveMentionedWorkspacePath(
+        _ rawToken: String,
+        conversationId: String? = nil
+    ) -> String? {
         var token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return nil }
         if token.hasPrefix("./") {
             token = String(token.dropFirst(2))
         }
         guard let normalized = try? normalizeRelativePath(token) else { return nil }
-        let entries = WorkspaceMetadataCacheBox.shared.allEntries()
+        ensureCachePopulated(for: conversationId)
+        let entries = WorkspaceMetadataCacheBox.shared.allEntries(for: conversationId)
         if let exact = entries.first(where: { $0.relativePath == normalized }) {
             return exact.relativePath
         }
@@ -198,8 +309,11 @@ final class LocalWorkspaceManager: ObservableObject {
         return nil
     }
 
-    nonisolated static func workspaceLinkSearchTerms() -> [(term: String, relativePath: String)] {
-        let entries = WorkspaceMetadataCacheBox.shared.allEntries()
+    nonisolated static func workspaceLinkSearchTerms(
+        for conversationId: String? = nil
+    ) -> [(term: String, relativePath: String)] {
+        ensureCachePopulated(for: conversationId)
+        let entries = WorkspaceMetadataCacheBox.shared.allEntries(for: conversationId)
         guard !entries.isEmpty else { return [] }
         var nameCounts: [String: Int] = [:]
         for entry in entries {
@@ -225,22 +339,32 @@ final class LocalWorkspaceManager: ObservableObject {
         }
     }
 
-    func refreshFiles() {
-        ensureRootDirectory()
-        var collected: [WorkspaceFileItem] = []
+    nonisolated static func scanFiles(for conversationId: String?) -> [WorkspaceFileItem] {
+        let normalizedId = normalizedConversationId(conversationId)
+        let targetRoot = rootURL(for: normalizedId)
         let fm = FileManager.default
+        guard fm.fileExists(atPath: targetRoot.path) else {
+            return []
+        }
         guard let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+            at: targetRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else {
-            files = []
-            return
+            return []
         }
 
-        let basePath = rootURL.standardizedFileURL.path
+        var collected: [WorkspaceFileItem] = []
+        let basePath = targetRoot.standardizedFileURL.path
         for case let fileURL as URL in enumerator {
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey])
+            if normalizedId == nil,
+               values?.isDirectory == true,
+               fileURL.lastPathComponent == conversationsDirectoryName,
+               fileURL.deletingLastPathComponent().standardizedFileURL.path == basePath {
+                enumerator.skipDescendants()
+                continue
+            }
             guard values?.isRegularFile == true else { continue }
             let fullPath = fileURL.standardizedFileURL.path
             guard fullPath.hasPrefix(basePath) else { continue }
@@ -257,6 +381,7 @@ final class LocalWorkspaceManager: ObservableObject {
 
             collected.append(
                 WorkspaceFileItem(
+                    conversationId: normalizedId,
                     name: fileURL.lastPathComponent,
                     relativePath: rel,
                     fileSize: size,
@@ -272,8 +397,97 @@ final class LocalWorkspaceManager: ObservableObject {
             }
             return $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
         }
-        WorkspaceMetadataCacheBox.shared.update(from: collected)
-        files = collected
+        return collected
+    }
+
+    func refreshFiles(for conversationId: String? = nil) {
+        ensureRootDirectory()
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        let collected = Self.scanFiles(for: normalizedId)
+        WorkspaceMetadataCacheBox.shared.update(from: collected, for: normalizedId)
+        if let id = normalizedId {
+            filesByConversation[id] = collected
+        } else {
+            legacyFiles = collected
+        }
+    }
+
+    func refreshAllWorkspaces(knownConversationIds: [String] = []) {
+        ensureRootDirectory()
+        refreshFiles(for: nil)
+
+        var targetIds = Set(knownConversationIds.compactMap { Self.normalizedConversationId($0) })
+        targetIds.formUnion(filesByConversation.keys)
+
+        let convsRoot = Self.workspaceRootURL.appendingPathComponent(Self.conversationsDirectoryName, isDirectory: true)
+        if let subdirs = try? FileManager.default.contentsOfDirectory(
+            at: convsRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for dir in subdirs {
+                let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir, let safeId = Self.normalizedConversationId(dir.lastPathComponent) {
+                    targetIds.insert(safeId)
+                }
+            }
+        }
+
+        for id in targetIds {
+            refreshFiles(for: id)
+        }
+    }
+
+    func otherWorkspaceGroups(
+        excluding currentConversationId: String,
+        conversations: [Conversation]
+    ) -> [WorkspaceConversationGroup] {
+        let currentNormalized = Self.normalizedConversationId(currentConversationId)
+        var groups: [WorkspaceConversationGroup] = []
+        var visitedIds = Set<String>()
+
+        for conv in conversations {
+            guard let id = Self.normalizedConversationId(conv.id),
+                  id != currentNormalized else { continue }
+            visitedIds.insert(id)
+            let items = files(for: id)
+            guard !items.isEmpty else { continue }
+            let trimmedTitle = conv.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            groups.append(
+                WorkspaceConversationGroup(
+                    conversationId: id,
+                    title: trimmedTitle.isEmpty ? "未命名对话" : trimmedTitle,
+                    files: items
+                )
+            )
+        }
+
+        let extraIds = filesByConversation.keys
+            .filter { $0 != currentNormalized && !visitedIds.contains($0) }
+            .sorted()
+        for id in extraIds {
+            let items = files(for: id)
+            guard !items.isEmpty else { continue }
+            groups.append(
+                WorkspaceConversationGroup(
+                    conversationId: id,
+                    title: "其他对话 (\(id.prefix(6)))",
+                    files: items
+                )
+            )
+        }
+
+        if !legacyFiles.isEmpty {
+            groups.append(
+                WorkspaceConversationGroup(
+                    conversationId: nil,
+                    title: "公共 / 历史文件",
+                    files: legacyFiles
+                )
+            )
+        }
+
+        return groups
     }
 
     nonisolated static func countLines(in data: Data) -> Int {
@@ -329,8 +543,8 @@ final class LocalWorkspaceManager: ObservableObject {
         return parts.joined(separator: "/")
     }
 
-    nonisolated static func resolvedURL(for normalizedPath: String) throws -> URL {
-        let root = workspaceRootURL
+    nonisolated static func resolvedURL(for normalizedPath: String, conversationId: String? = nil) throws -> URL {
+        let root = rootURL(for: conversationId)
         let candidate = root.appendingPathComponent(normalizedPath, isDirectory: false).standardizedFileURL
         let rootPath = root.standardizedFileURL.path
         guard candidate.path.hasPrefix(rootPath + "/") else {
@@ -347,18 +561,18 @@ final class LocalWorkspaceManager: ObservableObject {
         try Self.normalizeRelativePath(rawPath)
     }
 
-    private func resolvedURL(for normalizedPath: String) throws -> URL {
-        try Self.resolvedURL(for: normalizedPath)
+    private func resolvedURL(for normalizedPath: String, conversationId: String? = nil) throws -> URL {
+        try Self.resolvedURL(for: normalizedPath, conversationId: conversationId)
     }
 
-    func item(for relativePath: String) -> WorkspaceFileItem? {
+    func item(for relativePath: String, conversationId: String? = nil) -> WorkspaceFileItem? {
         guard let normalized = try? normalizeRelativePath(relativePath) else { return nil }
-        return files.first(where: { $0.relativePath == normalized })
+        return files(for: conversationId).first(where: { $0.relativePath == normalized })
     }
 
-    func readRawText(relativePath: String) -> String? {
+    func readRawText(relativePath: String, conversationId: String? = nil) -> String? {
         guard let normalized = try? normalizeRelativePath(relativePath),
-              let url = try? resolvedURL(for: normalized),
+              let url = try? resolvedURL(for: normalized, conversationId: conversationId),
               let data = try? Data(contentsOf: url) else {
             return nil
         }
@@ -376,27 +590,22 @@ final class LocalWorkspaceManager: ObservableObject {
     }
 
     @discardableResult
-    func saveFile(relativePath: String, content: String) throws -> WorkspaceFileItem {
+    func saveFileData(relativePath: String, data: Data, conversationId: String? = nil) throws -> WorkspaceFileItem {
         ensureRootDirectory()
+        let normalizedId = Self.normalizedConversationId(conversationId)
         let normalized = try normalizeRelativePath(relativePath)
-        let targetURL = try resolvedURL(for: normalized)
+        let targetURL = try resolvedURL(for: normalized, conversationId: normalizedId)
         let parent = targetURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: parent.path) {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        guard let data = content.data(using: .utf8) else {
-            throw NSError(
-                domain: "LocalWorkspace",
-                code: 4,
-                userInfo: [NSLocalizedDescriptionKey: "无法以 UTF-8 编码文件内容"]
-            )
-        }
         try data.write(to: targetURL, options: .atomic)
-        refreshFiles()
-        if let saved = files.first(where: { $0.relativePath == normalized }) {
+        refreshFiles(for: normalizedId)
+        if let saved = files(for: normalizedId).first(where: { $0.relativePath == normalized }) {
             return saved
         }
         return WorkspaceFileItem(
+            conversationId: normalizedId,
             name: targetURL.lastPathComponent,
             relativePath: normalized,
             fileSize: data.count,
@@ -406,22 +615,60 @@ final class LocalWorkspaceManager: ObservableObject {
     }
 
     @discardableResult
-    func saveImportedFile(preferredName: String, content: String) throws -> WorkspaceFileItem {
-        let normalized = try normalizeRelativePath(preferredName)
-        refreshFiles()
-        if let existing = item(for: normalized) {
-            if readRawText(relativePath: normalized) == content {
-                return existing
-            }
-            let uniquePath = uniqueSuggestedPath(preferredName: normalized)
-            return try saveFile(relativePath: uniquePath, content: content)
+    func saveFile(relativePath: String, content: String, conversationId: String? = nil) throws -> WorkspaceFileItem {
+        guard let data = content.data(using: .utf8) else {
+            throw NSError(
+                domain: "LocalWorkspace",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "无法以 UTF-8 编码文件内容"]
+            )
         }
-        return try saveFile(relativePath: normalized, content: content)
+        return try saveFileData(relativePath: relativePath, data: data, conversationId: conversationId)
     }
 
-    func deleteFile(relativePath: String) throws {
+    @discardableResult
+    func saveImportedFile(preferredName: String, content: String, conversationId: String? = nil) throws -> WorkspaceFileItem {
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        let normalized = try normalizeRelativePath(preferredName)
+        refreshFiles(for: normalizedId)
+        if let existing = item(for: normalized, conversationId: normalizedId) {
+            if readRawText(relativePath: normalized, conversationId: normalizedId) == content {
+                return existing
+            }
+            let uniquePath = uniqueSuggestedPath(preferredName: normalized, conversationId: normalizedId)
+            return try saveFile(relativePath: uniquePath, content: content, conversationId: normalizedId)
+        }
+        return try saveFile(relativePath: normalized, content: content, conversationId: normalizedId)
+    }
+
+    @discardableResult
+    func importFileFromOtherWorkspace(_ sourceItem: WorkspaceFileItem, into targetConversationId: String) throws -> WorkspaceFileItem {
+        let sourceId = Self.normalizedConversationId(sourceItem.conversationId)
+        let targetId = Self.normalizedConversationId(targetConversationId)
+        if sourceId == targetId {
+            return sourceItem
+        }
+        let normalized = try normalizeRelativePath(sourceItem.relativePath)
+        let sourceURL = try resolvedURL(for: normalized, conversationId: sourceId)
+        let data = try Data(contentsOf: sourceURL)
+        if let text = Self.decodeText(from: data) {
+            return try saveImportedFile(preferredName: normalized, content: text, conversationId: targetId)
+        }
+        refreshFiles(for: targetId)
+        if let existing = item(for: normalized, conversationId: targetId),
+           let existingURL = try? resolvedURL(for: normalized, conversationId: targetId),
+           let existingData = try? Data(contentsOf: existingURL),
+           existingData == data {
+            return existing
+        }
+        let uniquePath = uniqueSuggestedPath(preferredName: normalized, conversationId: targetId)
+        return try saveFileData(relativePath: uniquePath, data: data, conversationId: targetId)
+    }
+
+    func deleteFile(relativePath: String, conversationId: String? = nil) throws {
+        let normalizedId = Self.normalizedConversationId(conversationId)
         let normalized = try normalizeRelativePath(relativePath)
-        let targetURL = try resolvedURL(for: normalized)
+        let targetURL = try resolvedURL(for: normalized, conversationId: normalizedId)
         guard FileManager.default.fileExists(atPath: targetURL.path) else {
             throw NSError(
                 domain: "LocalWorkspace",
@@ -430,15 +677,16 @@ final class LocalWorkspaceManager: ObservableObject {
             )
         }
         try FileManager.default.removeItem(at: targetURL)
-        refreshFiles()
+        refreshFiles(for: normalizedId)
     }
 
     @discardableResult
-    func renameFile(from oldPath: String, to newPath: String) throws -> WorkspaceFileItem {
+    func renameFile(from oldPath: String, to newPath: String, conversationId: String? = nil) throws -> WorkspaceFileItem {
+        let normalizedId = Self.normalizedConversationId(conversationId)
         let normalizedOld = try normalizeRelativePath(oldPath)
         let normalizedNew = try normalizeRelativePath(newPath)
-        let oldURL = try resolvedURL(for: normalizedOld)
-        let newURL = try resolvedURL(for: normalizedNew)
+        let oldURL = try resolvedURL(for: normalizedOld, conversationId: normalizedId)
+        let newURL = try resolvedURL(for: normalizedNew, conversationId: normalizedId)
         guard FileManager.default.fileExists(atPath: oldURL.path) else {
             throw NSError(
                 domain: "LocalWorkspace",
@@ -460,12 +708,13 @@ final class LocalWorkspaceManager: ObservableObject {
         if normalizedOld != normalizedNew {
             try FileManager.default.moveItem(at: oldURL, to: newURL)
         }
-        refreshFiles()
-        if let updated = files.first(where: { $0.relativePath == normalizedNew }) {
+        refreshFiles(for: normalizedId)
+        if let updated = files(for: normalizedId).first(where: { $0.relativePath == normalizedNew }) {
             return updated
         }
         let data = (try? Data(contentsOf: newURL)) ?? Data()
         return WorkspaceFileItem(
+            conversationId: normalizedId,
             name: newURL.lastPathComponent,
             relativePath: normalizedNew,
             fileSize: data.count,
@@ -474,14 +723,20 @@ final class LocalWorkspaceManager: ObservableObject {
         )
     }
 
-    func readFileFormatted(relativePath: String, startLine: Int?, endLine: Int?) throws -> String {
+    func readFileFormatted(
+        relativePath: String,
+        startLine: Int?,
+        endLine: Int?,
+        conversationId: String? = nil
+    ) throws -> String {
+        let normalizedId = Self.normalizedConversationId(conversationId)
         let normalized = try normalizeRelativePath(relativePath)
-        let url = try resolvedURL(for: normalized)
+        let url = try resolvedURL(for: normalized, conversationId: normalizedId)
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw NSError(
                 domain: "LocalWorkspace",
                 code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "本地工作区中不存在文件: \(normalized)"]
+                userInfo: [NSLocalizedDescriptionKey: "当前对话工作区中不存在文件: \(normalized)"]
             )
         }
         let data = try Data(contentsOf: url)
@@ -525,7 +780,11 @@ final class LocalWorkspaceManager: ObservableObject {
         return header + "\n" + outputLines.joined(separator: "\n")
     }
 
-    func searchFiles(query: String, relativePath: String?) throws -> String {
+    func searchFiles(
+        query: String,
+        relativePath: String?,
+        conversationId: String? = nil
+    ) throws -> String {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty else {
             throw NSError(
@@ -535,25 +794,28 @@ final class LocalWorkspaceManager: ObservableObject {
             )
         }
 
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        refreshFiles(for: normalizedId)
+        let scopedFiles = files(for: normalizedId)
+
         let targets: [WorkspaceFileItem]
         if let relativePath, !relativePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let normalized = try normalizeRelativePath(relativePath)
-            guard let item = files.first(where: { $0.relativePath == normalized }) else {
+            guard let item = scopedFiles.first(where: { $0.relativePath == normalized }) else {
                 throw NSError(
                     domain: "LocalWorkspace",
                     code: 5,
-                    userInfo: [NSLocalizedDescriptionKey: "本地工作区中不存在文件: \(normalized)"]
+                    userInfo: [NSLocalizedDescriptionKey: "当前对话工作区中不存在文件: \(normalized)"]
                 )
             }
             targets = [item]
         } else {
-            refreshFiles()
-            targets = files
+            targets = scopedFiles
         }
 
         var matches: [String] = []
         for file in targets {
-            guard let text = readRawText(relativePath: file.relativePath) else { continue }
+            guard let text = readRawText(relativePath: file.relativePath, conversationId: normalizedId) else { continue }
             let lines = text.components(separatedBy: "\n")
             for (idx, line) in lines.enumerated() {
                 if line.localizedCaseInsensitiveContains(trimmedQuery) {
@@ -567,7 +829,7 @@ final class LocalWorkspaceManager: ObservableObject {
         }
 
         if matches.isEmpty {
-            return "未在本地工作区文件中找到「\(trimmedQuery)」。"
+            return "未在当前对话工作区文件中找到「\(trimmedQuery)」。"
         }
         return "共找到 \(matches.count) 条匹配：\n" + matches.joined(separator: "\n")
     }
@@ -578,14 +840,16 @@ final class LocalWorkspaceManager: ObservableObject {
         newText: String,
         startLine: Int?,
         endLine: Int?,
-        replaceAll: Bool
+        replaceAll: Bool,
+        conversationId: String? = nil
     ) throws -> String {
+        let normalizedId = Self.normalizedConversationId(conversationId)
         let normalized = try normalizeRelativePath(relativePath)
-        guard let original = readRawText(relativePath: normalized) else {
+        guard let original = readRawText(relativePath: normalized, conversationId: normalizedId) else {
             throw NSError(
                 domain: "LocalWorkspace",
                 code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "本地工作区中不存在可编辑文本文件: \(normalized)"]
+                userInfo: [NSLocalizedDescriptionKey: "当前对话工作区中不存在可编辑文本文件: \(normalized)"]
             )
         }
 
@@ -659,30 +923,34 @@ final class LocalWorkspaceManager: ObservableObject {
             )
         }
 
-        let saved = try saveFile(relativePath: normalized, content: updated)
+        let saved = try saveFile(relativePath: normalized, content: updated, conversationId: normalizedId)
         return "已原地修改 \(saved.relativePath)：\(editSummary)。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
     }
 
-    func catalogNotice() -> String? {
+    func catalogNotice(for conversationId: String? = nil) -> String? {
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        Self.ensureCachePopulated(for: normalizedId)
+        let scopedFiles = files(for: normalizedId)
+
         let header = """
-        [当前运行环境与本地文件工作区]
-        你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用内嵌了持久化本地文件工作区（用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
+        [当前运行环境与本对话独立工作区]
+        你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用为当前对话独立分配了持久化本地文件工作区（默认与其他对话隔离，仅包含本对话文件及用户手动引入的文件；用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
         """
 
         let filesSection: String
-        if files.isEmpty {
-            filesSection = "当前工作区状态：暂无文件。"
+        if scopedFiles.isEmpty {
+            filesSection = "当前对话工作区状态：暂无文件。"
         } else {
-            let listed = files.prefix(40).map { file in
+            let listed = scopedFiles.prefix(40).map { file in
                 "- \(file.relativePath) (\(file.lineCount) 行, \(file.formattedByteSize))"
             }
-            let extra = files.count > 40 ? "\n- ... 另有 \(files.count - 40) 个文件可通过 workspace_list_files 查看" : ""
-            filesSection = "当前工作区文件（\(files.count) 个）：\n\(listed.joined(separator: "\n"))\(extra)"
+            let extra = scopedFiles.count > 40 ? "\n- ... 另有 \(scopedFiles.count - 40) 个文件可通过 workspace_list_files 查看" : ""
+            filesSection = "当前对话工作区文件（\(scopedFiles.count) 个）：\n\(listed.joined(separator: "\n"))\(extra)"
         }
 
         let rules = """
         自主文件协作规范：
-        1. 当你需要为用户编写脚本、配置文件、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并注入到本地工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
+        1. 当你需要为用户编写脚本、配置文件、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并注入到当前对话工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
         2. 当用户上传、引用或要求修改已有本地文件时，先通过 workspace_read_file 按需读取相关片段，再调用 workspace_edit_file 原地局部修改，完成后只输出简短修改摘要（改动位置、行数、原因）；
         3. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
         """
@@ -690,25 +958,25 @@ final class LocalWorkspaceManager: ObservableObject {
         return [header, filesSection, rules].joined(separator: "\n")
     }
 
-    func urlForFile(relativePath: String) -> URL? {
+    func urlForFile(relativePath: String, conversationId: String? = nil) -> URL? {
         guard let normalized = try? normalizeRelativePath(relativePath),
-              let url = try? resolvedURL(for: normalized),
+              let url = try? resolvedURL(for: normalized, conversationId: conversationId),
               FileManager.default.fileExists(atPath: url.path) else {
             return nil
         }
         return url
     }
 
-    func uniqueSuggestedPath(preferredName: String) -> String {
+    func uniqueSuggestedPath(preferredName: String, conversationId: String? = nil) -> String {
         let base = preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeBase = base.isEmpty ? "script.txt" : base
-        guard item(for: safeBase) != nil else { return safeBase }
+        guard item(for: safeBase, conversationId: conversationId) != nil else { return safeBase }
         let ext = (safeBase as NSString).pathExtension
         let stem = (safeBase as NSString).deletingPathExtension
         var idx = 2
         while true {
             let candidate = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
-            if item(for: candidate) == nil {
+            if item(for: candidate, conversationId: conversationId) == nil {
                 return candidate
             }
             idx += 1
@@ -893,33 +1161,44 @@ enum LocalWorkspaceTools {
     }
 
     @MainActor
-    static func execute(name: String, argumentsJSON: String) -> (output: String, error: String?) {
+    static func execute(
+        name: String,
+        argumentsJSON: String,
+        conversationId: String? = nil
+    ) -> (output: String, error: String?) {
         let args = parseJSON(argumentsJSON)
         let manager = LocalWorkspaceManager.shared
+        let scopeId = LocalWorkspaceManager.normalizedConversationId(conversationId)
 
         do {
             switch name {
             case listFilesName:
-                manager.refreshFiles()
-                if manager.files.isEmpty {
-                    return ("本地工作区当前没有保存任何文件。", nil)
+                manager.refreshFiles(for: scopeId)
+                let scopedFiles = manager.files(for: scopeId)
+                if scopedFiles.isEmpty {
+                    return ("当前对话工作区暂时没有保存任何文件。", nil)
                 }
-                let lines = manager.files.map {
+                let lines = scopedFiles.map {
                     "- \($0.relativePath) (\($0.lineCount) 行, \($0.formattedByteSize))"
                 }
-                return ("本地工作区共有 \(manager.files.count) 个文件：\n" + lines.joined(separator: "\n"), nil)
+                return ("当前对话工作区共有 \(scopedFiles.count) 个文件：\n" + lines.joined(separator: "\n"), nil)
 
             case readFileName:
                 let path = (args["path"] as? String) ?? ""
                 let startLine = intValue(args["start_line"])
                 let endLine = intValue(args["end_line"])
-                let text = try manager.readFileFormatted(relativePath: path, startLine: startLine, endLine: endLine)
+                let text = try manager.readFileFormatted(
+                    relativePath: path,
+                    startLine: startLine,
+                    endLine: endLine,
+                    conversationId: scopeId
+                )
                 return (text, nil)
 
             case searchFilesName:
                 let query = (args["query"] as? String) ?? ""
                 let path = args["path"] as? String
-                let result = try manager.searchFiles(query: query, relativePath: path)
+                let result = try manager.searchFiles(query: query, relativePath: path, conversationId: scopeId)
                 return (result, nil)
 
             case writeFileName:
@@ -927,14 +1206,14 @@ enum LocalWorkspaceTools {
                 let content = (args["content"] as? String) ?? ""
                 let overwrite = (args["overwrite"] as? Bool) ?? false
                 let normalized = try manager.normalizeRelativePath(path)
-                manager.refreshFiles()
-                let existed = manager.item(for: normalized) != nil
+                manager.refreshFiles(for: scopeId)
+                let existed = manager.item(for: normalized, conversationId: scopeId) != nil
                 if existed && !overwrite {
                     let msg = "目标文件 \(normalized) 已存在。为避免默认静默覆盖，局部修改请改用 \(editFileName)；如确需整文件覆盖，请显式传入 overwrite=true。"
                     return ("Error: \(msg)", msg)
                 }
-                let saved = try manager.saveFile(relativePath: normalized, content: content)
-                let verb = existed ? "已覆盖写入本地工作区文件" : "已创建本地工作区文件"
+                let saved = try manager.saveFile(relativePath: normalized, content: content, conversationId: scopeId)
+                let verb = existed ? "已覆盖写入当前对话工作区文件" : "已创建当前对话工作区文件"
                 return ("\(verb)：\(saved.relativePath)（\(saved.lineCount) 行，\(saved.formattedByteSize)）。", nil)
 
             case editFileName:
@@ -950,7 +1229,8 @@ enum LocalWorkspaceTools {
                     newText: newText,
                     startLine: startLine,
                     endLine: endLine,
-                    replaceAll: replaceAll
+                    replaceAll: replaceAll,
+                    conversationId: scopeId
                 )
                 return (result, nil)
 
@@ -962,8 +1242,8 @@ enum LocalWorkspaceTools {
                     return ("Error: \(msg)", msg)
                 }
                 let normalized = try manager.normalizeRelativePath(path)
-                try manager.deleteFile(relativePath: normalized)
-                return ("已删除本地工作区文件：\(normalized)。", nil)
+                try manager.deleteFile(relativePath: normalized, conversationId: scopeId)
+                return ("已删除当前对话工作区文件：\(normalized)。", nil)
 
             default:
                 let err = "未知本地文件工具: \(name)"
