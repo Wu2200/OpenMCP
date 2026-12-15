@@ -442,11 +442,11 @@ private final class ChatRowHeightCache {
             return total
 
         case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
-            let proseWidth = max(40, rowWidth - 8)
+            let proseWidth = max(40, rowWidth - 3)
             return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: proseWidth) + topInset + bottomInset
 
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
-            let bqWidth = max(40, rowWidth - 30)
+            let bqWidth = max(40, rowWidth - 25)
             return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: bqWidth) + 14 + topInset + bottomInset
 
         case .assistantCode(_, _, _, let code, let topInset, let bottomInset, _):
@@ -622,6 +622,12 @@ private final class StreamingTextRevealDriver: NSObject {
             if let bg = attrs[.backgroundColor] as? UIColor {
                 target.addAttribute(.backgroundColor, value: bg.withAlphaComponent(bg.cgColor.alpha * alpha), range: subRange)
             }
+            if let pillBg = attrs[.inlineCodePillColor] as? UIColor {
+                target.addAttribute(.inlineCodePillColor, value: pillBg.withAlphaComponent(pillBg.cgColor.alpha * alpha), range: subRange)
+            }
+            if let pillBorder = attrs[.inlineCodePillBorderColor] as? UIColor {
+                target.addAttribute(.inlineCodePillBorderColor, value: pillBorder.withAlphaComponent(pillBorder.cgColor.alpha * alpha), range: subRange)
+            }
         }
     }
 
@@ -634,6 +640,16 @@ private final class StreamingTextRevealDriver: NSObject {
                 target.addAttribute(.backgroundColor, value: bg, range: subRange)
             } else {
                 target.removeAttribute(.backgroundColor, range: subRange)
+            }
+            if let pillBg = attrs[.inlineCodePillColor] as? UIColor {
+                target.addAttribute(.inlineCodePillColor, value: pillBg, range: subRange)
+            } else {
+                target.removeAttribute(.inlineCodePillColor, range: subRange)
+            }
+            if let pillBorder = attrs[.inlineCodePillBorderColor] as? UIColor {
+                target.addAttribute(.inlineCodePillBorderColor, value: pillBorder, range: subRange)
+            } else {
+                target.removeAttribute(.inlineCodePillBorderColor, range: subRange)
             }
         }
     }
@@ -695,7 +711,7 @@ private final class StreamingTextRevealDriver: NSObject {
 }
 
 private final class ChatProseTableViewCell: UITableViewCell, UITextViewDelegate {
-    private let textView = SelectableUITextView(usingTextLayoutManager: false)
+    private let textView = SelectableUITextView()
     private let revealDriver = StreamingTextRevealDriver()
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
@@ -716,7 +732,7 @@ private final class ChatProseTableViewCell: UITableViewCell, UITextViewDelegate 
         textView.contentInsetAdjustmentBehavior = .never
         textView.contentInset = .zero
         textView.backgroundColor = .clear
-        textView.textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 2, right: 0)
+        textView.textContainerInset = UIEdgeInsets(top: 3, left: 2.5, bottom: 2, right: 2.5)
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
@@ -733,8 +749,8 @@ private final class ChatProseTableViewCell: UITableViewCell, UITextViewDelegate 
 
         NSLayoutConstraint.activate([
             topConstraint,
-            textView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
-            textView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+            textView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 11.5),
+            textView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -11.5),
             bottomConstraint
         ])
     }
@@ -763,8 +779,7 @@ private final class ChatProseTableViewCell: UITableViewCell, UITextViewDelegate 
         let accent = UIColor(theme.accent)
         textView.tintColor = accent
         textView.linkTextAttributes = [
-            .foregroundColor: accent,
-            .underlineStyle: NSUnderlineStyle.single.rawValue
+            .foregroundColor: accent
         ]
         revealDriver.apply(text: text, isStreamingTrailing: isStreamingTrailing)
     }
@@ -781,7 +796,7 @@ private final class ChatProseTableViewCell: UITableViewCell, UITextViewDelegate 
 private final class ChatBlockquoteTableViewCell: UITableViewCell, UITextViewDelegate {
     private let cardView = UIView()
     private let accentBar = UIView()
-    private let textView = SelectableUITextView(usingTextLayoutManager: false)
+    private let textView = SelectableUITextView()
     private let revealDriver = StreamingTextRevealDriver()
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
@@ -810,7 +825,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell, UITextViewDele
         textView.contentInsetAdjustmentBehavior = .never
         textView.contentInset = .zero
         textView.backgroundColor = .clear
-        textView.textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 2, right: 0)
+        textView.textContainerInset = UIEdgeInsets(top: 3, left: 2.5, bottom: 2, right: 2.5)
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.clipsToBounds = false
@@ -841,8 +856,8 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell, UITextViewDele
 
             textView.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 7),
             textView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -7),
-            textView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            textView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -10)
+            textView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 9.5),
+            textView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -7.5)
         ])
     }
 
@@ -872,8 +887,7 @@ private final class ChatBlockquoteTableViewCell: UITableViewCell, UITextViewDele
         accentBar.backgroundColor = accent.withAlphaComponent(0.8)
         textView.tintColor = accent
         textView.linkTextAttributes = [
-            .foregroundColor: accent,
-            .underlineStyle: NSUnderlineStyle.single.rawValue
+            .foregroundColor: accent
         ]
         revealDriver.apply(text: text, isStreamingTrailing: isStreamingTrailing)
     }
@@ -2242,11 +2256,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     }
 
     private var proseTextWidth: CGFloat {
-        max(40, tableBoundsWidth - 28)
+        max(40, tableBoundsWidth - 23)
     }
 
     private var blockquoteTextWidth: CGFloat {
-        max(40, tableBoundsWidth - 50)
+        max(40, tableBoundsWidth - 45)
     }
 
     private var isUserInteracting: Bool {
