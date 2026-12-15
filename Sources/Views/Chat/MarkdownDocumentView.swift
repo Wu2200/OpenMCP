@@ -106,6 +106,86 @@ enum MarkdownDisplaySegment: Identifiable {
     }
 }
 
+extension NSAttributedString.Key {
+    static let inlineCodePillColor = NSAttributedString.Key("openmcp.inlineCodePillColor")
+    static let inlineCodePillBorderColor = NSAttributedString.Key("openmcp.inlineCodePillBorderColor")
+}
+
+final class InlineCodeLayoutManager: NSLayoutManager {
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+
+        guard glyphsToShow.length > 0,
+              let storage = textStorage,
+              let ctx = UIGraphicsGetCurrentContext() else {
+            return
+        }
+
+        let showCharRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard showCharRange.location != NSNotFound, showCharRange.length > 0 else { return }
+
+        let plain = storage.string as NSString
+
+        storage.enumerateAttribute(.inlineCodePillColor, in: showCharRange, options: []) { value, attrCharRange, _ in
+            guard let pillColor = value as? UIColor else { return }
+            let borderColor = storage.attribute(.inlineCodePillBorderColor, at: attrCharRange.location, effectiveRange: nil) as? UIColor
+
+            let runGlyphRange = self.glyphRange(forCharacterRange: attrCharRange, actualCharacterRange: nil)
+            guard runGlyphRange.location != NSNotFound, runGlyphRange.length > 0 else { return }
+
+            self.enumerateLineFragments(forGlyphRange: runGlyphRange) { lineRect, _, textContainer, lineGlyphRange, _ in
+                var segRange = NSIntersectionRange(runGlyphRange, lineGlyphRange)
+                while segRange.length > 0 {
+                    let lastGlyph = segRange.upperBound - 1
+                    let lastCharIdx = self.characterIndexForGlyph(at: lastGlyph)
+                    if lastCharIdx >= 0 && lastCharIdx < plain.length {
+                        let ch = plain.character(at: lastCharIdx)
+                        let isTrailingWrapSpace = (ch == 0x20 && segRange.upperBound < runGlyphRange.upperBound)
+                        if ch == 0x0A || ch == 0x0D || isTrailingWrapSpace {
+                            segRange.length -= 1
+                            continue
+                        }
+                    }
+                    break
+                }
+                guard segRange.length > 0 else { return }
+
+                var rect = self.boundingRect(forGlyphRange: segRange, in: textContainer)
+                guard rect.width > 0.5, rect.height > 0.5 else { return }
+
+                let firstCharIdx = self.characterIndexForGlyph(at: segRange.location)
+                let font = (firstCharIdx >= 0 && firstCharIdx < storage.length
+                    ? storage.attribute(.font, at: firstCharIdx, effectiveRange: nil) as? UIFont
+                    : nil) ?? UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+
+                let glyphOrigin = self.location(forGlyphAt: segRange.location)
+                let baselineY = lineRect.origin.y + glyphOrigin.y
+                let topY = baselineY - font.ascender
+                let bottomY = baselineY - font.descender
+                if bottomY > topY {
+                    rect.origin.y = topY
+                    rect.size.height = bottomY - topY
+                }
+
+                let pillRect = rect
+                    .insetBy(dx: -2.5, dy: -1.8)
+                    .offsetBy(dx: origin.x, dy: origin.y)
+
+                ctx.saveGState()
+                let path = UIBezierPath(roundedRect: pillRect, cornerRadius: 4.5)
+                pillColor.setFill()
+                path.fill()
+                if let borderColor {
+                    borderColor.setStroke()
+                    path.lineWidth = 0.5
+                    path.stroke()
+                }
+                ctx.restoreGState()
+            }
+        }
+    }
+}
+
 @MainActor
 final class MarkdownTextMeasurer {
     static let shared = MarkdownTextMeasurer()
@@ -114,12 +194,12 @@ final class MarkdownTextMeasurer {
     private let heightCache = NSCache<NSString, NSNumber>()
 
     private init() {
-        let tv = SelectableUITextView(usingTextLayoutManager: false)
+        let tv = SelectableUITextView()
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = false
         tv.contentInsetAdjustmentBehavior = .never
-        tv.textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 2, right: 0)
+        tv.textContainerInset = UIEdgeInsets(top: 3, left: 2.5, bottom: 2, right: 2.5)
         tv.textContainer.lineFragmentPadding = 0
         tv.textContainer.widthTracksTextView = true
         scratchTextView = tv
@@ -645,9 +725,10 @@ final class MarkdownRenderCache {
         }
 
         let result = NSMutableAttributedString()
-        let codeBg = UIColor(theme.elevatedBackground)
+        let codePillBg = theme.isDark ? UIColor.white.withAlphaComponent(0.11) : UIColor.black.withAlphaComponent(0.06)
+        let codePillBorder = theme.isDark ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.06)
         let codeFg = UIColor(theme.primaryText)
-        let codeFont = UIFont.monospacedSystemFont(ofSize: max(12.5, fontSize - 1.5), weight: .medium)
+        let codeFont = UIFont.monospacedSystemFont(ofSize: max(12.0, fontSize - 2.0), weight: .regular)
         let linkFg = UIColor(theme.accent)
         let boldFont = UIFont.systemFont(ofSize: fontSize, weight: .bold)
 
@@ -666,8 +747,9 @@ final class MarkdownRenderCache {
                 if intent.contains(.code) {
                     isCodeRun = true
                     attrs[.font] = codeFont
-                    attrs[.backgroundColor] = codeBg
                     attrs[.foregroundColor] = codeFg
+                    attrs[.inlineCodePillColor] = codePillBg
+                    attrs[.inlineCodePillBorderColor] = codePillBorder
                 } else {
                     let isBold = intent.contains(.stronglyEmphasized) || baseWeight.rawValue >= UIFont.Weight.semibold.rawValue
                     let isItalic = intent.contains(.emphasized)
@@ -689,15 +771,34 @@ final class MarkdownRenderCache {
             }
 
             if let url = run.link {
-                if url.scheme == nil,
-                   let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath),
+                let resolvedWSPath: String? = {
+                    if let path = WorkspaceLinkCodec.relativePath(from: url) {
+                        return path
+                    }
+                    if url.scheme == nil {
+                        return LocalWorkspaceManager.resolveMentionedWorkspacePath(url.relativePath)
+                    }
+                    return nil
+                }()
+                if let matchedPath = resolvedWSPath,
                    let wsURL = WorkspaceLinkCodec.url(for: matchedPath) {
-                    attrs[.link] = wsURL
-                } else {
-                    attrs[.link] = url
+                    result.append(
+                        Self.workspaceFileAttributedString(
+                            displayText: segmentText,
+                            relativePath: matchedPath,
+                            wsURL: wsURL,
+                            baseFont: baseFont,
+                            linkColor: linkFg,
+                            paragraph: paragraph
+                        )
+                    )
+                    continue
                 }
+                attrs[.link] = url
                 attrs[.foregroundColor] = linkFg
-                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                if !isCodeRun {
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                }
                 result.append(NSAttributedString(string: segmentText, attributes: attrs))
                 continue
             }
@@ -705,10 +806,16 @@ final class MarkdownRenderCache {
             if isCodeRun,
                let matchedPath = LocalWorkspaceManager.resolveMentionedWorkspacePath(segmentText),
                let wsURL = WorkspaceLinkCodec.url(for: matchedPath) {
-                attrs[.link] = wsURL
-                attrs[.foregroundColor] = linkFg
-                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                result.append(NSAttributedString(string: segmentText, attributes: attrs))
+                result.append(
+                    Self.workspaceFileAttributedString(
+                        displayText: segmentText,
+                        relativePath: matchedPath,
+                        wsURL: wsURL,
+                        baseFont: baseFont,
+                        linkColor: linkFg,
+                        paragraph: paragraph
+                    )
+                )
                 continue
             }
 
@@ -721,11 +828,16 @@ final class MarkdownRenderCache {
                             result.append(NSAttributedString(string: String(segmentText[cursor..<match.range.lowerBound]), attributes: attrs))
                         }
                         if let wsURL = WorkspaceLinkCodec.url(for: match.relativePath) {
-                            var linkAttrs = attrs
-                            linkAttrs[.link] = wsURL
-                            linkAttrs[.foregroundColor] = linkFg
-                            linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                            result.append(NSAttributedString(string: String(segmentText[match.range]), attributes: linkAttrs))
+                            result.append(
+                                Self.workspaceFileAttributedString(
+                                    displayText: String(segmentText[match.range]),
+                                    relativePath: match.relativePath,
+                                    wsURL: wsURL,
+                                    baseFont: baseFont,
+                                    linkColor: linkFg,
+                                    paragraph: paragraph
+                                )
+                            )
                         } else {
                             result.append(NSAttributedString(string: String(segmentText[match.range]), attributes: attrs))
                         }
@@ -745,6 +857,56 @@ final class MarkdownRenderCache {
             nsAttrCache.setObject(NSAttrBox(attr: result), forKey: key)
         }
         return result
+    }
+
+    private static func workspaceFileSymbolName(for relativePath: String) -> String {
+        let ext = (relativePath as NSString).pathExtension.lowercased()
+        switch ext {
+        case "swift":
+            return "swift"
+        case "json":
+            return "curlybraces"
+        default:
+            return "doc.text"
+        }
+    }
+
+    private static func workspaceFileAttributedString(
+        displayText: String,
+        relativePath: String,
+        wsURL: URL,
+        baseFont: UIFont,
+        linkColor: UIColor,
+        paragraph: NSParagraphStyle
+    ) -> NSAttributedString {
+        let linkFont = UIFont.systemFont(ofSize: baseFont.pointSize, weight: .medium)
+        let linkAttrs: [NSAttributedString.Key: Any] = [
+            .link: wsURL,
+            .font: linkFont,
+            .foregroundColor: linkColor,
+            .paragraphStyle: paragraph
+        ]
+
+        let out = NSMutableAttributedString()
+        let iconPt = max(11.5, baseFont.pointSize - 2.0)
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: iconPt, weight: .medium)
+        if let symbol = UIImage(systemName: workspaceFileSymbolName(for: relativePath), withConfiguration: symbolConfig)?
+            .withTintColor(linkColor, renderingMode: .alwaysOriginal) {
+            let attachment = NSTextAttachment()
+            attachment.image = symbol
+            let aspect = symbol.size.height > 0 ? (symbol.size.width / symbol.size.height) : 1.0
+            let iconWidth = max(iconPt * 0.85, iconPt * aspect)
+            let yOffset = (baseFont.capHeight - iconPt) / 2.0
+            attachment.bounds = CGRect(x: 0, y: yOffset, width: iconWidth, height: iconPt)
+
+            let iconStr = NSMutableAttributedString(attachment: attachment)
+            iconStr.addAttributes(linkAttrs, range: NSRange(location: 0, length: iconStr.length))
+            out.append(iconStr)
+            out.append(NSAttributedString(string: "\u{202F}", attributes: linkAttrs))
+        }
+
+        out.append(NSAttributedString(string: displayText, attributes: linkAttrs))
+        return out
     }
 
     private func streamingBlocks(for raw: String) -> [MarkdownBlock] {
@@ -893,6 +1055,16 @@ final class MarkdownRenderCache {
 }
 
 final class SelectableUITextView: UITextView {
+    convenience init() {
+        let storage = NSTextStorage()
+        let layoutManager = InlineCodeLayoutManager()
+        storage.addLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        layoutManager.addTextContainer(container)
+        self.init(frame: .zero, textContainer: container)
+    }
+
     override var canBecomeFirstResponder: Bool { true }
 
     override var contentOffset: CGPoint {
@@ -923,13 +1095,13 @@ struct SelectableRichTextView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> SelectableUITextView {
-        let tv = SelectableUITextView(usingTextLayoutManager: false)
+        let tv = SelectableUITextView()
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = false
         tv.contentInsetAdjustmentBehavior = .never
         tv.backgroundColor = .clear
-        tv.textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 2, right: 0)
+        tv.textContainerInset = UIEdgeInsets(top: 3, left: 2.5, bottom: 2, right: 2.5)
         tv.textContainer.lineFragmentPadding = 0
         tv.textContainer.widthTracksTextView = wrapsLines
         if !wrapsLines {
@@ -940,8 +1112,7 @@ struct SelectableRichTextView: UIViewRepresentable {
         tv.delegate = context.coordinator
         tv.tintColor = UIColor(accentColor)
         tv.linkTextAttributes = [
-            .foregroundColor: UIColor(accentColor),
-            .underlineStyle: NSUnderlineStyle.single.rawValue
+            .foregroundColor: UIColor(accentColor)
         ]
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.required, for: .vertical)
@@ -955,8 +1126,7 @@ struct SelectableRichTextView: UIViewRepresentable {
         context.coordinator.onOpenWorkspaceFile = openWorkspaceFile
         uiView.tintColor = UIColor(accentColor)
         uiView.linkTextAttributes = [
-            .foregroundColor: UIColor(accentColor),
-            .underlineStyle: NSUnderlineStyle.single.rawValue
+            .foregroundColor: UIColor(accentColor)
         ]
         if context.coordinator.lastRenderKey != renderKey {
             context.coordinator.lastRenderKey = renderKey
