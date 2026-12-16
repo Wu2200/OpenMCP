@@ -114,6 +114,7 @@ class OpenAIService {
         await onContextTokenEvent?(
             .requestPrepared(
                 estimatedInputTokens: contextPlan.estimatedInputTokens,
+                systemAndToolsTokens: contextPlan.systemAndToolsTokens,
                 toolSchemaTokens: contextPlan.toolSchemaTokens,
                 inputBudgetTokens: contextPlan.inputBudgetTokens,
                 contextWindowTokens: ContextPruner.effectiveContextLimit(for: settings),
@@ -243,7 +244,8 @@ class OpenAIService {
                             outputContent: parsed.content ?? "",
                             outputReasoning: parsed.reasoning,
                             outputToolCalls: parsed.toolCalls,
-                            serverCompletionTokens: completionCount
+                            serverCompletionTokens: completionCount,
+                            allowCalibration: true
                         )
                     )
                 }
@@ -412,7 +414,8 @@ class OpenAIService {
                             outputContent: accumulatedContent,
                             outputReasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
                             outputToolCalls: nil,
-                            serverCompletionTokens: lastUsageCompletionTokens
+                            serverCompletionTokens: lastUsageCompletionTokens,
+                            allowCalibration: false
                         )
                     )
                 }
@@ -705,7 +708,8 @@ class OpenAIService {
                             outputContent: parsed.content ?? "",
                             outputReasoning: parsed.reasoning,
                             outputToolCalls: parsed.toolCalls,
-                            serverCompletionTokens: completionTokenCount(from: usage)
+                            serverCompletionTokens: completionTokenCount(from: usage),
+                            allowCalibration: true
                         )
                     )
                 }
@@ -830,7 +834,8 @@ class OpenAIService {
                     outputContent: finalContent ?? "",
                     outputReasoning: finalReasoning,
                     outputToolCalls: finalToolCalls,
-                    serverCompletionTokens: lastUsageCompletionTokens
+                    serverCompletionTokens: lastUsageCompletionTokens,
+                    allowCalibration: true
                 )
             )
         }
