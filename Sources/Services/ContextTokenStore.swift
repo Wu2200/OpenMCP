@@ -4,6 +4,7 @@ import SwiftUI
 enum ContextTokenEvent {
     case requestPrepared(
         estimatedInputTokens: Int,
+        systemAndToolsTokens: Int,
         toolSchemaTokens: Int,
         inputBudgetTokens: Int,
         contextWindowTokens: Int,
@@ -15,7 +16,8 @@ enum ContextTokenEvent {
         outputContent: String,
         outputReasoning: String?,
         outputToolCalls: [ToolCallItem]?,
-        serverCompletionTokens: Int?
+        serverCompletionTokens: Int?,
+        allowCalibration: Bool
     )
 }
 
@@ -71,8 +73,8 @@ final class ContextTokenStore: ObservableObject {
 
     @Published private(set) var entries: [String: Entry]
 
-    private let entriesStorageKey = "OpenMCP_ContextTokenEntries_v3"
-    private let ratiosStorageKey = "OpenMCP_ContextCalibrationRatios_v1"
+    private let entriesStorageKey = "OpenMCP_ContextTokenEntries_v4"
+    private let ratiosStorageKey = "OpenMCP_ContextCalibrationRatios_v2"
 
     private var calibrationRatios: [String: Double]
     private var exactAnchors: [String: ExactAnchor] = [:]
@@ -83,6 +85,8 @@ final class ContextTokenStore: ObservableObject {
     private init() {
         UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries")
         UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries_v2")
+        UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextTokenEntries_v3")
+        UserDefaults.standard.removeObject(forKey: "OpenMCP_ContextCalibrationRatios_v1")
         UserDefaults.standard.removeObject(forKey: "OpenMCP_MeasuredToolTokens")
 
         if let data = UserDefaults.standard.data(forKey: entriesStorageKey),
@@ -184,7 +188,7 @@ final class ContextTokenStore: ObservableObject {
                 historyTokens: historyTokens,
                 draftTokens: draftTokens,
                 toolSchemaTokens: anchor.toolSchemaTokens,
-                isEstimated: hasDraft || anchor.postStepDeltaTokens > 0,
+                isEstimated: hasDraft,
                 didPrune: anchor.didPrune,
                 modelName: effectiveSettings.modelName,
                 calibrationRatio: ratio
@@ -232,6 +236,7 @@ final class ContextTokenStore: ObservableObject {
         conversationId: String,
         settings: OpenAISettings,
         estimatedInputTokens: Int,
+        systemAndToolsTokens: Int,
         toolSchemaTokens: Int,
         inputBudgetTokens: Int,
         contextWindowTokens: Int,
@@ -241,8 +246,8 @@ final class ContextTokenStore: ObservableObject {
         let ratio = calibrationRatios[mKey] ?? 1.0
         let calibratedInput = max(0, Int(round(Double(estimatedInputTokens) * ratio)))
         let calibratedToolSchema = max(0, Int(round(Double(toolSchemaTokens) * ratio)))
-        let previousSystem = entries[conversationId]?.systemAndToolsTokens ?? calibratedToolSchema
-        let systemTokens = min(calibratedInput, max(calibratedToolSchema, previousSystem))
+        let calibratedSystemAndTools = max(calibratedToolSchema, Int(round(Double(systemAndToolsTokens) * ratio)))
+        let systemTokens = min(calibratedInput, calibratedSystemAndTools)
         let historyTokens = max(0, calibratedInput - systemTokens)
 
         liveBaselines[conversationId] = LiveRequestBaseline(
@@ -317,12 +322,13 @@ final class ContextTokenStore: ObservableObject {
         outputContent: String,
         outputReasoning: String?,
         outputToolCalls: [ToolCallItem]?,
-        serverCompletionTokens: Int?
+        serverCompletionTokens: Int?,
+        allowCalibration: Bool = true
     ) {
         guard promptTokens > 0 else { return }
         let mKey = modelKey(for: settings)
 
-        if sentEstimatedInputTokens >= 20 {
+        if allowCalibration, sentEstimatedInputTokens >= 200 {
             let rawSample = Double(promptTokens) / Double(sentEstimatedInputTokens)
             let clampedSample = min(2.0, max(0.5, rawSample))
             let updatedRatio: Double
@@ -396,12 +402,43 @@ final class ContextTokenStore: ObservableObject {
             historyTokens: historyTokens,
             draftTokens: 0,
             toolSchemaTokens: toolSchemaTokens,
-            isEstimated: postStepDelta > 0,
+            isEstimated: false,
             didPrune: baseline?.didPrune ?? false,
             modelName: settings.modelName,
             calibrationRatio: ratio
         )
         setEntry(entry, for: conversationId, persistChanges: true)
+    }
+
+    func syncExactAnchorMessages(
+        conversation: Conversation,
+        settings: OpenAISettings,
+        servers: [MCPServer]
+    ) {
+        let effectiveSettings = settings.resolvedSettings(for: conversation)
+        let mKey = modelKey(for: effectiveSettings)
+        let contextLimit = ContextPruner.effectiveContextLimit(for: effectiveSettings)
+        let serversFP = serversFingerprint(servers)
+        guard let existing = exactAnchors[conversation.id],
+              existing.modelKey == mKey,
+              existing.systemPromptHash == effectiveSettings.systemPrompt.hashValue,
+              existing.serversFingerprint == serversFP,
+              existing.contextWindowTokens == contextLimit else {
+            return
+        }
+        exactAnchors[conversation.id] = ExactAnchor(
+            messageFingerprint: messagesFingerprint(conversation.messages),
+            modelKey: existing.modelKey,
+            systemPromptHash: existing.systemPromptHash,
+            serversFingerprint: existing.serversFingerprint,
+            promptTokens: existing.promptTokens,
+            postStepDeltaTokens: existing.postStepDeltaTokens,
+            systemAndToolsTokens: existing.systemAndToolsTokens,
+            toolSchemaTokens: existing.toolSchemaTokens,
+            inputBudgetTokens: existing.inputBudgetTokens,
+            contextWindowTokens: existing.contextWindowTokens,
+            didPrune: existing.didPrune
+        )
     }
 
     func endLiveSession(conversationId: String) {
