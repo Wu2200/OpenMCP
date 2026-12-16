@@ -224,6 +224,11 @@ struct MCPServersView: View {
                         var updated = server
                         updated.isEnabled = newVal
                         storage.addOrUpdateServer(updated)
+                        if newVal {
+                            Task { @MainActor in
+                                _ = await MCPToolSyncManager.shared.syncServer(id: updated.id, force: false)
+                            }
+                        }
                     }
                 ))
                 .labelsHidden()
@@ -295,13 +300,7 @@ struct MCPServersView: View {
     private func refreshSingleServer(_ server: MCPServer) {
         refreshingServerId = server.id
         Task {
-            if let updatedTools = try? await MCPService.shared.fetchTools(from: server) {
-                var s = server
-                s.tools = updatedTools
-                s.lastChecked = Date()
-                s.statusMessage = "连接正常"
-                storage.addOrUpdateServer(s)
-            }
+            _ = await MCPToolSyncManager.shared.syncServer(id: server.id, force: true)
             await MainActor.run {
                 refreshingServerId = nil
             }
@@ -311,15 +310,7 @@ struct MCPServersView: View {
     private func refreshAllServers() {
         isRefreshingAll = true
         Task {
-            for server in storage.servers {
-                if let updatedTools = try? await MCPService.shared.fetchTools(from: server) {
-                    var s = server
-                    s.tools = updatedTools
-                    s.lastChecked = Date()
-                    s.statusMessage = "连接正常"
-                    storage.addOrUpdateServer(s)
-                }
-            }
+            await MCPToolSyncManager.shared.syncStaleServersIfNeeded(force: true)
             await MainActor.run {
                 isRefreshingAll = false
             }
