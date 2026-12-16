@@ -5,14 +5,13 @@ struct TurnFoldState: Equatable {
     var isProcessExpanded: Bool = false
     var isLivePreviewDismissed: Bool = false
     var isShowingAllToolCalls: Bool = false
-    var isTaskPlanExpanded: Bool = false
     var expandedToolCallIndices: Set<Int> = []
     var expandedReasoningIds: Set<String> = []
 
     var cacheFingerprint: String {
         let calls = expandedToolCallIndices.sorted().map(String.init).joined(separator: ",")
         let reasons = expandedReasoningIds.sorted().joined(separator: ",")
-        return "\(isProcessExpanded ? 1 : 0)_\(isLivePreviewDismissed ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(isTaskPlanExpanded ? 1 : 0)_\(calls)_\(reasons)"
+        return "\(isProcessExpanded ? 1 : 0)_\(isLivePreviewDismissed ? 1 : 0)_\(isShowingAllToolCalls ? 1 : 0)_\(calls)_\(reasons)"
     }
 }
 
@@ -66,7 +65,6 @@ struct AssistantProcessFoldView: View, Equatable {
     let toolCalls: [ToolCallItem]
     let reasoningText: String
     var steps: [AssistantTurnStep] = []
-    var taskPlanSteps: [TaskPlanStep] = []
     let isStreamingReasoning: Bool
     var liveReasoningStartDate: Date? = nil
     var isLiveGenerating: Bool = false
@@ -79,13 +77,11 @@ struct AssistantProcessFoldView: View, Equatable {
     var isExpanded: Bool = false
     var isLivePreviewDismissed: Bool = false
     var isShowingAllCalls: Bool = false
-    var isTaskPlanExpanded: Bool = false
     var expandedCallIndices: Set<Int> = []
     var expandedReasoningIds: Set<String> = []
     var onToggleExpanded: () -> Void = {}
     var onDismissLivePreview: () -> Void = {}
     var onToggleShowAll: () -> Void = {}
-    var onToggleTaskPlan: () -> Void = {}
     var onToggleCall: (Int) -> Void = { _ in }
     var onToggleReasoning: (String) -> Void = { _ in }
     var onInspectToolCall: ((Int) -> Void)? = nil
@@ -95,7 +91,6 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.toolCalls == rhs.toolCalls &&
         lhs.reasoningText == rhs.reasoningText &&
         lhs.steps == rhs.steps &&
-        lhs.taskPlanSteps == rhs.taskPlanSteps &&
         lhs.isStreamingReasoning == rhs.isStreamingReasoning &&
         lhs.liveReasoningStartDate == rhs.liveReasoningStartDate &&
         lhs.isLiveGenerating == rhs.isLiveGenerating &&
@@ -108,7 +103,6 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.isExpanded == rhs.isExpanded &&
         lhs.isLivePreviewDismissed == rhs.isLivePreviewDismissed &&
         lhs.isShowingAllCalls == rhs.isShowingAllCalls &&
-        lhs.isTaskPlanExpanded == rhs.isTaskPlanExpanded &&
         lhs.expandedCallIndices == rhs.expandedCallIndices &&
         lhs.expandedReasoningIds == rhs.expandedReasoningIds
     }
@@ -119,14 +113,6 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var hasTools: Bool {
         !nonPlanToolCalls.isEmpty
-    }
-
-    private var hasTaskPlan: Bool {
-        !taskPlanSteps.isEmpty
-    }
-
-    private var hasActiveTaskStep: Bool {
-        taskPlanSteps.contains { $0.status == .inProgress }
     }
 
     private var hasReasoning: Bool {
@@ -161,13 +147,13 @@ struct AssistantProcessFoldView: View, Equatable {
     }
 
     private var isActivePhase: Bool {
-        anyExecuting || isStreamingReasoning || isWaitingNextStep || (isLiveGenerating && !hasTools && !hasReasoning && !hasTaskPlan)
+        anyExecuting || isStreamingReasoning || isWaitingNextStep || (isLiveGenerating && !hasTools && !hasReasoning)
     }
 
     private var statusColor: Color {
         if anyExecuting { return theme.accent }
         if isStreamingReasoning || isWaitingNextStep { return theme.accent }
-        if isLiveGenerating && !hasTools && !hasReasoning && !hasTaskPlan { return theme.accent }
+        if isLiveGenerating && !hasTools && !hasReasoning { return theme.accent }
         if shouldShowHeaderError { return .orange }
         return theme.secondaryText
     }
@@ -175,10 +161,9 @@ struct AssistantProcessFoldView: View, Equatable {
     private var statusIconName: String {
         if anyExecuting { return "wrench.and.screwdriver.fill" }
         if isStreamingReasoning { return "brain.head.profile" }
-        if isWaitingNextStep { return hasTaskPlan ? "checklist" : "sparkles" }
-        if isLiveGenerating && !hasTools && !hasReasoning && !hasTaskPlan { return "sparkles" }
+        if isWaitingNextStep { return "sparkles" }
+        if isLiveGenerating && !hasTools && !hasReasoning { return "sparkles" }
         if shouldShowHeaderError { return "exclamationmark.triangle.fill" }
-        if hasTaskPlan && !hasTools && !hasReasoning { return "checklist" }
         if hasTools && hasReasoning { return "sparkles" }
         if hasTools { return "wrench.and.screwdriver" }
         if hasReasoning { return "brain.head.profile" }
@@ -194,24 +179,11 @@ struct AssistantProcessFoldView: View, Equatable {
             return "深度思考中"
         }
         if isWaitingNextStep {
-            if hasTaskPlan && !isContentVisible {
-                return TaskPlanTools.summaryText(for: taskPlanSteps)
-            }
             let trimmed = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "等待响应" : trimmed
         }
-        if isLiveGenerating && !hasTools && !hasReasoning && !hasTaskPlan {
+        if isLiveGenerating && !hasTools && !hasReasoning {
             return "回复中"
-        }
-        if hasTaskPlan && !isLiveGenerating {
-            let doneCount = taskPlanSteps.filter { $0.status.isFinished }.count
-            if hasTools {
-                return "已完成 \(doneCount)/\(taskPlanSteps.count) 项任务 · 调用 \(nonPlanToolCalls.count) 次工具"
-            }
-            if hasReasoning {
-                return "已思考 · 完成 \(doneCount)/\(taskPlanSteps.count) 项任务"
-            }
-            return "已完成 \(doneCount)/\(taskPlanSteps.count) 项任务"
         }
         if let latest = latestCall {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
@@ -230,7 +202,7 @@ struct AssistantProcessFoldView: View, Equatable {
     }
 
     private var hasExpandableContent: Bool {
-        hasTools || hasReasoning || hasTaskPlan
+        hasTools || hasReasoning
     }
 
     private var isShowingLivePreview: Bool {
@@ -239,10 +211,6 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var isContentVisible: Bool {
         hasExpandableContent && (isExpanded || isShowingLivePreview)
-    }
-
-    private var isTaskPlanShimmering: Bool {
-        isLiveGenerating && hasTaskPlan && hasActiveTaskStep && !anyExecuting && !isStreamingReasoning && !hasBodyText
     }
 
     private var timelineEntries: [ProcessTimelineEntry] {
@@ -348,12 +316,9 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private func hasVisibleShimmeringChild(in entries: [ProcessTimelineEntry]) -> Bool {
         guard isLiveGenerating, isContentVisible else { return false }
-        if isTaskPlanShimmering {
-            return true
-        }
         let displayedEntries: [ProcessTimelineEntry]
         if isExpanded {
-            if !hasTools && !hasTaskPlan && entries.count == 1 {
+            if !hasTools && entries.count == 1 {
                 return false
             }
             let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, entries.count - Self.recentTimelineLimit)
@@ -397,16 +362,6 @@ struct AssistantProcessFoldView: View, Equatable {
                 let displayedEntries: [ProcessTimelineEntry] = entries.isEmpty ? [] : Array(entries[firstDisplayedIndex...])
 
                 VStack(alignment: .leading, spacing: 4) {
-                    if hasTaskPlan {
-                        TaskPlanTimelineRowView(
-                            steps: taskPlanSteps,
-                            theme: theme,
-                            isExpanded: isTaskPlanExpanded,
-                            isLiveShimmering: isTaskPlanShimmering,
-                            onToggleExpanded: onToggleTaskPlan
-                        )
-                    }
-
                     if isShowingAllCalls && entries.count > Self.recentTimelineLimit {
                         Button(action: onToggleShowAll) {
                             Label("收起至最近 \(Self.recentTimelineLimit) 条记录", systemImage: "arrow.down")
@@ -420,7 +375,7 @@ struct AssistantProcessFoldView: View, Equatable {
                     ForEach(displayedEntries) { entry in
                         switch entry {
                         case .reasoning(let id, let text, let durationSeconds, let liveStartDate, let isStreamingStep):
-                            if !hasTools && !hasTaskPlan && entries.count == 1 {
+                            if !hasTools && entries.count == 1 {
                                 reasoningContentView(text: text, isStreamingStep: isStreamingStep)
                             } else {
                                 ReasoningTimelineRowView(
@@ -516,16 +471,6 @@ struct AssistantProcessFoldView: View, Equatable {
         let hasHiddenHistory = entries.count > recentEntries.count
 
         return VStack(alignment: .leading, spacing: 4) {
-            if hasTaskPlan {
-                TaskPlanTimelineRowView(
-                    steps: taskPlanSteps,
-                    theme: theme,
-                    isExpanded: isTaskPlanExpanded,
-                    isLiveShimmering: isTaskPlanShimmering,
-                    onToggleExpanded: onToggleTaskPlan
-                )
-            }
-
             ForEach(recentEntries) { entry in
                 switch entry {
                 case .reasoning(let id, _, let durationSeconds, let liveStartDate, let isStreamingStep):
@@ -996,91 +941,160 @@ struct ToolCallCardView: View {
     }
 }
 
-private struct TaskPlanTimelineRowView: View {
+struct ComposerTaskPlanBar: View, Equatable {
     let steps: [TaskPlanStep]
+    let isLiveGenerating: Bool
     let theme: AppThemePalette
     let isExpanded: Bool
-    let isLiveShimmering: Bool
     let onToggleExpanded: () -> Void
+    var onDismiss: (() -> Void)? = nil
+
+    static func == (lhs: ComposerTaskPlanBar, rhs: ComposerTaskPlanBar) -> Bool {
+        lhs.steps == rhs.steps &&
+        lhs.isLiveGenerating == rhs.isLiveGenerating &&
+        lhs.theme == rhs.theme &&
+        lhs.isExpanded == rhs.isExpanded &&
+        (lhs.onDismiss == nil) == (rhs.onDismiss == nil)
+    }
 
     var body: some View {
-        let hasActive = steps.contains { $0.status == .inProgress }
-        let isAllDone = !steps.isEmpty && steps.allSatisfy { $0.status.isFinished }
         let completedCount = steps.filter { $0.status.isFinished }.count
+        let isAllDone = !steps.isEmpty && completedCount == steps.count
+        let hasFailed = steps.contains { $0.status == .failed }
+        let activeStep = steps.first { $0.status == .inProgress }
 
-        VStack(alignment: .leading, spacing: 5) {
-            Button(action: onToggleExpanded) {
-                HStack(spacing: 7) {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor((hasActive || isLiveShimmering || isAllDone) ? theme.accent : theme.mutedText)
-                        .frame(width: 14, alignment: .center)
-
-                    ShimmeringStatusText(
-                        text: TaskPlanTools.summaryText(for: steps),
-                        font: .system(size: 12, weight: .medium),
-                        baseColor: (hasActive || isLiveShimmering) ? theme.primaryText : theme.secondaryText,
-                        highlightColor: theme.accent,
-                        peakColor: theme.isDark ? .white : .white.opacity(0.95),
-                        isDark: theme.isDark,
-                        isAnimating: isLiveShimmering
-                    )
-
-                    Spacer(minLength: 4)
-
-                    Text("\(completedCount)/\(steps.count)")
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
-                        .foregroundColor(isAllDone ? theme.accent : theme.mutedText)
-                        .fixedSize()
-
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(theme.mutedText)
-                }
-                .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-                .padding(.vertical, 1.5)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
+        VStack(alignment: .leading, spacing: 0) {
             if isExpanded {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(steps) { step in
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: iconName(for: step.status))
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(iconColor(for: step.status))
-                                .frame(width: 14, height: 16, alignment: .center)
+                stepListContent
+                    .padding(.horizontal, 12)
+                    .padding(.top, 9)
+                    .padding(.bottom, 8)
 
-                            if step.status == .inProgress && isLiveShimmering {
-                                ShimmeringStatusText(
-                                    text: step.title,
-                                    font: .system(size: 12, weight: .medium),
-                                    baseColor: theme.primaryText,
-                                    highlightColor: theme.accent,
-                                    peakColor: theme.isDark ? .white : .white.opacity(0.95),
-                                    isDark: theme.isDark,
-                                    isAnimating: true
-                                )
-                            } else {
-                                Text(step.title)
-                                    .font(.system(size: 12, weight: step.status == .inProgress ? .medium : .regular))
-                                    .foregroundColor(textColor(for: step.status))
-                                    .strikethrough(step.status == .skipped, color: theme.mutedText)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                }
-                .padding(.leading, 21)
-                .padding(.bottom, 2)
-                .transition(.identity)
+                Rectangle()
+                    .fill(theme.border.opacity(0.75))
+                    .frame(height: 0.5)
             }
+
+            HStack(spacing: 8) {
+                Button(action: onToggleExpanded) {
+                    HStack(spacing: 8) {
+                        Image(systemName: headerIconName(isAllDone: isAllDone, hasFailed: hasFailed))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(headerIconColor(isAllDone: isAllDone, hasFailed: hasFailed, hasActive: activeStep != nil))
+                            .frame(width: 15, height: 15, alignment: .center)
+
+                        Text(headerTitle(isAllDone: isAllDone, hasFailed: hasFailed, activeStep: activeStep))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor((activeStep != nil && isLiveGenerating) ? theme.primaryText : theme.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 6)
+
+                        Text("\(completedCount)/\(steps.count)")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundColor(isAllDone ? theme.accent : theme.mutedText)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background((isAllDone ? theme.accent : theme.mutedText).opacity(0.12))
+                            .clipShape(Capsule())
+                            .fixedSize()
+
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(theme.mutedText)
+                            .fixedSize()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if let onDismiss {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.mutedText)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(theme.isDark ? 0.2 : 0.04), radius: 4, x: 0, y: 1)
         .animation(nil, value: isExpanded)
         .transaction { transaction in
             transaction.animation = nil
         }
+    }
+
+    @ViewBuilder
+    private var stepListContent: some View {
+        let rows = VStack(alignment: .leading, spacing: 6) {
+            ForEach(steps) { step in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: iconName(for: step.status))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(iconColor(for: step.status))
+                        .frame(width: 15, height: 17, alignment: .center)
+
+                    Text(step.title)
+                        .font(.system(size: 12.5, weight: step.status == .inProgress ? .medium : .regular))
+                        .foregroundColor(textColor(for: step.status))
+                        .strikethrough(step.status == .skipped, color: theme.mutedText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        if steps.count > 6 {
+            ScrollView(.vertical, showsIndicators: true) {
+                rows
+            }
+            .frame(height: 165)
+        } else {
+            rows
+        }
+    }
+
+    private func headerIconName(isAllDone: Bool, hasFailed: Bool) -> String {
+        if isAllDone { return "checkmark.circle.fill" }
+        if hasFailed { return "exclamationmark.circle.fill" }
+        return "checklist"
+    }
+
+    private func headerIconColor(isAllDone: Bool, hasFailed: Bool, hasActive: Bool) -> Color {
+        if hasFailed { return .orange }
+        if isAllDone || (hasActive && isLiveGenerating) { return theme.accent }
+        return theme.secondaryText
+    }
+
+    private func headerTitle(isAllDone: Bool, hasFailed: Bool, activeStep: TaskPlanStep?) -> String {
+        if isExpanded {
+            return isAllDone ? "任务清单 · 全部已完成" : "任务清单"
+        }
+        if let activeStep {
+            return activeStep.title
+        }
+        if isAllDone {
+            return "全部任务已完成"
+        }
+        if hasFailed {
+            return "部分任务执行异常"
+        }
+        if let nextStep = steps.first(where: { $0.status == .pending }) {
+            return nextStep.title
+        }
+        return "任务清单"
     }
 
     private func iconName(for status: TaskPlanStepStatus) -> String {
