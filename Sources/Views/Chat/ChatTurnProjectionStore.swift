@@ -31,6 +31,7 @@ struct MessageDisplayTurn: Identifiable, Equatable {
     var attachments: [ChatAttachment]
     var toolCalls: [ToolCallItem]
     var steps: [AssistantTurnStep]
+    var taskPlanSteps: [TaskPlanStep] = []
     var createdAt: Date
     var underlyingMessageIds: [String]
     var totalDurationSeconds: TimeInterval? = nil
@@ -40,6 +41,7 @@ struct MessageDisplayTurn: Identifiable, Equatable {
             && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && toolCalls.isEmpty
+            && taskPlanSteps.isEmpty
             && attachments.isEmpty
     }
 }
@@ -97,6 +99,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                     mix(UInt64(calls.count))
                     for c in calls {
                         mix(c.isExecuting ? 1 : 0)
+                        mix(UInt64(c.arguments.utf8.count))
                         mix(UInt64(c.result?.utf8.count ?? 0))
                         mix(c.error != nil ? 2 : 0)
                         if let d = c.durationSeconds {
@@ -258,7 +261,14 @@ final class ChatTurnProjectionStore: ObservableObject {
                 )
 
             case .assistant:
-                let displayToolCalls = (message.toolCalls ?? []).map(Self.makeDisplayToolCall)
+                let rawCalls = message.toolCalls ?? []
+                let displayToolCalls = rawCalls.map(Self.makeDisplayToolCall)
+                var latestPlanSteps: [TaskPlanStep] = []
+                for rawCall in rawCalls where TaskPlanTools.isTaskPlanTool(rawCall.name) {
+                    if let parsed = TaskPlanTools.parseSteps(from: rawCall.arguments) {
+                        latestPlanSteps = parsed
+                    }
+                }
                 let newStep = AssistantTurnStep(
                     id: message.id,
                     content: message.content,
@@ -270,6 +280,9 @@ final class ChatTurnProjectionStore: ObservableObject {
                 if let lastIndex = turns.indices.last, turns[lastIndex].role == .assistant {
                     if !displayToolCalls.isEmpty {
                         turns[lastIndex].toolCalls.append(contentsOf: displayToolCalls)
+                    }
+                    if !latestPlanSteps.isEmpty {
+                        turns[lastIndex].taskPlanSteps = latestPlanSteps
                     }
                     let trimmedReasoning = newStep.trimmedReasoning
                     if !trimmedReasoning.isEmpty {
@@ -304,6 +317,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                             attachments: message.attachments ?? [],
                             toolCalls: displayToolCalls,
                             steps: [newStep],
+                            taskPlanSteps: latestPlanSteps,
                             createdAt: message.createdAt,
                             underlyingMessageIds: [message.id],
                             totalDurationSeconds: message.generationDuration
