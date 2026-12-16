@@ -182,7 +182,8 @@ struct ChatDetailView: View {
             title: turnProjection.conversationTitle,
             messages: [],
             selectedProfileId: turnProjection.selectedProfileId,
-            selectedModelName: turnProjection.selectedModelName
+            selectedModelName: turnProjection.selectedModelName,
+            isWebSearchEnabled: turnProjection.isWebSearchEnabled
         )
     }
 
@@ -922,6 +923,24 @@ struct ChatDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
+
+                Button(action: {
+                    storage.updateConversationWebSearch(
+                        conversationId: conversationId,
+                        enabled: !turnProjection.isWebSearchEnabled
+                    )
+                }) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 14, weight: turnProjection.isWebSearchEnabled ? .semibold : .medium))
+                        .foregroundColor(turnProjection.isWebSearchEnabled ? theme.accent : theme.secondaryText)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(turnProjection.isWebSearchEnabled ? theme.accent.opacity(0.14) : Color.clear)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel(turnProjection.isWebSearchEnabled ? "联网搜索参数注入已开启" : "联网搜索参数注入已关闭")
 
                 ContextTokenBadge(
                     conversationId: conversationId,
