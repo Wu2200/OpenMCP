@@ -1917,7 +1917,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         guard let rowIndex = rows.firstIndex(where: { row in
             switch row {
-            case .assistantProcess(let tid, _, _, _, _, _, _, _): return tid == turnId
+            case .assistantProcess(let tid, _, _, _, _, _, _): return tid == turnId
             case .streamingProcess(let turn, _, _, _, _, _, _, _): return turn.id == turnId
             default: return false
             }
