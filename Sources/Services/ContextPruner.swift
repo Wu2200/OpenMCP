@@ -4,6 +4,7 @@ struct ContextPruningResult {
     var messages: [ChatMessage]
     var didPrune: Bool
     var estimatedInputTokens: Int
+    var systemAndToolsTokens: Int
     var toolSchemaTokens: Int
     var inputBudgetTokens: Int
     var fitsBudget: Bool
@@ -185,10 +186,12 @@ enum ContextPruner {
         }
 
         let estimatedTokens = totalTokens(prepared)
+        let systemTokens = baseInstructionTokens + (didPrune ? estimatedTokenCount(contextNotice) + 2 : 0)
         return ContextPruningResult(
             messages: prepared,
             didPrune: didPrune,
             estimatedInputTokens: estimatedTokens,
+            systemAndToolsTokens: systemTokens,
             toolSchemaTokens: schemaTokens,
             inputBudgetTokens: inputBudget,
             fitsBudget: estimatedTokens <= inputBudget
@@ -402,36 +405,76 @@ enum ContextPruner {
 
     static func estimatedTokenCount(_ text: String) -> Int {
         var tokens = 0
-        var asciiRunLength = 0
+        var asciiWordRun = 0
+        var punctRun = 0
+        var nonASCIIRun = 0
+        var indentRun = 0
 
-        func flushASCIIRun() {
-            if asciiRunLength > 0 {
-                tokens += (asciiRunLength + 3) / 4
-                asciiRunLength = 0
+        func flushWord() {
+            if asciiWordRun > 0 {
+                tokens += (asciiWordRun + 3) / 4
+                asciiWordRun = 0
             }
         }
 
+        func flushPunct() {
+            if punctRun > 0 {
+                tokens += (punctRun + 1) / 2
+                punctRun = 0
+            }
+        }
+
+        func flushNonASCII() {
+            if nonASCIIRun > 0 {
+                tokens += (nonASCIIRun * 4 + 4) / 5
+                nonASCIIRun = 0
+            }
+        }
+
+        func flushIndent() {
+            if indentRun >= 4 {
+                tokens += indentRun / 4
+            }
+            indentRun = 0
+        }
+
         for scalar in text.unicodeScalars {
-            if scalar.value < 128 {
-                let value = scalar.value
+            let value = scalar.value
+            if value < 128 {
+                flushNonASCII()
                 let isWordCharacter = (value >= 48 && value <= 57)
                     || (value >= 65 && value <= 90)
                     || (value >= 97 && value <= 122)
                     || value == 95
                 if isWordCharacter {
-                    asciiRunLength += 1
-                } else {
-                    flushASCIIRun()
-                    if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                        tokens += 1
+                    flushPunct()
+                    flushIndent()
+                    asciiWordRun += 1
+                } else if value == 32 || value == 9 || value == 10 || value == 13 || value == 11 || value == 12 {
+                    flushWord()
+                    if value == 10 || value == 13 {
+                        flushPunct()
+                        flushIndent()
+                    } else {
+                        indentRun += 1
                     }
+                } else {
+                    flushWord()
+                    flushIndent()
+                    punctRun += 1
                 }
             } else {
-                flushASCIIRun()
-                tokens += 1
+                flushWord()
+                flushPunct()
+                flushIndent()
+                nonASCIIRun += 1
             }
         }
-        flushASCIIRun()
+
+        flushWord()
+        flushPunct()
+        flushNonASCII()
+        flushIndent()
         return tokens
     }
 
