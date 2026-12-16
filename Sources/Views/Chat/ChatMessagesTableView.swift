@@ -37,6 +37,7 @@ enum ChatListRowItem: Identifiable, Equatable {
         toolCalls: [ToolCallItem],
         reasoningContent: String,
         steps: [AssistantTurnStep],
+        taskPlanSteps: [TaskPlanStep],
         hasBodyText: Bool,
         createdAt: Date,
         totalDurationSeconds: TimeInterval?
@@ -96,7 +97,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return "sproc_\(turn.id)"
         case .editingAssistantTurn(let turn):
             return "edit_\(turn.id)"
-        case .assistantProcess(let turnId, _, _, _, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _, _, _, _):
             return "proc_\(turnId)"
         case .assistantProse(let id, _, _, _, _, _):
             return id
@@ -125,7 +126,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return turn.id
         case .editingAssistantTurn(let turn):
             return turn.id
-        case .assistantProcess(let turnId, _, _, _, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _, _, _, _):
             return turnId
         case .assistantProse(_, let turnId, _, _, _, _):
             return turnId
@@ -194,7 +195,7 @@ enum ChatListRowBuilder {
                 continue
             }
 
-            let hasProcess = !turn.toolCalls.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasProcess = !turn.toolCalls.isEmpty || !turn.taskPlanSteps.isEmpty || !turn.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let trimmedText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
             let segments = trimmedText.isEmpty ? [] : MarkdownRenderCache.shared.segments(for: turn.content, theme: theme, conversationId: conversationId)
             let showTopProcessBar = hasProcess || (!segments.isEmpty && turn.totalDurationSeconds != nil)
@@ -206,6 +207,7 @@ enum ChatListRowBuilder {
                         toolCalls: turn.toolCalls,
                         reasoningContent: turn.reasoningContent,
                         steps: turn.steps,
+                        taskPlanSteps: turn.taskPlanSteps,
                         hasBodyText: !segments.isEmpty,
                         createdAt: turn.createdAt,
                         totalDurationSeconds: turn.totalDurationSeconds
@@ -405,7 +407,7 @@ private final class ChatRowHeightCache {
 
         case .streamingProcess(let turn, _, _, let hasBodyText, let liveReasoning, _, _, _):
             let trimmedR = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasProcess = !turn.toolCalls.isEmpty || !trimmedR.isEmpty
+            let hasProcess = !turn.toolCalls.isEmpty || !turn.taskPlanSteps.isEmpty || !trimmedR.isEmpty
             if !hasProcess {
                 return 30
             }
@@ -420,21 +422,28 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, let reasoningContent, let steps, _, _, _):
+        case .assistantProcess(_, let toolCalls, let reasoningContent, let steps, let taskPlanSteps, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if toolCalls.isEmpty && !hasReasoning {
+            if toolCalls.isEmpty && taskPlanSteps.isEmpty && !hasReasoning {
                 return 24
             }
             if !foldState.isProcessExpanded {
                 return 30
             }
-            if toolCalls.isEmpty && hasReasoning && steps.filter({ !$0.trimmedReasoning.isEmpty }).count <= 1 {
+            if toolCalls.isEmpty && taskPlanSteps.isEmpty && hasReasoning && steps.filter({ !$0.trimmedReasoning.isEmpty }).count <= 1 {
                 return 36 + min(480, max(60, CGFloat(reasoningContent.count) * 0.25))
             }
             let reasoningStepCount = max(hasReasoning ? 1 : 0, steps.filter { !$0.trimmedReasoning.isEmpty }.count)
-            let totalEntries = toolCalls.count + reasoningStepCount
+            let nonPlanCount = toolCalls.filter { !TaskPlanTools.isTaskPlanTool($0.name) }.count
+            let totalEntries = nonPlanCount + reasoningStepCount
             let displayedEntries = foldState.isShowingAllToolCalls ? totalEntries : min(4, totalEntries)
             var total: CGFloat = 36 + CGFloat(displayedEntries) * 28
+            if !taskPlanSteps.isEmpty {
+                total += 28
+                if foldState.isTaskPlanExpanded {
+                    total += CGFloat(taskPlanSteps.count) * 22
+                }
+            }
             if totalEntries > 4 {
                 total += 22
             }
@@ -957,6 +966,7 @@ private struct ChatRowHostedView: View {
     let onToggleProcess: (String) -> Void
     let onDismissLivePreview: (String) -> Void
     let onToggleShowAllTools: (String) -> Void
+    let onToggleTaskPlan: (String) -> Void
     let onToggleToolCall: (String, Int) -> Void
     let onToggleReasoning: (String, String) -> Void
     let onInspectLiveToolCall: (String, Int) -> Void
@@ -989,7 +999,7 @@ private struct ChatRowHostedView: View {
 
             case .streamingProcess(let turn, let statusText, let thinkingStartTime, let hasBodyText, let liveReasoning, let isStreamingReasoning, let liveReasoningStartTime, _):
                 let trimmedR = liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-                let hasProcess = !turn.toolCalls.isEmpty || !trimmedR.isEmpty
+                let hasProcess = !turn.toolCalls.isEmpty || !turn.taskPlanSteps.isEmpty || !trimmedR.isEmpty
                 if !hasBodyText && !hasProcess {
                     ThinkingStatusView(
                         statusText: statusText,
@@ -1004,6 +1014,7 @@ private struct ChatRowHostedView: View {
                         toolCalls: turn.toolCalls,
                         reasoningText: liveReasoning,
                         steps: turn.steps,
+                        taskPlanSteps: turn.taskPlanSteps,
                         isStreamingReasoning: isStreamingReasoning,
                         liveReasoningStartDate: liveReasoningStartTime,
                         isLiveGenerating: true,
@@ -1016,11 +1027,13 @@ private struct ChatRowHostedView: View {
                         isExpanded: foldState.isProcessExpanded,
                         isLivePreviewDismissed: foldState.isLivePreviewDismissed,
                         isShowingAllCalls: foldState.isShowingAllToolCalls,
+                        isTaskPlanExpanded: foldState.isTaskPlanExpanded,
                         expandedCallIndices: foldState.expandedToolCallIndices,
                         expandedReasoningIds: foldState.expandedReasoningIds,
                         onToggleExpanded: { onToggleProcess(turn.id) },
                         onDismissLivePreview: { onDismissLivePreview(turn.id) },
                         onToggleShowAll: { onToggleShowAllTools(turn.id) },
+                        onToggleTaskPlan: { onToggleTaskPlan(turn.id) },
                         onToggleCall: { idx in onToggleToolCall(turn.id, idx) },
                         onToggleReasoning: { rid in onToggleReasoning(turn.id, rid) },
                         onInspectToolCall: { idx in onInspectLiveToolCall(turn.id, idx) },
@@ -1042,11 +1055,12 @@ private struct ChatRowHostedView: View {
                 .frame(width: innerAssistantWidth)
                 .frame(width: rowAvailableWidth, alignment: .leading)
 
-            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let steps, let hasBodyText, let createdAt, let totalDurationSeconds):
+            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let steps, let taskPlanSteps, let hasBodyText, let createdAt, let totalDurationSeconds):
                 AssistantProcessFoldView(
                     toolCalls: toolCalls,
                     reasoningText: reasoningContent,
                     steps: steps,
+                    taskPlanSteps: taskPlanSteps,
                     isStreamingReasoning: false,
                     isLiveGenerating: false,
                     hasBodyText: hasBodyText,
@@ -1056,10 +1070,12 @@ private struct ChatRowHostedView: View {
                     width: innerAssistantWidth,
                     isExpanded: foldState.isProcessExpanded,
                     isShowingAllCalls: foldState.isShowingAllToolCalls,
+                    isTaskPlanExpanded: foldState.isTaskPlanExpanded,
                     expandedCallIndices: foldState.expandedToolCallIndices,
                     expandedReasoningIds: foldState.expandedReasoningIds,
                     onToggleExpanded: { onToggleProcess(turnId) },
                     onToggleShowAll: { onToggleShowAllTools(turnId) },
+                    onToggleTaskPlan: { onToggleTaskPlan(turnId) },
                     onToggleCall: { idx in onToggleToolCall(turnId, idx) },
                     onToggleReasoning: { rid in onToggleReasoning(turnId, rid) }
                 )
@@ -1859,12 +1875,13 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return isEditing ? "1" : "0"
         case .streamingProcess(let turn, let statusText, _, let hasBodyText, let liveReasoning, let isStreamingReasoning, _, _):
             let durBucket = turn.steps.compactMap(\.reasoningDurationSeconds).map { Int(round($0 * 10)) }.reduce(0, +)
-            return "\(foldState(for: turn.id).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(isStreamingReasoning ? 1 : 0)|\(liveReasoning.utf8.count)|\(turn.toolCalls.count)|\(durBucket)|\(statusText)"
+            let planHash = turn.taskPlanSteps.hashValue
+            return "\(foldState(for: turn.id).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(isStreamingReasoning ? 1 : 0)|\(liveReasoning.utf8.count)|\(turn.toolCalls.count)|\(planHash)|\(durBucket)|\(statusText)"
         case .editingAssistantTurn:
             return "edit"
-        case .assistantProcess(let turnId, _, _, _, let hasBodyText, _, let totalDurationSeconds):
+        case .assistantProcess(let turnId, _, _, _, let taskPlanSteps, let hasBodyText, _, let totalDurationSeconds):
             let dur = totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
-            return "\(foldState(for: turnId).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(dur)"
+            return "\(foldState(for: turnId).cacheFingerprint)|\(taskPlanSteps.hashValue)|\(hasBodyText ? 1 : 0)|\(dur)"
         case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
             return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
@@ -1912,7 +1929,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         guard let rowIndex = rows.firstIndex(where: { row in
             switch row {
-            case .assistantProcess(let tid, _, _, _, _, _, _): return tid == turnId
+            case .assistantProcess(let tid, _, _, _, _, _, _, _): return tid == turnId
             case .streamingProcess(let turn, _, _, _, _, _, _, _): return turn.id == turnId
             default: return false
             }
@@ -2443,9 +2460,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
             return 34
-        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _):
+        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, let taskPlanSteps, _, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if toolCalls.isEmpty && !hasReasoning {
+            if toolCalls.isEmpty && taskPlanSteps.isEmpty && !hasReasoning {
                 return 24
             }
             if !foldState(for: turnId).isProcessExpanded {
@@ -2458,7 +2475,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             }
             return UITableView.automaticDimension
         case .streamingProcess(let turn, _, _, let hasBodyText, let liveReasoning, _, _, _):
-            let hasProcess = !turn.toolCalls.isEmpty || !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasProcess = !turn.toolCalls.isEmpty || !turn.taskPlanSteps.isEmpty || !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if !hasProcess {
                 return 30
             }
@@ -2565,6 +2582,11 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                     state.isShowingAllToolCalls.toggle()
                 }
             },
+            onToggleTaskPlan: { [weak self] turnId in
+                self?.performFoldUpdate(forTurnId: turnId) { state in
+                    state.isTaskPlanExpanded.toggle()
+                }
+            },
             onToggleToolCall: { [weak self] turnId, callIndex in
                 self?.performFoldUpdate(forTurnId: turnId) { state in
                     if state.expandedToolCallIndices.contains(callIndex) {
@@ -2660,9 +2682,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
             if case .assistantActions = item { return 34 }
-            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _) = item {
+            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, let taskPlanSteps, _, _, _) = item {
                 let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if toolCalls.isEmpty && !hasReasoning {
+                if toolCalls.isEmpty && taskPlanSteps.isEmpty && !hasReasoning {
                     return 24
                 }
                 if !foldState(for: turnId).isProcessExpanded {
