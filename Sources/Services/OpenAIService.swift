@@ -139,12 +139,15 @@ class OpenAIService {
             payload["tools"] = tools
         }
         payload["stream_options"] = ["include_usage": true]
+        let webSearchSummary = applyWebSearchInjection(to: &payload, settings: settings)
 
         let payloadData = try JSONSerialization.data(withJSONObject: payload)
         let profileName = settings.activeProfile?.name ?? "默认配置"
-        let toolCount = tools?.count ?? 0
+        let toolCount = (payload["tools"] as? [[String: Any]])?.count ?? (tools?.count ?? 0)
+        let effectiveModel = (payload["model"] as? String) ?? settings.modelName
         let stepPrefix = stepIndex.map { "第 \($0) 步 · " } ?? ""
-        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProfile: \(profileName)\nModel: \(settings.modelName)\nTemperature: \(settings.temperature)\nMessages Count: \(openAIMessages.count)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\nPayload Bytes: \(payloadData.count)"
+        let webSearchLogLine = webSearchSummary.map { "\nWeb Search: \($0)" } ?? ""
+        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nMessages Count: \(openAIMessages.count)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count)"
 
         let requestLogId = await MainActor.run {
             AppLogManager.shared.log(
@@ -1332,6 +1335,74 @@ class OpenAIService {
             return "number"
         }
         return "string"
+    }
+
+    private func applyWebSearchInjection(to payload: inout [String: Any], settings: OpenAISettings) -> String? {
+        guard settings.isWebSearchEnabled else { return nil }
+
+        switch settings.webSearchMode {
+        case .enableSearch:
+            payload["enable_search"] = true
+            return "enable_search=true"
+
+        case .webSearchFlag:
+            payload["web_search"] = true
+            return "web_search=true"
+
+        case .webSearchOptions:
+            payload["web_search_options"] = ["search_context_size": "medium"]
+            return "web_search_options={search_context_size: medium}"
+
+        case .openRouterPlugin:
+            var plugins = (payload["plugins"] as? [[String: Any]]) ?? []
+            if !plugins.contains(where: { ($0["id"] as? String) == "web" }) {
+                plugins.append(["id": "web"])
+            }
+            payload["plugins"] = plugins
+            return "plugins=[{id: web}]"
+
+        case .onlineModelSuffix:
+            let baseModel = (payload["model"] as? String) ?? settings.modelName
+            if !baseModel.isEmpty && !baseModel.hasSuffix(":online") {
+                payload["model"] = "\(baseModel):online"
+            }
+            return "model=\((payload["model"] as? String) ?? baseModel)"
+
+        case .googleSearchTool:
+            var currentTools = (payload["tools"] as? [[String: Any]]) ?? []
+            if !currentTools.contains(where: { $0["google_search"] != nil }) {
+                currentTools.append(["google_search": [String: Any]()])
+            }
+            payload["tools"] = currentTools
+            return "tools+={google_search: {}}"
+
+        case .customJSON:
+            let trimmed = settings.webSearchCustomJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let data = trimmed.data(using: .utf8),
+                  let customDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  !customDict.isEmpty else {
+                return "custom_json 解析失败或为空（已跳过）"
+            }
+            var injectedKeys: [String] = []
+            for (key, value) in customDict.sorted(by: { $0.key < $1.key }) {
+                if key == "messages" || key == "stream" {
+                    continue
+                }
+                if key == "tools",
+                   let incomingTools = value as? [[String: Any]],
+                   var existingTools = payload["tools"] as? [[String: Any]] {
+                    existingTools.append(contentsOf: incomingTools)
+                    payload["tools"] = existingTools
+                } else if let existingDict = payload[key] as? [String: Any],
+                          let incomingDict = value as? [String: Any] {
+                    payload[key] = mergeJSONDictionaries(existingDict, incomingDict)
+                } else {
+                    payload[key] = value
+                }
+                injectedKeys.append(key)
+            }
+            return injectedKeys.isEmpty ? nil : "custom_json(\(injectedKeys.joined(separator: ", ")))"
+        }
     }
 
     private func mergeJSONDictionaries(_ base: [String: Any]?, _ incoming: [String: Any]) -> [String: Any] {
