@@ -143,7 +143,6 @@ struct ActiveStreamingAssistantView: View {
     let onToggleProcess: () -> Void
     let onDismissLivePreview: () -> Void
     let onToggleShowAllTools: () -> Void
-    var onToggleTaskPlan: () -> Void = {}
     let onToggleToolCall: (Int) -> Void
     let onToggleReasoning: (String) -> Void
     let onInspectLiveToolCall: (Int) -> Void
@@ -254,7 +253,8 @@ struct ActiveStreamingAssistantView: View {
         )
         let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedReasoning = currentReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasProcess = !turn.toolCalls.isEmpty || !trimmedReasoning.isEmpty
+        let hasNonPlanTools = turn.toolCalls.contains { !TaskPlanTools.isTaskPlanTool($0.name) }
+        let hasProcess = hasNonPlanTools || !trimmedReasoning.isEmpty
         let isPureThinking = trimmedText.isEmpty && !hasProcess
         let isCurrentlyStreamingReasoning = streamingState.isStreamingReasoning || (trimmedText.isEmpty && !trimmedReasoning.isEmpty)
 
@@ -275,7 +275,6 @@ struct ActiveStreamingAssistantView: View {
                     toolCalls: turn.toolCalls,
                     reasoningText: currentReasoning,
                     steps: currentSteps,
-                    taskPlanSteps: turn.taskPlanSteps,
                     isStreamingReasoning: isCurrentlyStreamingReasoning,
                     liveReasoningStartDate: isCurrentlyStreamingReasoning ? streamingState.activeReasoningStartTime : nil,
                     isLiveGenerating: true,
@@ -288,13 +287,11 @@ struct ActiveStreamingAssistantView: View {
                     isExpanded: foldState.isProcessExpanded,
                     isLivePreviewDismissed: foldState.isLivePreviewDismissed,
                     isShowingAllCalls: foldState.isShowingAllToolCalls,
-                    isTaskPlanExpanded: foldState.isTaskPlanExpanded,
                     expandedCallIndices: foldState.expandedToolCallIndices,
                     expandedReasoningIds: foldState.expandedReasoningIds,
                     onToggleExpanded: onToggleProcess,
                     onDismissLivePreview: onDismissLivePreview,
                     onToggleShowAll: onToggleShowAllTools,
-                    onToggleTaskPlan: onToggleTaskPlan,
                     onToggleCall: onToggleToolCall,
                     onToggleReasoning: onToggleReasoning,
                     onInspectToolCall: onInspectLiveToolCall,
