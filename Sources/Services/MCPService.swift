@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 actor MCPService {
     static let shared = MCPService()
@@ -30,13 +31,13 @@ actor MCPService {
                 "capabilities": [String: Any](),
                 "clientInfo": [
                     "name": "OpenMCP-iOS",
-                    "version": "1.0.0"
+                    "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.2"
                 ]
             ]
         ]
         let initRequest = try makeRequest(server: server, url: url, body: initBody, session: nil, timeout: 15)
         let (initData, initResponse) = try await send(initRequest)
-        let parsedInit = try parseResponse(data: initData, expectedID: requestId)
+        let parsedInit = try parseResponse(data: initData, expectedID: requestId).response
         guard let initObject = parsedInit as? [String: Any] else {
             throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化响应格式无效"])
         }
@@ -143,7 +144,7 @@ actor MCPService {
             ]
             let listRequest = try makeRequest(server: server, url: url, body: listBody, session: activeSession, timeout: 25)
             let (data, _) = try await send(listRequest, serverId: server.id)
-            let parsedJSON = try parseResponse(data: data, expectedID: requestId)
+            let parsedJSON = try parseResponse(data: data, expectedID: requestId).response
             guard let dict = parsedJSON as? [String: Any] else {
                 throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 返回数据格式无效"])
             }
@@ -190,11 +191,29 @@ actor MCPService {
         return tools
     }
 
+    nonisolated static func mergeTools(existing: [MCPTool], fetched: [MCPTool]) -> [MCPTool] {
+        var existingByRawName: [String: MCPTool] = [:]
+        var existingByName: [String: MCPTool] = [:]
+        for tool in existing {
+            existingByRawName[tool.rawName] = tool
+            existingByName[tool.name] = tool
+        }
+        return fetched.map { incoming in
+            var merged = incoming
+            if let prev = existingByRawName[incoming.rawName] ?? existingByName[incoming.name] {
+                merged.isEnabled = prev.isEnabled
+            }
+            return merged
+        }
+    }
+
     func callTool(server: MCPServer, rawName: String, argumentsJSON: String) async throws -> String {
         guard let url = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw URLError(.badURL)
         }
 
+        let serverId = server.id
+        let hadExistingSession = (sessions[serverId] != nil)
         let activeSession = try await session(for: server, url: url)
         var parsedArgs: Any = [String: Any]()
         if let argsData = argumentsJSON.data(using: .utf8),
@@ -213,23 +232,62 @@ actor MCPService {
             ]
         ]
         let request = try makeRequest(server: server, url: url, body: callPayload, session: activeSession, timeout: 60)
-        let (data, _) = try await send(request, serverId: server.id)
-        let parsedJSON = try parseResponse(data: data, expectedID: requestId)
+        let data: Data
+        do {
+            let (respData, _) = try await send(request, serverId: serverId)
+            data = respData
+        } catch {
+            // 若因服务端重启/Session 过期导致 404，后台触发一次工具目录检查以便下一轮使用最新定义
+            if sessions[serverId] == nil {
+                Task { @MainActor in
+                    _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: true)
+                }
+            }
+            throw error
+        }
+
+        let parsedResult = try parseResponse(data: data, expectedID: requestId)
+        if parsedResult.toolsListChanged {
+            Task { @MainActor in
+                _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: true)
+            }
+        } else if !hadExistingSession {
+            Task { @MainActor in
+                _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: false)
+            }
+        }
+
+        let parsedJSON = parsedResult.response
         guard let dict = parsedJSON as? [String: Any] else {
             return String(data: data, encoding: .utf8) ?? "{}"
         }
 
         if let error = dict["error"] as? [String: Any], let msg = error["message"] as? String {
-            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+            let errorCode = (error["code"] as? Int) ?? (error["code"] as? NSNumber)?.intValue
+            if errorCode == -32601 || errorCode == -32602 {
+                Task { @MainActor in
+                    _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: true)
+                }
+            }
+            throw NSError(domain: "MCPService", code: errorCode ?? -1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
 
         let resultObj = dict["result"] ?? dict
         return extractContent(from: resultObj)
     }
 
-    private func parseResponse(data: Data, expectedID: String? = nil) throws -> Any {
-        if let json = try? JSONSerialization.jsonObject(with: data), responseMatches(json, expectedID: expectedID) {
-            return json
+    private func parseResponse(
+        data: Data,
+        expectedID: String? = nil
+    ) throws -> (response: Any, toolsListChanged: Bool) {
+        var toolsListChanged = false
+        if let json = try? JSONSerialization.jsonObject(with: data) {
+            if containsToolsListChangedNotification(json) {
+                toolsListChanged = true
+            }
+            if responseMatches(json, expectedID: expectedID) {
+                return (json, toolsListChanged)
+            }
         }
         guard let text = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法解析 MCP 响应"])
@@ -243,9 +301,13 @@ actor MCPService {
             dataLines.removeAll(keepingCapacity: true)
             guard payload != "[DONE]",
                   let payloadData = payload.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: payloadData),
-                  responseMatches(object, expectedID: expectedID) else { return }
-            matchedResponse = object
+                  let object = try? JSONSerialization.jsonObject(with: payloadData) else { return }
+            if containsToolsListChangedNotification(object) {
+                toolsListChanged = true
+            }
+            if responseMatches(object, expectedID: expectedID) {
+                matchedResponse = object
+            }
         }
 
         for rawLine in text.components(separatedBy: .newlines) {
@@ -266,10 +328,20 @@ actor MCPService {
         flushEvent()
 
         if let matchedResponse = matchedResponse {
-            return matchedResponse
+            return (matchedResponse, toolsListChanged)
         }
         let description = expectedID == nil ? "无法解析 MCP 响应" : "未找到与请求 ID 匹配的 MCP 响应"
         throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: description])
+    }
+
+    private func containsToolsListChangedNotification(_ object: Any) -> Bool {
+        if let dict = object as? [String: Any] {
+            return (dict["method"] as? String) == "notifications/tools/list_changed"
+        }
+        if let arr = object as? [[String: Any]] {
+            return arr.contains { ($0["method"] as? String) == "notifications/tools/list_changed" }
+        }
+        return false
     }
 
     private func responseMatches(_ object: Any, expectedID: String?) -> Bool {
@@ -314,5 +386,101 @@ actor MCPService {
             return str
         }
         return String(describing: object)
+    }
+}
+
+@MainActor
+final class MCPToolSyncManager {
+    static let shared = MCPToolSyncManager()
+
+    private let staleInterval: TimeInterval = 15 * 60
+    private let failureCooldown: TimeInterval = 2 * 60
+
+    private var inFlightServerIds: Set<String> = []
+    private var lastSyncCheckAt: [String: Date] = [:]
+    private var lastFailedAt: [String: Date] = [:]
+    private var foregroundObserver: NSObjectProtocol?
+
+    private init() {
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleSyncStaleServers()
+            }
+        }
+    }
+
+    func scheduleSyncStaleServers() {
+        Task { @MainActor in
+            await syncStaleServersIfNeeded()
+        }
+    }
+
+    func syncStaleServersIfNeeded(force: Bool = false) async {
+        let targetIds = DataStorage.shared.servers
+            .filter { force || $0.isEnabled }
+            .map(\.id)
+        guard !targetIds.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for serverId in targetIds {
+                group.addTask { @MainActor in
+                    _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: force)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func syncServer(id: String, force: Bool = false) async -> Bool {
+        guard !inFlightServerIds.contains(id) else { return false }
+        guard let initial = DataStorage.shared.servers.first(where: { $0.id == id }) else {
+            return false
+        }
+
+        let now = Date()
+        if !force {
+            guard initial.isEnabled else { return false }
+            if let failedAt = lastFailedAt[id], now.timeIntervalSince(failedAt) < failureCooldown {
+                return false
+            }
+            if let refDate = lastSyncCheckAt[id] ?? initial.lastChecked,
+               now.timeIntervalSince(refDate) < staleInterval {
+                return false
+            }
+        }
+
+        inFlightServerIds.insert(id)
+        defer { inFlightServerIds.remove(id) }
+
+        do {
+            let fetched = try await MCPService.shared.fetchTools(from: initial)
+            guard let latest = DataStorage.shared.servers.first(where: { $0.id == id }),
+                  latest.url == initial.url,
+                  latest.token == initial.token,
+                  latest.name == initial.name else {
+                return false
+            }
+
+            let merged = MCPService.mergeTools(existing: latest.tools, fetched: fetched)
+            lastSyncCheckAt[id] = Date()
+            lastFailedAt.removeValue(forKey: id)
+
+            let toolsChanged = (latest.tools != merged)
+            if toolsChanged || (force && (latest.statusMessage != "连接正常" || latest.lastChecked == nil)) {
+                var updated = latest
+                updated.tools = merged
+                updated.lastChecked = Date()
+                updated.statusMessage = "连接正常"
+                DataStorage.shared.addOrUpdateServer(updated)
+            }
+            return true
+        } catch {
+            lastFailedAt[id] = Date()
+            return false
+        }
     }
 }
