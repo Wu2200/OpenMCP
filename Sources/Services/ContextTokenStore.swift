@@ -506,26 +506,30 @@ final class ContextTokenStore: ObservableObject {
         if let cached = cachedToolContext,
            cached.fingerprint == serversFP,
            cached.inputBudgetTokens == inputBudget {
-            let combinedNotice = Self.combineSystemNotices(cached.extraSystemNotice, workspaceNotice)
+            let combinedNotice = Self.combineSystemNotices(
+                cached.extraSystemNotice,
+                workspaceNotice,
+                TaskPlanTools.systemNotice
+            )
             return (cached.schemaTokens, combinedNotice)
         }
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableTools = prepared.tools
-        let workspaceDefs = LocalWorkspaceTools.allDefinitions
+        let builtInDefs = LocalWorkspaceTools.allDefinitions + [TaskPlanTools.definition]
         let schemaTokens: Int
         let mcpNotice: String?
 
         if availableTools.isEmpty {
-            schemaTokens = ContextPruner.toolSchemaTokens(workspaceDefs)
+            schemaTokens = ContextPruner.toolSchemaTokens(builtInDefs)
             mcpNotice = nil
         } else {
             let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableTools, inputBudgetTokens: inputBudget)
             if useDiscovery {
-                schemaTokens = ContextPruner.toolSchemaTokens(workspaceDefs + [MCPToolDiscovery.definition])
+                schemaTokens = ContextPruner.toolSchemaTokens(builtInDefs + [MCPToolDiscovery.definition])
                 mcpNotice = MCPToolDiscovery.catalogNotice(for: availableTools)
             } else {
-                schemaTokens = ContextPruner.toolSchemaTokens(workspaceDefs + availableTools.map(\.definition))
+                schemaTokens = ContextPruner.toolSchemaTokens(builtInDefs + availableTools.map(\.definition))
                 mcpNotice = nil
             }
         }
@@ -536,11 +540,11 @@ final class ContextTokenStore: ObservableObject {
             schemaTokens: schemaTokens,
             extraSystemNotice: mcpNotice
         )
-        return (schemaTokens, Self.combineSystemNotices(mcpNotice, workspaceNotice))
+        return (schemaTokens, Self.combineSystemNotices(mcpNotice, workspaceNotice, TaskPlanTools.systemNotice))
     }
 
-    private static func combineSystemNotices(_ first: String?, _ second: String?) -> String? {
-        let parts = [first, second]
+    private static func combineSystemNotices(_ notices: String?...) -> String? {
+        let parts = notices
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
