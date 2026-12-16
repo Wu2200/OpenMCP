@@ -886,11 +886,15 @@ class OpenAIService {
     func buildRequestTools(
         selectedMCPTools: [[String: Any]],
         includeDiscoveryTool: Bool,
-        includeLocalWorkspaceTools: Bool = true
+        includeLocalWorkspaceTools: Bool = true,
+        includeTaskPlanTool: Bool = true
     ) -> [[String: Any]]? {
         var tools: [[String: Any]] = []
         if includeLocalWorkspaceTools {
             tools.append(contentsOf: LocalWorkspaceTools.allDefinitions)
+        }
+        if includeTaskPlanTool {
+            tools.append(TaskPlanTools.definition)
         }
         tools.append(contentsOf: selectedMCPTools)
         if includeDiscoveryTool {
