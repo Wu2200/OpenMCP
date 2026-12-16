@@ -29,6 +29,7 @@ struct MainTabView: View {
         .preferredColorScheme(theme.colorScheme)
         .onAppear {
             applyGlobalBarAppearance(theme: theme)
+            MCPToolSyncManager.shared.scheduleSyncStaleServers()
         }
         .onChange(of: storage.settings.currentTheme) { newTheme in
             applyGlobalBarAppearance(theme: newTheme)
