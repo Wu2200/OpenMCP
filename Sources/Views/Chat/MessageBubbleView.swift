@@ -143,6 +143,7 @@ struct ActiveStreamingAssistantView: View {
     let onToggleProcess: () -> Void
     let onDismissLivePreview: () -> Void
     let onToggleShowAllTools: () -> Void
+    var onToggleTaskPlan: () -> Void = {}
     let onToggleToolCall: (Int) -> Void
     let onToggleReasoning: (String) -> Void
     let onInspectLiveToolCall: (Int) -> Void
@@ -274,6 +275,7 @@ struct ActiveStreamingAssistantView: View {
                     toolCalls: turn.toolCalls,
                     reasoningText: currentReasoning,
                     steps: currentSteps,
+                    taskPlanSteps: turn.taskPlanSteps,
                     isStreamingReasoning: isCurrentlyStreamingReasoning,
                     liveReasoningStartDate: isCurrentlyStreamingReasoning ? streamingState.activeReasoningStartTime : nil,
                     isLiveGenerating: true,
@@ -286,11 +288,13 @@ struct ActiveStreamingAssistantView: View {
                     isExpanded: foldState.isProcessExpanded,
                     isLivePreviewDismissed: foldState.isLivePreviewDismissed,
                     isShowingAllCalls: foldState.isShowingAllToolCalls,
+                    isTaskPlanExpanded: foldState.isTaskPlanExpanded,
                     expandedCallIndices: foldState.expandedToolCallIndices,
                     expandedReasoningIds: foldState.expandedReasoningIds,
                     onToggleExpanded: onToggleProcess,
                     onDismissLivePreview: onDismissLivePreview,
                     onToggleShowAll: onToggleShowAllTools,
+                    onToggleTaskPlan: onToggleTaskPlan,
                     onToggleCall: onToggleToolCall,
                     onToggleReasoning: onToggleReasoning,
                     onInspectToolCall: onInspectLiveToolCall,
