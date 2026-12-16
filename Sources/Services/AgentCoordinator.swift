@@ -734,6 +734,7 @@ class AgentCoordinator: ObservableObject {
         statusText = "等待响应"
 
         LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
+        MCPToolSyncManager.shared.scheduleSyncStaleServers()
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableMCPTools = prepared.tools
