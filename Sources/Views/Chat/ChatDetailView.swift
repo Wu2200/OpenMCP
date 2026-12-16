@@ -153,6 +153,8 @@ struct ChatDetailView: View {
     @State private var showingLayoutInspector: Bool = false
     @State private var layoutInspectorReport: String = ""
     @State private var showingContextSheet: Bool = false
+    @State private var isComposerTaskPlanExpanded: Bool = false
+    @State private var dismissedTaskPlanTurnId: String? = nil
     @State private var draftTokenTask: Task<Void, Never>? = nil
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
@@ -194,6 +196,15 @@ struct ChatDetailView: View {
             return Array(rawTurns.dropLast())
         }
         return rawTurns
+    }
+
+    private var activeComposerTaskPlan: (turnId: String, steps: [TaskPlanStep])? {
+        guard let lastTurn = displayTurns.last,
+              lastTurn.role == .assistant,
+              !lastTurn.taskPlanSteps.isEmpty else {
+            return nil
+        }
+        return (lastTurn.id, lastTurn.taskPlanSteps)
     }
 
     private var tableRowItems: [ChatListRowItem] {
@@ -286,6 +297,27 @@ struct ChatDetailView: View {
                         }
                     }
                     .frame(width: viewportWidth)
+
+                    if let activePlan = activeComposerTaskPlan,
+                       dismissedTaskPlanTurnId != activePlan.turnId {
+                        ComposerTaskPlanBar(
+                            steps: activePlan.steps,
+                            isLiveGenerating: coordinator.isGenerating,
+                            theme: theme,
+                            isExpanded: isComposerTaskPlanExpanded,
+                            onToggleExpanded: {
+                                isComposerTaskPlanExpanded.toggle()
+                            },
+                            onDismiss: coordinator.isGenerating ? nil : {
+                                dismissedTaskPlanTurnId = activePlan.turnId
+                            }
+                        )
+                        .equatable()
+                        .padding(.horizontal, 10)
+                        .padding(.top, 4)
+                        .frame(width: viewportWidth)
+                        .background(theme.background)
+                    }
 
                     composerDock(viewportWidth: viewportWidth)
                 }
@@ -436,6 +468,9 @@ struct ChatDetailView: View {
                 if !coordinator.isGenerating {
                     refreshContextTokens(debounced: false)
                 }
+            }
+            .onChange(of: activeComposerTaskPlan?.turnId) { _ in
+                isComposerTaskPlanExpanded = false
             }
     }
 
