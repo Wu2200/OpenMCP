@@ -258,6 +258,9 @@ class AgentCoordinator: ObservableObject {
         if LocalWorkspaceTools.isWorkspaceTool(rawName) {
             return LocalWorkspaceTools.readableName(rawName)
         }
+        if TaskPlanTools.isTaskPlanTool(rawName) {
+            return TaskPlanTools.readableName(rawName)
+        }
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
         if parts.count == 2 {
             let prefix = parts[0]
@@ -271,8 +274,8 @@ class AgentCoordinator: ObservableObject {
         return rawName
     }
 
-    private static func combineExtraSystemNotices(_ first: String?, _ second: String?) -> String? {
-        let parts = [first, second]
+    private static func combineExtraSystemNotices(_ notices: String?...) -> String? {
+        let parts = notices
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
@@ -765,7 +768,8 @@ class AgentCoordinator: ObservableObject {
             )
             let combinedExtraNotice = Self.combineExtraSystemNotices(
                 mcpCatalogNotice,
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
+                TaskPlanTools.systemNotice
             )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
@@ -930,7 +934,32 @@ class AgentCoordinator: ObservableObject {
                         statusText = "调用工具: \(Self.readableToolName(call.name))"
 
                         var toolOutput = ""
-                        if LocalWorkspaceTools.isWorkspaceTool(call.name) {
+                        if TaskPlanTools.isTaskPlanTool(call.name) {
+                            let callStart = CFAbsoluteTimeGetCurrent()
+                            let execResult = TaskPlanTools.execute(argumentsJSON: call.arguments)
+                            let duration = CFAbsoluteTimeGetCurrent() - callStart
+                            let callElapsed = String(format: "%.2fs", duration)
+                            toolOutput = execResult.output
+                            executingCalls[i].result = toolOutput
+                            executingCalls[i].error = execResult.error
+                            executingCalls[i].durationSeconds = duration
+                            AppLogManager.shared.logToolCall(
+                                conversationId: conversationId,
+                                conversationTitle: conversation.title,
+                                turnId: turnId,
+                                turnPrompt: turnPrompt,
+                                stepIndex: stepIndex,
+                                toolName: TaskPlanTools.readableName(call.name),
+                                serverName: "任务规划",
+                                elapsed: callElapsed,
+                                isSuccess: execResult.error == nil,
+                                summary: execResult.error == nil
+                                    ? "服务: 任务规划 · \(toolOutput)"
+                                    : "服务: 任务规划 · 失败: \(execResult.error ?? "")",
+                                arguments: call.arguments,
+                                outputPreview: String(toolOutput.prefix(600))
+                            )
+                        } else if LocalWorkspaceTools.isWorkspaceTool(call.name) {
                             let callStart = CFAbsoluteTimeGetCurrent()
                             let execResult = LocalWorkspaceTools.execute(
                                 name: call.name,
@@ -1065,7 +1094,8 @@ class AgentCoordinator: ObservableObject {
                         )
                         let nextExtraNotice = Self.combineExtraSystemNotices(
                             mcpCatalogNotice,
-                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
+                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
+                            TaskPlanTools.systemNotice
                         )
                         ContextTokenStore.shared.refreshBaseline(
                             conversation: conversation,
