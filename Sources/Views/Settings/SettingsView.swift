@@ -23,6 +23,7 @@ struct SettingsView: View {
         case apiKey
         case contextWindow
         case systemPrompt
+        case webSearchCustomJSON
         case modelSearch
         case customModel
     }
@@ -75,6 +76,37 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+
+    private var activeWebSearchModeBinding: Binding<WebSearchInjectionMode> {
+        Binding(
+            get: { storage.settings.webSearchMode },
+            set: { newMode in
+                storage.settings.updateActiveProfile { profile in
+                    profile.webSearchMode = newMode
+                }
+            }
+        )
+    }
+
+    private var activeWebSearchCustomJSONBinding: Binding<String> {
+        Binding(
+            get: { storage.settings.webSearchCustomJSON },
+            set: { newJSON in
+                storage.settings.updateActiveProfile { profile in
+                    profile.webSearchCustomJSON = newJSON
+                }
+            }
+        )
+    }
+
+    private var isValidCustomWebSearchJSON: Bool {
+        let trimmed = storage.settings.webSearchCustomJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return !obj.isEmpty
     }
 
     private let customSoftSwatches: [(name: String, bg: String, accent: String)] = [
@@ -712,6 +744,91 @@ struct SettingsView: View {
                     }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.red)
+                }
+            }
+
+            Divider()
+                .overlay(theme.border)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.accent)
+                    Text("联网搜索参数注入")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.primaryText)
+                    Spacer()
+                    Menu {
+                        ForEach(WebSearchInjectionMode.allCases) { mode in
+                            Button(action: {
+                                dismissKeyboard()
+                                activeWebSearchModeBinding.wrappedValue = mode
+                            }) {
+                                HStack {
+                                    Text(mode.displayName)
+                                    if storage.settings.webSearchMode == mode {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(storage.settings.webSearchMode.shortLabel)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(theme.accent.opacity(0.12))
+                        .clipShape(Capsule())
+                    }
+                }
+
+                Text("\(storage.settings.webSearchMode.previewDescription)。在对话底栏点击 🌐 图标开启后，发送请求时将自动注入此配置。")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.mutedText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if storage.settings.webSearchMode == .customJSON {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("自定义注入 JSON 对象")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.secondaryText)
+                            Spacer()
+                            HStack(spacing: 4) {
+                                Image(systemName: isValidCustomWebSearchJSON ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                Text(isValidCustomWebSearchJSON ? "JSON 格式有效" : "请输入非空 JSON 对象")
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(isValidCustomWebSearchJSON ? theme.accent : .orange)
+                        }
+
+                        TextField("{\"enable_search\": true}", text: activeWebSearchCustomJSONBinding, axis: .vertical)
+                            .lineLimit(2...6)
+                            .focused($focusedField, equals: .webSearchCustomJSON)
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundColor(theme.primaryText)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .background(theme.elevatedBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(focusedField == .webSearchCustomJSON ? theme.accent : theme.border.opacity(0.6), lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onTapGesture {
+                                focusedField = .webSearchCustomJSON
+                            }
+                    }
                 }
             }
         }
