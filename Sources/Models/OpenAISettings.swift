@@ -1,5 +1,67 @@
 import Foundation
 
+enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
+    case enableSearch = "enable_search"
+    case webSearchFlag = "web_search"
+    case webSearchOptions = "web_search_options"
+    case openRouterPlugin = "openrouter_plugin"
+    case onlineModelSuffix = "online_suffix"
+    case googleSearchTool = "google_search"
+    case customJSON = "custom_json"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .enableSearch:
+            return "enable_search (百炼 / Qwen / 常见中转)"
+        case .webSearchFlag:
+            return "web_search (通用布尔开关)"
+        case .webSearchOptions:
+            return "web_search_options (OpenAI 标准)"
+        case .openRouterPlugin:
+            return "plugins: [web] (OpenRouter 插件)"
+        case .onlineModelSuffix:
+            return "模型后缀 :online (OpenRouter / 反代)"
+        case .googleSearchTool:
+            return "google_search 工具 (Gemini 兼容)"
+        case .customJSON:
+            return "自定义 JSON 参数注入"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .enableSearch: return "enable_search"
+        case .webSearchFlag: return "web_search"
+        case .webSearchOptions: return "web_search_options"
+        case .openRouterPlugin: return "OpenRouter web"
+        case .onlineModelSuffix: return ":online 后缀"
+        case .googleSearchTool: return "google_search"
+        case .customJSON: return "自定义 JSON"
+        }
+    }
+
+    var previewDescription: String {
+        switch self {
+        case .enableSearch:
+            return "向请求体顶层注入 \"enable_search\": true"
+        case .webSearchFlag:
+            return "向请求体顶层注入 \"web_search\": true"
+        case .webSearchOptions:
+            return "向请求体顶层注入 \"web_search_options\": {\"search_context_size\": \"medium\"}"
+        case .openRouterPlugin:
+            return "向请求体顶层注入 \"plugins\": [{\"id\": \"web\"}]"
+        case .onlineModelSuffix:
+            return "请求时自动为 model 追加 \":online\" 后缀"
+        case .googleSearchTool:
+            return "向请求体 tools 数组追加 {\"google_search\": {}}"
+        case .customJSON:
+            return "解析下方自定义 JSON 对象并合并到 /chat/completions 请求体"
+        }
+    }
+}
+
 struct AIProviderProfile: Identifiable, Codable, Equatable {
     var id: String = UUID().uuidString
     var name: String
@@ -7,6 +69,8 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
     var apiKey: String
     var availableModels: [String] = []
     var enabledModels: [String] = []
+    var webSearchMode: WebSearchInjectionMode = .enableSearch
+    var webSearchCustomJSON: String = "{\n  \"enable_search\": true\n}"
 
     init(
         id: String = UUID().uuidString,
@@ -14,7 +78,9 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         baseURL: String = "https://api.openai.com/v1",
         apiKey: String = "",
         availableModels: [String] = [],
-        enabledModels: [String] = []
+        enabledModels: [String] = [],
+        webSearchMode: WebSearchInjectionMode = .enableSearch,
+        webSearchCustomJSON: String = "{\n  \"enable_search\": true\n}"
     ) {
         self.id = id
         self.name = name
@@ -22,6 +88,8 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         self.apiKey = apiKey
         self.availableModels = availableModels
         self.enabledModels = enabledModels
+        self.webSearchMode = webSearchMode
+        self.webSearchCustomJSON = webSearchCustomJSON
     }
 
     init(from decoder: Decoder) throws {
@@ -36,6 +104,8 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         } else {
             self.enabledModels = self.availableModels
         }
+        self.webSearchMode = try container.decodeIfPresent(WebSearchInjectionMode.self, forKey: .webSearchMode) ?? .enableSearch
+        self.webSearchCustomJSON = try container.decodeIfPresent(String.self, forKey: .webSearchCustomJSON) ?? "{\n  \"enable_search\": true\n}"
     }
 }
 
@@ -55,6 +125,9 @@ struct OpenAISettings: Codable, Equatable {
     var useCustomBackground: Bool = false
     var customBackgroundHex: String = "F6F1E7"
     var customAccentHex: String = "9C6B3B"
+    var webSearchMode: WebSearchInjectionMode = .enableSearch
+    var webSearchCustomJSON: String = "{\n  \"enable_search\": true\n}"
+    var isWebSearchEnabled: Bool = false
 
     init(
         baseURL: String = "https://api.openai.com/v1",
@@ -159,6 +232,8 @@ struct OpenAISettings: Codable, Equatable {
                 self.apiKey = active.apiKey
                 self.availableModels = active.availableModels
                 self.enabledModels = active.enabledModels
+                self.webSearchMode = active.webSearchMode
+                self.webSearchCustomJSON = active.webSearchCustomJSON
             }
         }
     }
@@ -218,6 +293,7 @@ struct OpenAISettings: Codable, Equatable {
     func resolvedSettings(for conversation: Conversation?) -> OpenAISettings {
         guard let conv = conversation else { return self }
         var copy = self
+        copy.isWebSearchEnabled = conv.isWebSearchEnabled
 
         if let pid = conv.selectedProfileId,
            let profile = providerProfiles.first(where: { $0.id == pid }) {
@@ -226,6 +302,8 @@ struct OpenAISettings: Codable, Equatable {
             copy.apiKey = profile.apiKey
             copy.availableModels = profile.availableModels
             copy.enabledModels = profile.enabledModels
+            copy.webSearchMode = profile.webSearchMode
+            copy.webSearchCustomJSON = profile.webSearchCustomJSON
             if let m = conv.selectedModelName?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
                 if profile.enabledModels.isEmpty || profile.enabledModels.contains(m) || profile.availableModels.contains(m) {
                     copy.modelName = m
@@ -249,6 +327,8 @@ struct OpenAISettings: Codable, Equatable {
                 copy.apiKey = matchedProfile.apiKey
                 copy.availableModels = matchedProfile.availableModels
                 copy.enabledModels = matchedProfile.enabledModels
+                copy.webSearchMode = matchedProfile.webSearchMode
+                copy.webSearchCustomJSON = matchedProfile.webSearchCustomJSON
                 copy.modelName = m
             } else if chatSelectableModels.isEmpty || chatSelectableModels.contains(m) {
                 copy.modelName = m
@@ -264,6 +344,8 @@ struct OpenAISettings: Codable, Equatable {
         apiKey = profile.apiKey
         availableModels = profile.availableModels
         enabledModels = profile.enabledModels
+        webSearchMode = profile.webSearchMode
+        webSearchCustomJSON = profile.webSearchCustomJSON
         if !profile.enabledModels.isEmpty && !profile.enabledModels.contains(modelName) {
             modelName = profile.enabledModels[0]
         }
@@ -276,6 +358,8 @@ struct OpenAISettings: Codable, Equatable {
             apiKey = profile.apiKey
             availableModels = profile.availableModels
             enabledModels = profile.enabledModels
+            webSearchMode = profile.webSearchMode
+            webSearchCustomJSON = profile.webSearchCustomJSON
         }
         modelName = model
     }
@@ -286,6 +370,8 @@ struct OpenAISettings: Codable, Equatable {
         providerProfiles[idx].apiKey = apiKey
         providerProfiles[idx].availableModels = availableModels
         providerProfiles[idx].enabledModels = enabledModels
+        providerProfiles[idx].webSearchMode = webSearchMode
+        providerProfiles[idx].webSearchCustomJSON = webSearchCustomJSON
     }
 
     mutating func updateActiveProfile(_ mutate: (inout AIProviderProfile) -> Void) {
@@ -295,7 +381,9 @@ struct OpenAISettings: Codable, Equatable {
                 baseURL: baseURL,
                 apiKey: apiKey,
                 availableModels: availableModels,
-                enabledModels: enabledModels
+                enabledModels: enabledModels,
+                webSearchMode: webSearchMode,
+                webSearchCustomJSON: webSearchCustomJSON
             )
             providerProfiles = [p]
             activeProfileId = p.id
@@ -308,6 +396,8 @@ struct OpenAISettings: Codable, Equatable {
         apiKey = updated.apiKey
         availableModels = updated.availableModels
         enabledModels = updated.enabledModels
+        webSearchMode = updated.webSearchMode
+        webSearchCustomJSON = updated.webSearchCustomJSON
         if !updated.enabledModels.isEmpty && !updated.enabledModels.contains(modelName) {
             modelName = updated.enabledModels[0]
         }
