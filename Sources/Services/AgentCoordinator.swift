@@ -821,18 +821,19 @@ class AgentCoordinator: ObservableObject {
                     onContextTokenEvent: { [weak self] event in
                         guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
                         switch event {
-                        case .requestPrepared(let estimatedInput, let schemaTokens, let inputBudget, let contextWindow, let didPrune):
+                        case .requestPrepared(let estimatedInput, let systemTokens, let schemaTokens, let inputBudget, let contextWindow, let didPrune):
                             self.lastContextStreamUpdateTime = CFAbsoluteTimeGetCurrent()
                             ContextTokenStore.shared.handleRequestPrepared(
                                 conversationId: conversationId,
                                 settings: effectiveSettings,
                                 estimatedInputTokens: estimatedInput,
+                                systemAndToolsTokens: systemTokens,
                                 toolSchemaTokens: schemaTokens,
                                 inputBudgetTokens: inputBudget,
                                 contextWindowTokens: contextWindow,
                                 didPrune: didPrune
                             )
-                        case .usageReceived(let promptTokens, let sentEstimated, let outputContent, let outputReasoning, let outputToolCalls, let completionTokens):
+                        case .usageReceived(let promptTokens, let sentEstimated, let outputContent, let outputReasoning, let outputToolCalls, let completionTokens, let allowCalibration):
                             ContextTokenStore.shared.handleUsageReceived(
                                 conversationId: conversationId,
                                 conversation: conversation,
@@ -843,7 +844,8 @@ class AgentCoordinator: ObservableObject {
                                 outputContent: outputContent,
                                 outputReasoning: outputReasoning,
                                 outputToolCalls: outputToolCalls,
-                                serverCompletionTokens: completionTokens
+                                serverCompletionTokens: completionTokens,
+                                allowCalibration: allowCalibration
                             )
                         }
                     }
@@ -1170,18 +1172,19 @@ class AgentCoordinator: ObservableObject {
                             onContextTokenEvent: { [weak self] event in
                                 guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
                                 switch event {
-                                case .requestPrepared(let estimatedInput, let schemaTokens, let inputBudget, let contextWindow, let didPrune):
+                                case .requestPrepared(let estimatedInput, let systemTokens, let schemaTokens, let inputBudget, let contextWindow, let didPrune):
                                     self.lastContextStreamUpdateTime = CFAbsoluteTimeGetCurrent()
                                     ContextTokenStore.shared.handleRequestPrepared(
                                         conversationId: conversationId,
                                         settings: effectiveSettings,
                                         estimatedInputTokens: estimatedInput,
+                                        systemAndToolsTokens: systemTokens,
                                         toolSchemaTokens: schemaTokens,
                                         inputBudgetTokens: inputBudget,
                                         contextWindowTokens: contextWindow,
                                         didPrune: didPrune
                                     )
-                                case .usageReceived(let promptTokens, let sentEstimated, let outputContent, let outputReasoning, let outputToolCalls, let completionTokens):
+                                case .usageReceived(let promptTokens, let sentEstimated, let outputContent, let outputReasoning, let outputToolCalls, let completionTokens, let allowCalibration):
                                     ContextTokenStore.shared.handleUsageReceived(
                                         conversationId: conversationId,
                                         conversation: conversation,
@@ -1192,7 +1195,8 @@ class AgentCoordinator: ObservableObject {
                                         outputContent: outputContent,
                                         outputReasoning: outputReasoning,
                                         outputToolCalls: outputToolCalls,
-                                        serverCompletionTokens: completionTokens
+                                        serverCompletionTokens: completionTokens,
+                                        allowCalibration: allowCalibration
                                     )
                                 }
                             }
@@ -1231,6 +1235,11 @@ class AgentCoordinator: ObservableObject {
 
         if !isCancelledByUser && !Task.isCancelled {
             ContextTokenStore.shared.endLiveSession(conversationId: conversationId)
+            ContextTokenStore.shared.syncExactAnchorMessages(
+                conversation: conversation,
+                settings: settings,
+                servers: servers
+            )
             ContextTokenStore.shared.refreshBaseline(
                 conversation: conversation,
                 settings: settings,
