@@ -306,9 +306,10 @@ struct AddMCPServerView: View {
             do {
                 let tools = try await MCPService.shared.fetchTools(from: target)
                 await MainActor.run {
-                    fetchedTools = tools
+                    let merged = MCPService.mergeTools(existing: fetchedTools, fetched: tools)
+                    fetchedTools = merged
                     isSuccess = true
-                    testResult = "连接成功，共发现 \(tools.count) 个可用工具"
+                    testResult = "连接成功，共发现 \(merged.count) 个可用工具"
                     isTesting = false
                 }
             } catch {
@@ -329,6 +330,8 @@ struct AddMCPServerView: View {
         s.token = token
         if !fetchedTools.isEmpty {
             s.tools = fetchedTools
+            s.lastChecked = Date()
+            s.statusMessage = "连接正常"
         }
         storage.addOrUpdateServer(s)
         dismiss()
