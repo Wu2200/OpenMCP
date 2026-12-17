@@ -494,7 +494,108 @@ enum ContextPruner {
         }
     }
 
-    static func compactionTranscript(for messages: [ChatMessage], inputBudgetTokens: Int) -> String {
+    struct CompactionPlan {
+        let existingCheckpoint: CompactionCheckpoint?
+        let newlyCompactedMessages: [ChatMessage]
+        let compactedThroughMessageId: String
+        let totalCompactedMessageCount: Int
+        let keptTailCount: Int
+    }
+
+    static func effectiveMessages(
+        from messages: [ChatMessage],
+        checkpoint: CompactionCheckpoint?
+    ) -> [ChatMessage] {
+        guard let checkpoint,
+              let cpIdx = messages.firstIndex(where: { $0.id == checkpoint.compactedThroughMessageId }) else {
+            return messages
+        }
+        let summaryUser = ChatMessage(
+            id: "compact_ctx_user_\(checkpoint.id)",
+            role: .user,
+            content: "【历史上下文压缩摘要（涵盖前 \(checkpoint.compactedMessageCount) 条原始消息）】请基于以下结构化交接摘要继续后续对话。"
+        )
+        let summaryAssistant = ChatMessage(
+            id: "compact_ctx_asst_\(checkpoint.id)",
+            role: .assistant,
+            content: checkpoint.summaryContent
+        )
+        let tailStart = cpIdx + 1
+        let tail = tailStart < messages.count ? Array(messages[tailStart...]) : []
+        return [summaryUser, summaryAssistant] + tail
+    }
+
+    static func makeCompactionPlan(
+        messages: [ChatMessage],
+        checkpoint: CompactionCheckpoint?,
+        inputBudgetTokens: Int
+    ) -> CompactionPlan? {
+        guard !messages.isEmpty else { return nil }
+        let activeCheckpoint: CompactionCheckpoint?
+        let activeStartIndex: Int
+        if let cp = checkpoint,
+           let cpIdx = messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
+            activeCheckpoint = cp
+            activeStartIndex = cpIdx + 1
+        } else {
+            activeCheckpoint = nil
+            activeStartIndex = 0
+        }
+
+        guard activeStartIndex < messages.count else { return nil }
+        let deltaSlice = Array(messages[activeStartIndex...])
+        let deltaTurns = turnRanges(in: deltaSlice)
+        guard !deltaTurns.isEmpty else { return nil }
+
+        let tailBudget = min(20_000, max(3_000, inputBudgetTokens / 5))
+        let maxSingleTailBudget = max(4_000, inputBudgetTokens / 2)
+        var splitOffsetInDelta = deltaSlice.count
+
+        if deltaTurns.count >= 2 {
+            var keptTokens = 0
+            var keptTurnCount = 0
+            for turnIdx in stride(from: deltaTurns.count - 1, through: 1, by: -1) {
+                let range = deltaTurns[turnIdx]
+                let sliceTokens = estimatedMessageTokens(Array(deltaSlice[range]))
+                if keptTurnCount == 0 {
+                    if sliceTokens <= maxSingleTailBudget {
+                        keptTokens += sliceTokens
+                        keptTurnCount += 1
+                        splitOffsetInDelta = range.lowerBound
+                    } else {
+                        break
+                    }
+                } else if keptTurnCount < 3 && (keptTokens + sliceTokens) <= tailBudget {
+                    keptTokens += sliceTokens
+                    keptTurnCount += 1
+                    splitOffsetInDelta = range.lowerBound
+                } else {
+                    break
+                }
+            }
+        } else if activeCheckpoint == nil {
+            // Single turn conversation without prior checkpoint: nothing safe to compact yet
+            return nil
+        }
+
+        guard splitOffsetInDelta > 0 else { return nil }
+        let newlyCompacted = Array(deltaSlice[0..<splitOffsetInDelta])
+        let compactedEndGlobalIndex = activeStartIndex + splitOffsetInDelta - 1
+        guard compactedEndGlobalIndex >= 0, compactedEndGlobalIndex < messages.count else { return nil }
+
+        return CompactionPlan(
+            existingCheckpoint: activeCheckpoint,
+            newlyCompactedMessages: newlyCompacted,
+            compactedThroughMessageId: messages[compactedEndGlobalIndex].id,
+            totalCompactedMessageCount: compactedEndGlobalIndex + 1,
+            keptTailCount: messages.count - (compactedEndGlobalIndex + 1)
+        )
+    }
+
+    static func compactionTranscriptChunks(
+        for messages: [ChatMessage],
+        inputBudgetTokens: Int
+    ) -> [String] {
         var toolNameByCallId: [String: String] = [:]
         for msg in messages {
             for call in msg.toolCalls ?? [] {
@@ -502,11 +603,14 @@ enum ContextPruner {
             }
         }
 
-        let perToolCharLimit = max(1_200, min(6_000, inputBudgetTokens / 4))
+        let safeChunkTokens = max(2_000, inputBudgetTokens - 2_400)
+        let perMessageMaxTokens = max(1_000, safeChunkTokens / 2)
+        let perToolCharLimit = max(1_200, min(6_000, safeChunkTokens / 3))
         var blocks: [String] = []
         blocks.reserveCapacity(messages.count)
 
         for msg in messages {
+            var blockText = ""
             switch msg.role {
             case .user:
                 var body = serializedText(for: msg).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -518,7 +622,7 @@ enum ContextPruner {
                     body = body.isEmpty ? imageLine : "\(body)\n\(imageLine)"
                 }
                 if !body.isEmpty {
-                    blocks.append("[用户]\n\(body)")
+                    blockText = "[用户]\n\(body)"
                 }
 
             case .assistant:
@@ -536,7 +640,7 @@ enum ContextPruner {
                     parts.append(callLines.joined(separator: "\n"))
                 }
                 if !parts.isEmpty {
-                    blocks.append("[助手]\n\(parts.joined(separator: "\n"))")
+                    blockText = "[助手]\n\(parts.joined(separator: "\n"))"
                 }
 
             case .tool:
@@ -551,17 +655,43 @@ enum ContextPruner {
                 } else {
                     condensed = raw
                 }
-                blocks.append("[工具结果: \(toolLabel)]\n\(condensed)")
+                blockText = "[工具结果: \(toolLabel)]\n\(condensed)"
 
             case .system:
                 let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    blocks.append("[系统]\n\(trimmed)")
+                    blockText = "[系统]\n\(trimmed)"
                 }
             }
+
+            guard !blockText.isEmpty else { continue }
+            if estimatedTokenCount(blockText) > perMessageMaxTokens {
+                let approxCharBudget = max(400, perMessageMaxTokens * 2)
+                blockText = boundedText(blockText, retainedCharacters: approxCharBudget, notice: "[该单条内容过长，摘要时已保留首尾片段]")
+            }
+            blocks.append(blockText)
         }
 
-        return blocks.joined(separator: "\n\n")
+        guard !blocks.isEmpty else { return [] }
+        var chunks: [String] = []
+        var currentBlocks: [String] = []
+        var currentTokens = 0
+
+        for block in blocks {
+            let blockTokens = estimatedTokenCount(block) + 4
+            if !currentBlocks.isEmpty && (currentTokens + blockTokens) > safeChunkTokens {
+                chunks.append(currentBlocks.joined(separator: "\n\n"))
+                currentBlocks = [block]
+                currentTokens = blockTokens
+            } else {
+                currentBlocks.append(block)
+                currentTokens += blockTokens
+            }
+        }
+        if !currentBlocks.isEmpty {
+            chunks.append(currentBlocks.joined(separator: "\n\n"))
+        }
+        return chunks
     }
 
     private static func bestFittingText(
