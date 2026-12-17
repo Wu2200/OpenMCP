@@ -1311,7 +1311,7 @@ class AgentCoordinator: ObservableObject {
                                 var nextOffset = 0
 
                                 func enqueueNext() {
-                                    guard nextOffset < remoteIndices.count, !isCancelledByUser, !Task.isCancelled else { return }
+                                    guard nextOffset < remoteIndices.count, !Task.isCancelled else { return }
                                     let idx = remoteIndices[nextOffset]
                                     nextOffset += 1
                                     let call = snapshotCalls[idx]
