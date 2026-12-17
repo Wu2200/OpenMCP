@@ -2164,9 +2164,14 @@ class OpenAIService {
                         ])
                     }
                 }
-                let resultPayload: Any = toolContentBlocks.count == 1 && toolContentBlocks[0]["type"] as? String == "text"
-                    ? (toolContentBlocks[0]["text"] as? String ?? combinedText)
-                    : (toolContentBlocks.isEmpty ? combinedText : toolContentBlocks)
+                let resultPayload: Any
+                if toolContentBlocks.count == 1 && toolContentBlocks[0]["type"] as? String == "text" {
+                    resultPayload = toolContentBlocks[0]["text"] as? String ?? combinedText
+                } else if toolContentBlocks.isEmpty {
+                    resultPayload = combinedText
+                } else {
+                    resultPayload = toolContentBlocks
+                }
                 appendAnthropicMessage(role: "user", blocks: [[
                     "type": "tool_result",
                     "tool_use_id": msg.toolCallId ?? "",
