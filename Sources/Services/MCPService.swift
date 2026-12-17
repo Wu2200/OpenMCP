@@ -9,69 +9,95 @@ actor MCPService {
         var sessionId: String?
         var url: URL
         var token: String
+        var customHeaders: [MCPHeaderItem]
     }
 
-    private let supportedProtocolVersion = "2024-11-05"
+    nonisolated static let supportedProtocolVersions: [String] = [
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05"
+    ]
+
+    nonisolated static func isSupportedProtocolVersion(_ version: String) -> Bool {
+        supportedProtocolVersions.contains(version.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     private var sessions: [String: Session] = [:]
 
     private func session(for server: MCPServer, url: URL) async throws -> Session {
         let token = server.token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let existing = sessions[server.id], existing.url == url, existing.token == token {
+        if let existing = sessions[server.id],
+           existing.url == url,
+           existing.token == token,
+           existing.customHeaders == server.customHeaders {
             return existing
         }
         sessions.removeValue(forKey: server.id)
 
-        let requestId = UUID().uuidString
-        let initBody: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": requestId,
-            "method": "initialize",
-            "params": [
-                "protocolVersion": supportedProtocolVersion,
-                "capabilities": [String: Any](),
-                "clientInfo": [
-                    "name": "OpenMCP-iOS",
-                    "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.2"
+        let candidateVersions = ["2025-03-26", "2024-11-05"]
+        var lastInitError: Error? = nil
+
+        for candidateVersion in candidateVersions {
+            do {
+                let requestId = UUID().uuidString
+                let initBody: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": requestId,
+                    "method": "initialize",
+                    "params": [
+                        "protocolVersion": candidateVersion,
+                        "capabilities": [String: Any](),
+                        "clientInfo": [
+                            "name": "OpenMCP-iOS",
+                            "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
+                        ]
+                    ]
                 ]
-            ]
-        ]
-        let initRequest = try makeRequest(server: server, url: url, body: initBody, session: nil, timeout: 15)
-        let (initData, initResponse) = try await send(initRequest)
-        let parsedInit = try parseResponse(data: initData, expectedID: requestId).response
-        guard let initObject = parsedInit as? [String: Any] else {
-            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化响应格式无效"])
-        }
-        if let error = initObject["error"] as? [String: Any], let message = error["message"] as? String {
-            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
-        }
-        guard let result = initObject["result"] as? [String: Any] else {
-            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化响应缺少 result"])
+                let initRequest = try makeRequest(server: server, url: url, body: initBody, session: nil, timeout: 15)
+                let (initData, initResponse) = try await send(initRequest)
+                let parsedInit = try parseResponse(data: initData, expectedID: requestId).response
+                guard let initObject = parsedInit as? [String: Any] else {
+                    throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化响应格式无效"])
+                }
+                if let error = initObject["error"] as? [String: Any], let message = error["message"] as? String {
+                    throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+                }
+                guard let result = initObject["result"] as? [String: Any] else {
+                    throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化响应缺少 result"])
+                }
+
+                let serverVersion = (result["protocolVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard Self.isSupportedProtocolVersion(serverVersion) else {
+                    let displayVersion = serverVersion.isEmpty ? "缺失" : serverVersion
+                    throw NSError(
+                        domain: "MCPService",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "MCP 协议版本不兼容，客户端支持 \(Self.supportedProtocolVersions.joined(separator: " / "))，服务端返回 \(displayVersion)"]
+                    )
+                }
+
+                let newSession = Session(
+                    protocolVersion: serverVersion,
+                    sessionId: initResponse.value(forHTTPHeaderField: "Mcp-Session-Id"),
+                    url: url,
+                    token: token,
+                    customHeaders: server.customHeaders
+                )
+                let notification: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized"
+                ]
+                let notificationRequest = try makeRequest(server: server, url: url, body: notification, session: newSession, timeout: 10)
+                _ = try await send(notificationRequest, serverId: server.id)
+                sessions[server.id] = newSession
+                return newSession
+            } catch {
+                lastInitError = error
+            }
         }
 
-        guard let negotiatedVersion = result["protocolVersion"] as? String,
-              negotiatedVersion == supportedProtocolVersion else {
-            let serverVersion = result["protocolVersion"] as? String ?? "缺失"
-            throw NSError(
-                domain: "MCPService",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "MCP 协议版本不兼容，客户端支持 \(supportedProtocolVersion)，服务端返回 \(serverVersion)"]
-            )
-        }
-
-        let newSession = Session(
-            protocolVersion: negotiatedVersion,
-            sessionId: initResponse.value(forHTTPHeaderField: "Mcp-Session-Id"),
-            url: url,
-            token: token
-        )
-        let notification: [String: Any] = [
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        ]
-        let notificationRequest = try makeRequest(server: server, url: url, body: notification, session: newSession, timeout: 10)
-        _ = try await send(notificationRequest, serverId: server.id)
-        sessions[server.id] = newSession
-        return newSession
+        throw lastInitError ?? NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化握手失败"])
     }
 
     private func makeRequest(
@@ -86,6 +112,16 @@ actor MCPService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("OpenMCP-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        for header in server.customHeaders {
+            let key = header.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = header.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            let lower = key.lowercased()
+            if lower == "content-type" || lower == "mcp-protocol-version" || lower == "mcp-session-id" {
+                continue
+            }
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         let token = server.token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
             request.setValue(token.hasPrefix("Bearer ") ? token : "Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -592,7 +628,8 @@ final class MCPToolSyncManager {
             guard let latest = DataStorage.shared.servers.first(where: { $0.id == id }),
                   latest.url == initial.url,
                   latest.token == initial.token,
-                  latest.name == initial.name else {
+                  latest.name == initial.name,
+                  latest.customHeaders == initial.customHeaders else {
                 return false
             }
 
