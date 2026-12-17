@@ -1250,6 +1250,22 @@ struct SettingsView: View {
                     .foregroundColor(theme.mutedText)
             }
 
+            Divider()
+                .overlay(theme.border)
+
+            Toggle(isOn: $storage.settings.autoCompactionEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动上下文压缩")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(theme.primaryText)
+                    Text("上下文达到单次输入预算 85% 时自动将早期历史压缩为结构化摘要（保留原文不删档，仅精简发送给模型的上下文）")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.mutedText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(theme.accent)
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("系统提示词 (System Prompt)")
