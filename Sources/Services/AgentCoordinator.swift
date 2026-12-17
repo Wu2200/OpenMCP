@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import UIKit
 
 @MainActor
 final class StreamingTurnState: ObservableObject {
@@ -246,6 +247,7 @@ class AgentCoordinator: ObservableObject {
     private var currentRunGeneratedMessageIds: Set<String> = []
     private var isCancelledByUser: Bool = false
     private var lastContextStreamUpdateTime: CFAbsoluteTime = 0
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private static var activeCoordinators: [String: AgentCoordinator] = [:]
 
     static let compactedUserMessageIdPrefix = "compact_user_"
@@ -282,6 +284,59 @@ class AgentCoordinator: ObservableObject {
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
+    nonisolated static func canonicalToolSignature(name: String, argumentsJSON: String) -> String {
+        let trimmedArgs = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedArgs.isEmpty,
+              let data = trimmedArgs.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              JSONSerialization.isValidJSONObject(obj),
+              let canonicalData = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let canonicalString = String(data: canonicalData, encoding: .utf8) else {
+            return "\(name)::\(trimmedArgs)"
+        }
+        return "\(name)::\(canonicalString)"
+    }
+
+    nonisolated static func spilloverThresholdCharacters(forInputBudgetTokens inputBudgetTokens: Int) -> Int {
+        min(40_000, max(12_000, inputBudgetTokens / 5))
+    }
+
+    nonisolated static func formatSpilloverToolMessage(
+        savedPath: String,
+        rawOutput: String,
+        lineCount: Int
+    ) -> String {
+        let head = String(rawOutput.prefix(6_000))
+        let tail = String(rawOutput.suffix(2_000))
+        return """
+        [工具返回内容较长（共 \(rawOutput.count) 字符 / \(lineCount) 行），完整原文已自动保存至工作区文件 \(savedPath)。如需查找中间细节，请使用 \(LocalWorkspaceTools.searchFilesName) 或 \(LocalWorkspaceTools.readFileName)(path="\(savedPath)", start_line=..., end_line=...) 分段读取。]
+
+        --- 头部预览（前 6,000 字）---
+        \(head)
+
+        ...（中间内容已保存至 \(savedPath)）...
+
+        --- 尾部预览（后 2,000 字）---
+        \(tail)
+        """
+    }
+
+    private func beginBackgroundTaskIfNeeded(named name: String = "OpenMCPGeneration") {
+        guard backgroundTaskId == .invalid else { return }
+        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundTaskIfNeeded()
+            }
+        }
+    }
+
+    private func endBackgroundTaskIfNeeded() {
+        guard backgroundTaskId != .invalid else { return }
+        let id = backgroundTaskId
+        backgroundTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
     private func publishActivity(_ label: String?) {
         guard let conversationId = activeConversationId else { return }
         GenerationActivityTracker.shared.set(label, for: conversationId)
@@ -303,6 +358,7 @@ class AgentCoordinator: ObservableObject {
         generationTask = nil
         if !isGenerating && !isCompacting {
             releaseAfterGeneration(conversationId)
+            endBackgroundTaskIfNeeded()
         }
     }
 
@@ -314,6 +370,7 @@ class AgentCoordinator: ObservableObject {
         compactionProgressText = nil
         if !isGenerating {
             releaseAfterGeneration(conversationId)
+            endBackgroundTaskIfNeeded()
         }
     }
 
@@ -387,6 +444,9 @@ class AgentCoordinator: ObservableObject {
         isCompacting = false
         compactionProgressText = nil
         compactionError = nil
+        if !isGenerating {
+            endBackgroundTaskIfNeeded()
+        }
     }
 
     @discardableResult
@@ -396,6 +456,7 @@ class AgentCoordinator: ObservableObject {
         servers: [MCPServer],
         isAutomatic: Bool
     ) async -> Bool {
+        beginBackgroundTaskIfNeeded(named: "OpenMCPCompaction")
         guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
               Self.canCompactConversation(conversation.messages, checkpoint: conversation.compactionCheckpoint) else {
             return false
@@ -690,6 +751,9 @@ class AgentCoordinator: ObservableObject {
         activeConversationId = nil
         activeTurnId = nil
         activeTurnPrompt = nil
+        if !isCompacting {
+            endBackgroundTaskIfNeeded()
+        }
     }
 
     func sendMessage(
@@ -797,6 +861,12 @@ class AgentCoordinator: ObservableObject {
         servers: [MCPServer],
         turnStartDate: Date
     ) async {
+        beginBackgroundTaskIfNeeded(named: "OpenMCPGeneration")
+        defer {
+            if !isCompacting {
+                endBackgroundTaskIfNeeded()
+            }
+        }
         guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
         let effectiveSettings = settings.resolvedSettings(for: conversation)
 
@@ -887,22 +957,40 @@ class AgentCoordinator: ObservableObject {
 
         var requestMessages = conversation.effectiveModelMessages
         var stepIndex = 0
+        let maxSteps = max(10, min(100, effectiveSettings.maxAgentSteps))
+        var lastStepBatchSignature: String? = nil
+        var consecutiveRepeatCount = 0
+        var shouldForceFinalizeNextStep = false
+        let spilloverThreshold = Self.spilloverThresholdCharacters(forInputBudgetTokens: inputBudget)
 
         while true {
             if isCancelledByUser || Task.isCancelled {
                 return
             }
+            let isForceWrapUpStep = shouldForceFinalizeNextStep || (stepIndex >= maxSteps)
             stepIndex += 1
             let contextMessages = requestMessages
-            let requestTools = OpenAIService.shared.buildRequestTools(
-                selectedMCPTools: selectedMCPTools,
-                includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
-                includeLocalWorkspaceTools: true
-            )
+            let requestTools: [[String: Any]]? = isForceWrapUpStep
+                ? nil
+                : OpenAIService.shared.buildRequestTools(
+                    selectedMCPTools: selectedMCPTools,
+                    includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
+                    includeLocalWorkspaceTools: true
+                )
+            let wrapUpNotice: String? = {
+                if shouldForceFinalizeNextStep {
+                    return "重要提醒：已触发连续重复调用熔断，请立即停止继续调用工具，直接基于目前已获取的信息给出完整中文结论或说明卡点。"
+                }
+                if isForceWrapUpStep {
+                    return "重要提醒：已达到单轮最大工具执行步数（\(maxSteps) 步），请立即停用工具，直接基于目前已掌握的资料整理并输出完整中文总结与后续建议。"
+                }
+                return nil
+            }()
             let combinedExtraNotice = Self.combineExtraSystemNotices(
                 mcpCatalogNotice,
                 LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
-                TaskPlanTools.systemNotice
+                TaskPlanTools.systemNotice,
+                wrapUpNotice
             )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
@@ -950,6 +1038,13 @@ class AgentCoordinator: ObservableObject {
                             self.statusText = "深度思考中"
                         }
                         self.streamingState.pushPartialReasoning(partialReasoning)
+                    },
+                    onStatusUpdate: { [weak self] liveStatus in
+                        guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
+                        let trimmedStatus = liveStatus.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedStatus.isEmpty {
+                            self.statusText = trimmedStatus
+                        }
                     },
                     onContextTokenEvent: { [weak self] event in
                         guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
@@ -1061,168 +1156,271 @@ class AgentCoordinator: ObservableObject {
                         DataStorage.shared.updateConversation(conversation, persistImmediately: false)
                     }
 
-                    for i in executingCalls.indices {
-                        if isCancelledByUser || Task.isCancelled {
-                            return
-                        }
-                        let call = executingCalls[i]
-                        statusText = "调用工具: \(Self.readableToolName(call.name))"
+                    let currentBatchSignature = calls.map {
+                        Self.canonicalToolSignature(name: $0.name, argumentsJSON: $0.arguments)
+                    }.joined(separator: "|")
+                    if currentBatchSignature == lastStepBatchSignature {
+                        consecutiveRepeatCount += 1
+                    } else {
+                        lastStepBatchSignature = currentBatchSignature
+                        consecutiveRepeatCount = 1
+                    }
 
-                        var toolOutput = ""
-                        if TaskPlanTools.isTaskPlanTool(call.name) {
-                            let callStart = CFAbsoluteTimeGetCurrent()
-                            let execResult = TaskPlanTools.execute(argumentsJSON: call.arguments)
-                            let duration = CFAbsoluteTimeGetCurrent() - callStart
-                            let callElapsed = String(format: "%.2fs", duration)
-                            toolOutput = execResult.output
-                            executingCalls[i].result = toolOutput
-                            executingCalls[i].error = execResult.error
-                            executingCalls[i].durationSeconds = duration
+                    if consecutiveRepeatCount >= 3 && !executingCalls.isEmpty {
+                        shouldForceFinalizeNextStep = true
+                        let loopError = "检测到连续 3 次重复调用完全相同的工具与参数，已触发防死循环熔断。"
+                        let modelCircuitMsg = "Error: \(loopError) 请立即停止调用工具，直接基于此前已取得的结果向用户作答或说明问题。"
+                        for i in executingCalls.indices {
+                            let call = executingCalls[i]
+                            executingCalls[i].isExecuting = false
+                            executingCalls[i].error = loopError
+                            executingCalls[i].result = modelCircuitMsg
+                            executingCalls[i].durationSeconds = 0
                             AppLogManager.shared.logToolCall(
                                 conversationId: conversationId,
                                 conversationTitle: conversation.title,
                                 turnId: turnId,
                                 turnPrompt: turnPrompt,
                                 stepIndex: stepIndex,
-                                toolName: TaskPlanTools.readableName(call.name),
-                                serverName: "任务规划",
-                                elapsed: callElapsed,
-                                isSuccess: execResult.error == nil,
-                                summary: execResult.error == nil
-                                    ? "服务: 任务规划 · \(toolOutput)"
-                                    : "服务: 任务规划 · 失败: \(execResult.error ?? "")",
-                                arguments: call.arguments,
-                                outputPreview: String(toolOutput.prefix(600))
-                            )
-                        } else if LocalWorkspaceTools.isWorkspaceTool(call.name) {
-                            let callStart = CFAbsoluteTimeGetCurrent()
-                            let execResult = LocalWorkspaceTools.execute(
-                                name: call.name,
-                                argumentsJSON: call.arguments,
-                                conversationId: conversationId
-                            )
-                            let duration = CFAbsoluteTimeGetCurrent() - callStart
-                            let callElapsed = String(format: "%.2fs", duration)
-                            toolOutput = execResult.output
-                            executingCalls[i].result = toolOutput
-                            executingCalls[i].error = execResult.error
-                            executingCalls[i].durationSeconds = duration
-                            AppLogManager.shared.logToolCall(
-                                conversationId: conversationId,
-                                conversationTitle: conversation.title,
-                                turnId: turnId,
-                                turnPrompt: turnPrompt,
-                                stepIndex: stepIndex,
-                                toolName: LocalWorkspaceTools.readableName(call.name),
-                                serverName: "本地工作区",
-                                elapsed: callElapsed,
-                                isSuccess: execResult.error == nil,
-                                summary: execResult.error == nil
-                                    ? "服务: 本地工作区 · 耗时: \(callElapsed) · 返回: \(toolOutput.count) 字"
-                                    : "服务: 本地工作区 · 失败: \(execResult.error ?? "")",
-                                arguments: call.arguments,
-                                outputPreview: String(toolOutput.prefix(600))
-                            )
-                        } else if let mapping = toolServerMap[call.name] {
-                            let currentSelectedNames = Set(selectedMCPTools.compactMap {
-                                ($0["function"] as? [String: Any])?["name"] as? String
-                            })
-                            if !currentSelectedNames.contains(call.name),
-                               let preparedTool = availableMCPTools.first(where: { $0.name == call.name }) {
-                                exposedToolNames.insert(preparedTool.name)
-                                selectedMCPTools.append(preparedTool.definition)
-                                if selectedMCPTools.count > MCPToolDiscovery.maxSelectedTools {
-                                    selectedMCPTools = Array(selectedMCPTools.suffix(MCPToolDiscovery.maxSelectedTools))
-                                }
-                            }
-                            let callStart = CFAbsoluteTimeGetCurrent()
-                            do {
-                                toolOutput = try await MCPService.shared.callTool(
-                                    server: mapping.server,
-                                    rawName: mapping.originalToolName,
-                                    argumentsJSON: call.arguments
-                                )
-                                let duration = CFAbsoluteTimeGetCurrent() - callStart
-                                executingCalls[i].result = toolOutput
-                                executingCalls[i].durationSeconds = duration
-                                let callElapsed = String(format: "%.2fs", duration)
-                                AppLogManager.shared.logToolCall(
-                                    conversationId: conversationId,
-                                    conversationTitle: conversation.title,
-                                    turnId: turnId,
-                                    turnPrompt: turnPrompt,
-                                    stepIndex: stepIndex,
-                                    toolName: mapping.originalToolName,
-                                    serverName: mapping.server.name,
-                                    elapsed: callElapsed,
-                                    isSuccess: true,
-                                    summary: "服务: \(mapping.server.name) · 耗时: \(callElapsed) · 返回: \(toolOutput.count) 字",
-                                    arguments: call.arguments,
-                                    outputPreview: String(toolOutput.prefix(600))
-                                )
-                            } catch {
-                                if isCancelledByUser || Task.isCancelled || error is CancellationError {
-                                    return
-                                }
-                                let duration = CFAbsoluteTimeGetCurrent() - callStart
-                                let callElapsed = String(format: "%.2fs", duration)
-                                let errStr = "Error: \(error.localizedDescription)"
-                                toolOutput = errStr
-                                executingCalls[i].error = error.localizedDescription
-                                executingCalls[i].result = errStr
-                                executingCalls[i].durationSeconds = duration
-                                AppLogManager.shared.logToolCall(
-                                    conversationId: conversationId,
-                                    conversationTitle: conversation.title,
-                                    turnId: turnId,
-                                    turnPrompt: turnPrompt,
-                                    stepIndex: stepIndex,
-                                    toolName: mapping.originalToolName,
-                                    serverName: mapping.server.name,
-                                    elapsed: callElapsed,
-                                    isSuccess: false,
-                                    summary: "服务: \(mapping.server.name) · 失败: \(error.localizedDescription)",
-                                    arguments: call.arguments,
-                                    outputPreview: error.localizedDescription
-                                )
-                            }
-                        } else {
-                            toolOutput = "Error: 未找到对应的 MCP 工具映射 (\(call.name))"
-                            executingCalls[i].error = "未找到工具"
-                            executingCalls[i].result = toolOutput
-                            AppLogManager.shared.logToolCall(
-                                conversationId: conversationId,
-                                conversationTitle: conversation.title,
-                                turnId: turnId,
-                                turnPrompt: turnPrompt,
-                                stepIndex: stepIndex,
-                                toolName: call.name,
-                                serverName: "未知服务",
+                                toolName: Self.readableToolName(call.name),
+                                serverName: "熔断保护",
                                 elapsed: "0.00s",
                                 isSuccess: false,
-                                summary: "未找到对应的 MCP 工具映射",
+                                summary: loopError,
                                 arguments: call.arguments,
-                                outputPreview: toolOutput
+                                outputPreview: modelCircuitMsg
                             )
+                            let toolMsg = ChatMessage(
+                                role: .tool,
+                                content: modelCircuitMsg,
+                                toolCallId: call.id
+                            )
+                            currentRunGeneratedMessageIds.insert(toolMsg.id)
+                            conversation.messages.append(toolMsg)
+                            requestResultsByCallId[call.id] = toolMsg
+                        }
+                        conversation.messages[msgIndex].toolCalls = executingCalls
+                        DataStorage.shared.updateConversation(conversation, persistImmediately: false)
+                    } else if !executingCalls.isEmpty {
+                        struct ToolOutcome {
+                            let output: String
+                            let error: String?
+                            let duration: TimeInterval
+                            let serverName: String
+                            let displayToolName: String
+                            let isRemoteMCP: Bool
+                        }
+
+                        var outcomes: [Int: ToolOutcome] = [:]
+                        var localIndices: [Int] = []
+                        var remoteIndices: [Int] = []
+
+                        for i in executingCalls.indices {
+                            let call = executingCalls[i]
+                            if TaskPlanTools.isTaskPlanTool(call.name) || LocalWorkspaceTools.isWorkspaceTool(call.name) {
+                                localIndices.append(i)
+                            } else if toolServerMap[call.name] != nil {
+                                if !Set(selectedMCPTools.compactMap {
+                                    ($0["function"] as? [String: Any])?["name"] as? String
+                                }).contains(call.name),
+                                   let preparedTool = availableMCPTools.first(where: { $0.name == call.name }) {
+                                    exposedToolNames.insert(preparedTool.name)
+                                    selectedMCPTools.append(preparedTool.definition)
+                                    if selectedMCPTools.count > MCPToolDiscovery.maxSelectedTools {
+                                        selectedMCPTools = Array(selectedMCPTools.suffix(MCPToolDiscovery.maxSelectedTools))
+                                    }
+                                }
+                                remoteIndices.append(i)
+                            } else {
+                                let errMsg = "未找到工具"
+                                let output = "Error: 未找到对应的 MCP 工具映射 (\(call.name))"
+                                outcomes[i] = ToolOutcome(
+                                    output: output,
+                                    error: errMsg,
+                                    duration: 0,
+                                    serverName: "未知服务",
+                                    displayToolName: call.name,
+                                    isRemoteMCP: false
+                                )
+                            }
+                        }
+
+                        if remoteIndices.count > 1 {
+                            statusText = "并行调用 \(remoteIndices.count) 个工具中"
+                        } else if let firstIdx = executingCalls.indices.first {
+                            statusText = "调用工具: \(Self.readableToolName(executingCalls[firstIdx].name))"
+                        }
+
+                        // 本地任务规划与工作区文件读写保持串行，防止并发写同一文件产生竞态
+                        for i in localIndices {
+                            if isCancelledByUser || Task.isCancelled {
+                                return
+                            }
+                            let call = executingCalls[i]
+                            statusText = "调用工具: \(Self.readableToolName(call.name))"
+                            let callStart = CFAbsoluteTimeGetCurrent()
+                            if TaskPlanTools.isTaskPlanTool(call.name) {
+                                let execResult = TaskPlanTools.execute(argumentsJSON: call.arguments)
+                                outcomes[i] = ToolOutcome(
+                                    output: execResult.output,
+                                    error: execResult.error,
+                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                    serverName: "任务规划",
+                                    displayToolName: TaskPlanTools.readableName(call.name),
+                                    isRemoteMCP: false
+                                )
+                            } else {
+                                let execResult = LocalWorkspaceTools.execute(
+                                    name: call.name,
+                                    argumentsJSON: call.arguments,
+                                    conversationId: conversationId
+                                )
+                                outcomes[i] = ToolOutcome(
+                                    output: execResult.output,
+                                    error: execResult.error,
+                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                    serverName: "本地工作区",
+                                    displayToolName: LocalWorkspaceTools.readableName(call.name),
+                                    isRemoteMCP: false
+                                )
+                            }
+                        }
+
+                        // 远程 MCP 工具并发执行（最大 8 并发），按原顺序写回结果
+                        if !remoteIndices.isEmpty {
+                            let snapshotCalls = executingCalls
+                            let maxConcurrency = 8
+                            await withTaskGroup(of: (Int, ToolOutcome).self) { group in
+                                var nextOffset = 0
+
+                                func enqueueNext() {
+                                    guard nextOffset < remoteIndices.count, !isCancelledByUser, !Task.isCancelled else { return }
+                                    let idx = remoteIndices[nextOffset]
+                                    nextOffset += 1
+                                    let call = snapshotCalls[idx]
+                                    guard let mapping = toolServerMap[call.name] else { return }
+                                    let server = mapping.server
+                                    let rawToolName = mapping.originalToolName
+                                    let args = call.arguments
+                                    group.addTask {
+                                        let callStart = CFAbsoluteTimeGetCurrent()
+                                        do {
+                                            let output = try await MCPService.shared.callTool(
+                                                server: server,
+                                                rawName: rawToolName,
+                                                argumentsJSON: args
+                                            )
+                                            return (
+                                                idx,
+                                                ToolOutcome(
+                                                    output: output,
+                                                    error: nil,
+                                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                    serverName: server.name,
+                                                    displayToolName: rawToolName,
+                                                    isRemoteMCP: true
+                                                )
+                                            )
+                                        } catch {
+                                            return (
+                                                idx,
+                                                ToolOutcome(
+                                                    output: "Error: \(error.localizedDescription)",
+                                                    error: error.localizedDescription,
+                                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                    serverName: server.name,
+                                                    displayToolName: rawToolName,
+                                                    isRemoteMCP: true
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+
+                                for _ in 0..<min(maxConcurrency, remoteIndices.count) {
+                                    enqueueNext()
+                                }
+
+                                for await (idx, outcome) in group {
+                                    outcomes[idx] = outcome
+                                    enqueueNext()
+                                }
+                            }
                         }
 
                         if isCancelledByUser || Task.isCancelled {
                             return
                         }
 
-                        executingCalls[i].isExecuting = false
-                        conversation.messages[msgIndex].toolCalls = executingCalls
+                        for i in executingCalls.indices {
+                            let call = executingCalls[i]
+                            guard let outcome = outcomes[i] else { continue }
+                            let callElapsed = String(format: "%.2fs", outcome.duration)
+                            var modelToolOutput = outcome.output
 
-                        let toolMsg = ChatMessage(
-                            role: .tool,
-                            content: toolOutput,
-                            toolCallId: call.id
-                        )
-                        currentRunGeneratedMessageIds.insert(toolMsg.id)
-                        conversation.messages.append(toolMsg)
-                        requestResultsByCallId[call.id] = toolMsg
-                        DataStorage.shared.updateConversation(conversation, persistImmediately: false)
-                        let nextToolsPreview = OpenAIService.shared.buildRequestTools(
+                            // 超大远程 MCP 输出自动溢写至当前对话工作区文件，避免撑爆上下文
+                            if outcome.isRemoteMCP,
+                               outcome.error == nil,
+                               outcome.output.count > spilloverThreshold {
+                                let trimmedOut = outcome.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let ext = (trimmedOut.hasPrefix("{") || trimmedOut.hasPrefix("[")) ? "json" : "txt"
+                                let safeToolName = String(outcome.displayToolName.map {
+                                    ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") ? $0 : "_"
+                                })
+                                let preferredName = "tool_outputs/step\(stepIndex)_\(safeToolName.isEmpty ? "tool" : safeToolName)_\(String(call.id.suffix(6))).\(ext)"
+                                if let saved = try? LocalWorkspaceManager.shared.saveImportedFile(
+                                    preferredName: preferredName,
+                                    content: outcome.output,
+                                    conversationId: conversationId
+                                ) {
+                                    modelToolOutput = Self.formatSpilloverToolMessage(
+                                        savedPath: saved.relativePath,
+                                        rawOutput: outcome.output,
+                                        lineCount: saved.lineCount
+                                    )
+                                }
+                            }
+
+                            if consecutiveRepeatCount == 2 {
+                                modelToolOutput += "\n\n[系统提醒：检测到连续 2 次重复调用相同工具与参数。若未获得新信息，请改用其他参数、其他工具或直接总结回答。]"
+                            }
+
+                            executingCalls[i].result = outcome.output
+                            executingCalls[i].error = outcome.error
+                            executingCalls[i].durationSeconds = outcome.duration
+                            executingCalls[i].isExecuting = false
+                            conversation.messages[msgIndex].toolCalls = executingCalls
+
+                            AppLogManager.shared.logToolCall(
+                                conversationId: conversationId,
+                                conversationTitle: conversation.title,
+                                turnId: turnId,
+                                turnPrompt: turnPrompt,
+                                stepIndex: stepIndex,
+                                toolName: outcome.displayToolName,
+                                serverName: outcome.serverName,
+                                elapsed: callElapsed,
+                                isSuccess: outcome.error == nil,
+                                summary: outcome.error == nil
+                                    ? "服务: \(outcome.serverName) · 耗时: \(callElapsed) · 返回: \(outcome.output.count) 字"
+                                    : "服务: \(outcome.serverName) · 失败: \(outcome.error ?? "")",
+                                arguments: call.arguments,
+                                outputPreview: String(outcome.output.prefix(600))
+                            )
+
+                            let toolMsg = ChatMessage(
+                                role: .tool,
+                                content: modelToolOutput,
+                                toolCallId: call.id
+                            )
+                            currentRunGeneratedMessageIds.insert(toolMsg.id)
+                            conversation.messages.append(toolMsg)
+                            requestResultsByCallId[call.id] = toolMsg
+                            DataStorage.shared.updateConversation(conversation, persistImmediately: false)
+                        }
+                    }
+
+                    let nextToolsPreview = OpenAIService.shared.buildRequestTools(
                             selectedMCPTools: selectedMCPTools,
                             includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
                             includeLocalWorkspaceTools: true
