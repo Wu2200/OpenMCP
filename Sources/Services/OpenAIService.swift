@@ -1,10 +1,5 @@
 import Foundation
 
-enum WebSearchStreamEvent: Equatable {
-    case searching(query: String?)
-    case completed(query: String?, sourceCount: Int)
-}
-
 class OpenAIService {
     static let shared = OpenAIService()
 
@@ -93,8 +88,7 @@ class OpenAIService {
         stepIndex: Int? = nil,
         onPartialUpdate: (@MainActor (String) -> Void)? = nil,
         onReasoningUpdate: (@MainActor (String) -> Void)? = nil,
-        onContextTokenEvent: (@MainActor (ContextTokenEvent) -> Void)? = nil,
-        onWebSearchEvent: (@MainActor (WebSearchStreamEvent) -> Void)? = nil
+        onContextTokenEvent: (@MainActor (ContextTokenEvent) -> Void)? = nil
     ) async throws -> (content: String?, reasoning: String?, toolCalls: [ToolCallItem]?) {
         let startTime = CFAbsoluteTimeGetCurrent()
         var base = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -266,22 +260,6 @@ class OpenAIService {
             throw NSError(domain: "OpenAIService", code: httpRes.statusCode, userInfo: [NSLocalizedDescriptionKey: "API 响应错误 (\(httpRes.statusCode)): \(errString.prefix(200))"])
         }
 
-        var collectedSearchURLs = Set<String>()
-        var activeWebSearchItemIds = Set<String>()
-
-        func emitWebSearchSignal(_ json: [String: Any]) async {
-            guard let signal = extractWebSearchSignal(from: json) else { return }
-            if !signal.urls.isEmpty {
-                collectedSearchURLs.formUnion(signal.urls)
-            }
-            let firstQuery = signal.queries.first
-            if signal.isInProgress || !activeWebSearchItemIds.isEmpty {
-                await onWebSearchEvent?(.searching(query: firstQuery))
-            } else {
-                await onWebSearchEvent?(.completed(query: firstQuery, sourceCount: collectedSearchURLs.count))
-            }
-        }
-
         if !contentType.contains("event-stream") && contentType.contains("application/json") {
             var rawData = Data()
             for try await byte in bytes {
@@ -290,7 +268,6 @@ class OpenAIService {
             }
             if let json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
                 let parsed = try parseNonStreamingJSON(json)
-                await emitWebSearchSignal(json)
                 if let usage = json["usage"] as? [String: Any],
                    let count = contextInputTokenCount(from: usage) {
                     let completionCount = completionTokenCount(from: usage)
@@ -483,9 +460,6 @@ class OpenAIService {
             }
 
             let eventType = json["type"] as? String ?? ""
-            if !eventType.hasPrefix("response.") {
-                await emitWebSearchSignal(json)
-            }
             var contentPiece: String? = nil
             var reasoningPiece: String? = nil
 
@@ -586,56 +560,19 @@ class OpenAIService {
                     }
                 case "response.output_item.added":
                     if let item = json["item"] as? [String: Any],
-                       let itemType = item["type"] as? String {
-                        if itemType == "function_call" || itemType == "custom_tool_call" {
-                            let idx = (json["output_index"] as? Int) ?? toolCallsByIndex.count
-                            var entry = toolCallsByIndex[idx] ?? PartialToolCall()
-                            if let callId = item["call_id"] as? String, !callId.isEmpty {
-                                entry.id = callId
-                            } else if let id = item["id"] as? String, !id.isEmpty {
-                                entry.id = id
-                            }
-                            if let name = item["name"] as? String, !name.isEmpty {
-                                entry.name = name
-                            }
-                            toolCallsByIndex[idx] = entry
-                        } else if itemType == "web_search_call" {
-                            if let itemId = item["id"] as? String, !itemId.isEmpty {
-                                activeWebSearchItemIds.insert(itemId)
-                            } else if let outIdx = json["output_index"] as? Int {
-                                activeWebSearchItemIds.insert("idx_\(outIdx)")
-                            }
-                            let queries = Self.extractQueries(from: item["action"])
-                            await onWebSearchEvent?(.searching(query: queries.first))
+                       let itemType = item["type"] as? String,
+                       (itemType == "function_call" || itemType == "custom_tool_call") {
+                        let idx = (json["output_index"] as? Int) ?? toolCallsByIndex.count
+                        var entry = toolCallsByIndex[idx] ?? PartialToolCall()
+                        if let callId = item["call_id"] as? String, !callId.isEmpty {
+                            entry.id = callId
+                        } else if let id = item["id"] as? String, !id.isEmpty {
+                            entry.id = id
                         }
-                    }
-                case "response.web_search_call.in_progress", "response.web_search_call.searching":
-                    if let itemId = json["item_id"] as? String, !itemId.isEmpty {
-                        activeWebSearchItemIds.insert(itemId)
-                    } else if let outIdx = json["output_index"] as? Int {
-                        activeWebSearchItemIds.insert("idx_\(outIdx)")
-                    }
-                    await onWebSearchEvent?(.searching(query: nil))
-                case "response.web_search_call.completed":
-                    if let itemId = json["item_id"] as? String, !itemId.isEmpty {
-                        activeWebSearchItemIds.remove(itemId)
-                    } else if let outIdx = json["output_index"] as? Int {
-                        activeWebSearchItemIds.remove("idx_\(outIdx)")
-                    }
-                    if activeWebSearchItemIds.isEmpty {
-                        await onWebSearchEvent?(.completed(query: nil, sourceCount: collectedSearchURLs.count))
-                    }
-                case "response.output_text.annotation.added":
-                    if let ann = json["annotation"] as? [String: Any] {
-                        let urlStr = ((ann["url_citation"] as? [String: Any])?["url"] as? String)
-                            ?? (ann["url"] as? String)
-                            ?? ""
-                        if !urlStr.isEmpty {
-                            collectedSearchURLs.insert(urlStr)
+                        if let name = item["name"] as? String, !name.isEmpty {
+                            entry.name = name
                         }
-                        if activeWebSearchItemIds.isEmpty {
-                            await onWebSearchEvent?(.completed(query: nil, sourceCount: collectedSearchURLs.count))
-                        }
+                        toolCallsByIndex[idx] = entry
                     }
                 case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
                     if let d = json["delta"] as? String, !d.isEmpty {
@@ -646,52 +583,30 @@ class OpenAIService {
                     }
                 case "response.output_item.done":
                     if let item = json["item"] as? [String: Any],
-                       let itemType = item["type"] as? String {
-                        if itemType == "function_call" || itemType == "custom_tool_call" {
-                            let idx = (json["output_index"] as? Int) ?? max(0, toolCallsByIndex.count - 1)
-                            var entry = toolCallsByIndex[idx] ?? PartialToolCall()
-                            if entry.id.isEmpty {
-                                entry.id = (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(idx)"
-                            }
-                            if entry.name.isEmpty, let name = item["name"] as? String {
-                                entry.name = name
-                            }
-                            if entry.arguments.isEmpty {
-                                if let args = item["arguments"] as? String, !args.isEmpty {
-                                    entry.arguments = args
-                                } else if let input = item["input"] as? String, !input.isEmpty {
-                                    entry.arguments = input
-                                }
-                            }
-                            toolCallsByIndex[idx] = entry
-                        } else if itemType == "web_search_call" {
-                            if let itemId = item["id"] as? String, !itemId.isEmpty {
-                                activeWebSearchItemIds.remove(itemId)
-                            } else if let outIdx = json["output_index"] as? Int {
-                                activeWebSearchItemIds.remove("idx_\(outIdx)")
-                            }
-                            let queries = Self.extractQueries(from: item["action"])
-                            if let sources = (item["action"] as? [String: Any])?["sources"] as? [[String: Any]] {
-                                for s in sources {
-                                    if let u = s["url"] as? String, !u.isEmpty {
-                                        collectedSearchURLs.insert(u)
-                                    }
-                                }
-                            }
-                            if activeWebSearchItemIds.isEmpty {
-                                await onWebSearchEvent?(.completed(query: queries.first, sourceCount: collectedSearchURLs.count))
-                            } else {
-                                await onWebSearchEvent?(.searching(query: queries.first))
+                       let itemType = item["type"] as? String,
+                       (itemType == "function_call" || itemType == "custom_tool_call") {
+                        let idx = (json["output_index"] as? Int) ?? max(0, toolCallsByIndex.count - 1)
+                        var entry = toolCallsByIndex[idx] ?? PartialToolCall()
+                        if entry.id.isEmpty {
+                            entry.id = (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(idx)"
+                        }
+                        if entry.name.isEmpty, let name = item["name"] as? String {
+                            entry.name = name
+                        }
+                        if entry.arguments.isEmpty {
+                            if let args = item["arguments"] as? String, !args.isEmpty {
+                                entry.arguments = args
+                            } else if let input = item["input"] as? String, !input.isEmpty {
+                                entry.arguments = input
                             }
                         }
+                        toolCallsByIndex[idx] = entry
                     }
                 case "response.failed":
                     let msg = ((json["response"] as? [String: Any])?["error"] as? [String: Any])?["message"] as? String
                         ?? "上游 Responses 流式返回失败"
                     throw NSError(domain: "OpenAIService", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
                 case "response.completed", "response.done", "response.incomplete":
-                    activeWebSearchItemIds.removeAll()
-                    await emitWebSearchSignal(json)
                     if eventType == "response.incomplete" {
                         lastFinishReason = "incomplete"
                     } else if lastFinishReason == nil {
@@ -822,7 +737,6 @@ class OpenAIService {
             if let data = joined.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let parsed = try parseNonStreamingJSON(json)
-                await emitWebSearchSignal(json)
                 if let usage = json["usage"] as? [String: Any],
                    let count = contextInputTokenCount(from: usage) {
                     await onContextTokenEvent?(
@@ -1456,206 +1370,6 @@ class OpenAIService {
             return "number"
         }
         return "string"
-    }
-
-    private static func extractQueries(from rawAction: Any?) -> [String] {
-        guard let action = rawAction as? [String: Any] else { return [] }
-        var queries: [String] = []
-        if let q = action["query"] as? String {
-            let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                queries.append(trimmed)
-            }
-        }
-        if let arr = action["queries"] as? [String] {
-            for q in arr {
-                let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty && !queries.contains(trimmed) {
-                    queries.append(trimmed)
-                }
-            }
-        }
-        return queries
-    }
-
-    private func extractWebSearchSignal(from json: [String: Any]) -> (urls: Set<String>, queries: [String], isInProgress: Bool)? {
-        var urls = Set<String>()
-        var queries: [String] = []
-        var sawSignal = false
-        var isInProgress = false
-
-        func appendQuery(_ raw: String?) {
-            guard let raw else { return }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !queries.contains(trimmed) {
-                queries.append(trimmed)
-            }
-        }
-
-        if let eventType = json["type"] as? String,
-           eventType.hasPrefix("response.web_search_call.") {
-            sawSignal = true
-            isInProgress = (eventType != "response.web_search_call.completed")
-        }
-        if let item = json["item"] as? [String: Any],
-           (item["type"] as? String) == "web_search_call" {
-            sawSignal = true
-            let st = (item["status"] as? String ?? "").lowercased()
-            if st == "in_progress" || st == "searching" {
-                isInProgress = true
-            }
-            for q in Self.extractQueries(from: item["action"]) {
-                appendQuery(q)
-            }
-            if let sources = (item["action"] as? [String: Any])?["sources"] as? [[String: Any]] {
-                for s in sources {
-                    if let u = s["url"] as? String, !u.isEmpty {
-                        urls.insert(u)
-                    }
-                }
-            }
-        }
-
-        func collectAnnotations(_ raw: Any?) {
-            guard let list = raw as? [[String: Any]], !list.isEmpty else { return }
-            for ann in list {
-                let annType = (ann["type"] as? String ?? "").lowercased()
-                if annType == "url_citation" || ann["url_citation"] != nil || ann["url"] != nil {
-                    sawSignal = true
-                    let url = ((ann["url_citation"] as? [String: Any])?["url"] as? String)
-                        ?? (ann["url"] as? String)
-                        ?? ""
-                    if !url.isEmpty {
-                        urls.insert(url)
-                    }
-                }
-            }
-        }
-
-        func collectGrounding(_ raw: Any?) {
-            guard let grounding = raw as? [String: Any] else { return }
-            if let wsQueries = grounding["webSearchQueries"] as? [String], !wsQueries.isEmpty {
-                sawSignal = true
-                for q in wsQueries {
-                    appendQuery(q)
-                }
-            } else if let wsQueries = grounding["webSearchQueries"] as? [Any], !wsQueries.isEmpty {
-                sawSignal = true
-            }
-            if let supports = grounding["groundingSupports"] as? [Any], !supports.isEmpty {
-                sawSignal = true
-            }
-            if let entryPoint = grounding["searchEntryPoint"] as? [String: Any], !entryPoint.isEmpty {
-                sawSignal = true
-            }
-            if let chunks = grounding["groundingChunks"] as? [[String: Any]], !chunks.isEmpty {
-                sawSignal = true
-                for chunk in chunks {
-                    if let web = chunk["web"] as? [String: Any],
-                       let uri = web["uri"] as? String, !uri.isEmpty {
-                        urls.insert(uri)
-                    }
-                }
-            }
-        }
-
-        func collectSearchResults(_ raw: Any?) {
-            guard let list = raw as? [Any], !list.isEmpty else { return }
-            sawSignal = true
-            for item in list {
-                if let urlStr = item as? String, !urlStr.isEmpty {
-                    urls.insert(urlStr)
-                } else if let dict = item as? [String: Any] {
-                    let urlStr = (dict["url"] as? String) ?? (dict["link"] as? String) ?? ""
-                    if !urlStr.isEmpty {
-                        urls.insert(urlStr)
-                    }
-                }
-            }
-        }
-
-        func collectContainer(_ obj: [String: Any]) {
-            collectAnnotations(obj["annotations"])
-            collectGrounding(obj["grounding_metadata"] ?? obj["groundingMetadata"])
-            collectSearchResults(obj["search_results"] ?? obj["searchResults"])
-            if let searchInfo = obj["search_info"] as? [String: Any] {
-                collectSearchResults(searchInfo["search_results"] ?? searchInfo["searchResults"])
-            }
-            if let extra = obj["extra_content"] as? [String: Any] {
-                collectGrounding(extra["grounding_metadata"] ?? extra["groundingMetadata"])
-                if let google = extra["google"] as? [String: Any] {
-                    collectGrounding(google["grounding_metadata"] ?? google["groundingMetadata"])
-                }
-            }
-        }
-
-        func collectOutputs(_ outputs: [[String: Any]]?) {
-            guard let outputs else { return }
-            for item in outputs {
-                if (item["type"] as? String) == "web_search_call" {
-                    sawSignal = true
-                    let st = (item["status"] as? String ?? "").lowercased()
-                    if st == "in_progress" || st == "searching" {
-                        isInProgress = true
-                    }
-                    for q in Self.extractQueries(from: item["action"]) {
-                        appendQuery(q)
-                    }
-                    if let sources = (item["action"] as? [String: Any])?["sources"] as? [[String: Any]] {
-                        for s in sources {
-                            if let u = s["url"] as? String, !u.isEmpty {
-                                urls.insert(u)
-                            }
-                        }
-                    }
-                }
-                if let contentArr = item["content"] as? [[String: Any]] {
-                    for part in contentArr {
-                        collectAnnotations(part["annotations"])
-                    }
-                }
-            }
-        }
-
-        if let citations = json["citations"] as? [Any], !citations.isEmpty {
-            sawSignal = true
-            for item in citations {
-                if let urlStr = item as? String, !urlStr.isEmpty {
-                    urls.insert(urlStr)
-                } else if let dict = item as? [String: Any],
-                          let urlStr = dict["url"] as? String, !urlStr.isEmpty {
-                    urls.insert(urlStr)
-                }
-            }
-        }
-
-        collectContainer(json)
-        collectOutputs(json["output"] as? [[String: Any]])
-
-        if let candidates = json["candidates"] as? [[String: Any]] {
-            for candidate in candidates {
-                collectContainer(candidate)
-            }
-        }
-
-        if let choices = json["choices"] as? [[String: Any]] {
-            for choice in choices {
-                collectContainer(choice)
-                if let delta = choice["delta"] as? [String: Any] {
-                    collectContainer(delta)
-                }
-                if let messageObj = choice["message"] as? [String: Any] {
-                    collectContainer(messageObj)
-                }
-            }
-        }
-
-        if let respObj = json["response"] as? [String: Any] {
-            collectOutputs(respObj["output"] as? [[String: Any]])
-        }
-
-        guard sawSignal else { return nil }
-        return (urls, queries, isInProgress)
     }
 
     private func applyWebSearchInjection(to payload: inout [String: Any], settings: OpenAISettings) -> String? {
