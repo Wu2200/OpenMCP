@@ -69,9 +69,6 @@ struct AssistantProcessFoldView: View, Equatable {
     var liveReasoningStartDate: Date? = nil
     var isLiveGenerating: Bool = false
     var liveStatusText: String = ""
-    var didWebSearch: Bool = false
-    var webSearchSourceCount: Int = 0
-    var webSearchQueries: [String] = []
     var hasBodyText: Bool = true
     var totalDurationSeconds: TimeInterval? = nil
     let startDate: Date
@@ -98,9 +95,6 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.liveReasoningStartDate == rhs.liveReasoningStartDate &&
         lhs.isLiveGenerating == rhs.isLiveGenerating &&
         lhs.liveStatusText == rhs.liveStatusText &&
-        lhs.didWebSearch == rhs.didWebSearch &&
-        lhs.webSearchSourceCount == rhs.webSearchSourceCount &&
-        lhs.webSearchQueries == rhs.webSearchQueries &&
         lhs.hasBodyText == rhs.hasBodyText &&
         lhs.totalDurationSeconds == rhs.totalDurationSeconds &&
         lhs.startDate == rhs.startDate &&
@@ -148,21 +142,17 @@ struct AssistantProcessFoldView: View, Equatable {
         !isLiveGenerating && hasError && !hasBodyText
     }
 
-    private var isLiveWebSearching: Bool {
-        isLiveGenerating && liveStatusText.hasPrefix("正在联网搜索")
-    }
-
     private var isWaitingNextStep: Bool {
-        isLiveGenerating && !anyExecuting && !isStreamingReasoning && !isLiveWebSearching && !hasBodyText
+        isLiveGenerating && !anyExecuting && !isStreamingReasoning && !hasBodyText
     }
 
     private var isActivePhase: Bool {
-        anyExecuting || isLiveWebSearching || isStreamingReasoning || isWaitingNextStep || (isLiveGenerating && !hasTools && !hasReasoning)
+        anyExecuting || isStreamingReasoning || isWaitingNextStep || (isLiveGenerating && !hasTools && !hasReasoning)
     }
 
     private var statusColor: Color {
         if anyExecuting { return theme.accent }
-        if isLiveWebSearching || isStreamingReasoning || isWaitingNextStep { return theme.accent }
+        if isStreamingReasoning || isWaitingNextStep { return theme.accent }
         if isLiveGenerating && !hasTools && !hasReasoning { return theme.accent }
         if shouldShowHeaderError { return .orange }
         return theme.secondaryText
@@ -170,19 +160,13 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var statusIconName: String {
         if anyExecuting { return "wrench.and.screwdriver.fill" }
-        if isLiveWebSearching { return "globe" }
         if isStreamingReasoning { return "brain.head.profile" }
-        if isWaitingNextStep {
-            return (didWebSearch || liveStatusText.contains("联网")) ? "globe" : "sparkles"
-        }
-        if isLiveGenerating {
-            return didWebSearch ? "globe" : ((hasTools && !hasReasoning) ? "wrench.and.screwdriver" : (hasReasoning && !hasTools ? "brain.head.profile" : "sparkles"))
-        }
+        if isWaitingNextStep { return "sparkles" }
+        if isLiveGenerating && !hasTools && !hasReasoning { return "sparkles" }
         if shouldShowHeaderError { return "exclamationmark.triangle.fill" }
         if hasTools && hasReasoning { return "sparkles" }
         if hasTools { return "wrench.and.screwdriver" }
         if hasReasoning { return "brain.head.profile" }
-        if didWebSearch { return "globe" }
         return "sparkles"
     }
 
@@ -191,63 +175,28 @@ struct AssistantProcessFoldView: View, Equatable {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
             return "正在调用 \(cleanName)"
         }
-        if isLiveWebSearching {
-            let trimmed = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "正在联网搜索" : trimmed
-        }
         if isStreamingReasoning {
-            return didWebSearch ? "深度思考中 · 已联网" : "深度思考中"
+            return "深度思考中"
         }
         if isWaitingNextStep {
             let trimmed = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
-            }
-            return didWebSearch ? "已联网搜索 · 等待响应" : "等待响应"
+            return trimmed.isEmpty ? "等待响应" : trimmed
         }
-        if isLiveGenerating {
-            if didWebSearch {
-                return webSearchSourceCount > 0 ? "已联网 \(webSearchSourceCount) 处来源 · 回复中" : "已联网搜索 · 回复中"
-            }
-            if !hasTools && !hasReasoning {
-                return "回复中"
-            }
+        if isLiveGenerating && !hasTools && !hasReasoning {
+            return "回复中"
         }
-        let queryTag = webSearchQueries.first.map { "「\($0)」" } ?? ""
-        let webSuffix = didWebSearch ? " · 已联网" : ""
         if let latest = latestCall {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
             if shouldShowHeaderError {
                 return nonPlanToolCalls.count == 1 ? "调用异常 · \(cleanName)" : "工具调用异常 · \(nonPlanToolCalls.count) 次"
             }
             if hasReasoning {
-                return "已思考 · 调用 \(nonPlanToolCalls.count) 次工具\(webSuffix)"
+                return "已思考 · 调用 \(nonPlanToolCalls.count) 次工具"
             }
             if nonPlanToolCalls.count == 1 {
-                return "已调用 \(cleanName)\(webSuffix)"
+                return "已调用 \(cleanName)"
             }
-            return "已调用 \(nonPlanToolCalls.count) 次工具\(webSuffix)"
-        }
-        if hasReasoning {
-            if didWebSearch {
-                if webSearchSourceCount > 0 {
-                    return "已深度思考 · 已联网 \(webSearchSourceCount) 处来源"
-                }
-                return "已深度思考 · 已联网\(queryTag)"
-            }
-            return "已深度思考"
-        }
-        if didWebSearch {
-            if webSearchSourceCount > 0 && !queryTag.isEmpty {
-                return "已联网搜索\(queryTag) · \(webSearchSourceCount) 处来源"
-            }
-            if webSearchSourceCount > 0 {
-                return "已联网搜索 · \(webSearchSourceCount) 处来源"
-            }
-            if !queryTag.isEmpty {
-                return "已联网搜索\(queryTag)"
-            }
-            return "已联网搜索"
+            return "已调用 \(nonPlanToolCalls.count) 次工具"
         }
         return "已深度思考"
     }
@@ -666,7 +615,7 @@ struct AssistantProcessFoldView: View, Equatable {
     private func headerRow(entries: [ProcessTimelineEntry]) -> some View {
         let animateHeader = shouldAnimateHeaderRow(in: entries)
         return HStack(spacing: 6) {
-            if hasExpandableContent || isLiveGenerating || didWebSearch {
+            if hasExpandableContent || isLiveGenerating {
                 Image(systemName: statusIconName)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(statusColor)
@@ -717,7 +666,7 @@ struct AssistantProcessFoldView: View, Equatable {
                 .layoutPriority(2)
             }
         }
-        .frame(height: hasExpandableContent || isLiveGenerating || didWebSearch ? 24 : 18)
+        .frame(height: hasExpandableContent || isLiveGenerating ? 24 : 18)
         .contentShape(Rectangle())
     }
 }
