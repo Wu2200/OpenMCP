@@ -212,8 +212,7 @@ struct AttachmentImageGridView: View {
     var body: some View {
         HStack(spacing: 8) {
             ForEach(attachments) { att in
-                if let b64 = att.imageDataBase64,
-                   let data = Data(base64Encoded: b64),
+                if let data = att.resolvedMediaData(),
                    let uiImage = UIImage(data: data) {
                     ZStack(alignment: .bottomTrailing) {
                         Image(uiImage: uiImage)
@@ -523,8 +522,7 @@ struct AttachmentImagePreviewSheet: View {
     @State private var scale: CGFloat = 1.0
 
     private var uiImage: UIImage? {
-        guard let b64 = attachment.imageDataBase64,
-              let data = Data(base64Encoded: b64) else { return nil }
+        guard let data = attachment.resolvedMediaData() else { return nil }
         return UIImage(data: data)
     }
 
@@ -758,6 +756,16 @@ enum AttachmentProcessor {
                 }
             }
             let joined = pagesText.joined(separator: "\n\n")
+            let attachmentId = UUID().uuidString
+            let savedPDFKey: String? = data.count <= 12 * 1024 * 1024
+                ? MediaStorageManager.shared.saveData(
+                    data,
+                    mimeType: "application/pdf",
+                    conversationId: conversationId,
+                    attachmentId: attachmentId
+                )
+                : nil
+
             if !joined.isEmpty {
                 let targetName = fileName.lowercased().hasSuffix(".txt") ? fileName : "\(fileName).txt"
                 if let saved = try? LocalWorkspaceManager.shared.saveImportedFile(
@@ -765,15 +773,25 @@ enum AttachmentProcessor {
                     content: joined,
                     conversationId: conversationId
                 ) {
-                    return ChatAttachment.makeWorkspaceAttachment(from: saved, conversationId: conversationId)
+                    var att = ChatAttachment.makeWorkspaceAttachment(from: saved, conversationId: conversationId)
+                    att.id = attachmentId
+                    att.localMediaFileName = savedPDFKey
+                    att.mimeType = savedPDFKey != nil ? "application/pdf" : "text/plain"
+                    return att
                 }
             }
             return ChatAttachment(
+                id: attachmentId,
                 kind: .file,
                 fileName: fileName,
                 mimeType: "application/pdf",
                 fileSize: data.count,
-                textContent: joined.isEmpty ? "（PDF 未提取到可复制文本）" : joined
+                localMediaFileName: savedPDFKey,
+                textContent: joined.isEmpty
+                    ? (savedPDFKey != nil ? "（扫描版 PDF，共 \(pdf.pageCount) 页，已保留原始 PDF 供 Responses/Anthropic 原生多模态解析）" : "（PDF 未提取到可复制文本）")
+                    : joined,
+                workspaceConversationId: conversationId,
+                cachedLineCount: pdf.pageCount
             )
         }
 
