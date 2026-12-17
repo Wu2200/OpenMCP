@@ -318,7 +318,7 @@ enum ContextPruner {
         messageTokens += estimatedTokenCount(message.toolCallId ?? "")
         if message.role == .user {
             messageTokens += (message.attachments ?? []).reduce(0) { count, attachment in
-                count + (attachment.kind == .image && !(attachment.imageDataBase64 ?? "").isEmpty ? 1_536 : 0)
+                count + (attachment.hasImagePayload ? 1_536 : 0)
             }
         }
         for call in message.toolCalls ?? [] {
@@ -353,7 +353,8 @@ enum ContextPruner {
                 }
                 hasher.combine(att.textContent?.utf8.count ?? 0)
                 hasher.combine(att.textContent)
-                hasher.combine(att.imageDataBase64?.isEmpty == false)
+                hasher.combine(att.hasImagePayload)
+                hasher.combine(att.localMediaFileName)
             }
         }
         if let calls = message.toolCalls {
