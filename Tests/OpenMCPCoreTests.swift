@@ -195,5 +195,101 @@ final class OpenMCPCoreTests: XCTestCase {
         let legacyJSON = Data(#"{"baseURL":"https://api.openai.com/v1","apiKey":"sk-test","model":"gpt-4o"}"#.utf8)
         let decoded = try JSONDecoder().decode(OpenAISettings.self, from: legacyJSON)
         XCTAssertEqual(decoded.maxAgentSteps, 50)
+        XCTAssertEqual(decoded.protocolMode, .auto)
+        XCTAssertEqual(decoded.reasoningEffort, .auto)
+    }
+
+    func testProtocolModeAndReasoningEffortResolution() {
+        let anthropicSettings = OpenAISettings(baseURL: "https://api.anthropic.com/v1")
+        XCTAssertEqual(anthropicSettings.resolvedProtocolMode(), .anthropicMessages)
+
+        let responsesSettings = OpenAISettings(baseURL: "https://api.openai.com/v1/responses")
+        XCTAssertEqual(responsesSettings.resolvedProtocolMode(), .openAIResponses)
+
+        var forcedAnthropic = OpenAISettings(baseURL: "https://relay.example.com/v1")
+        forcedAnthropic.protocolMode = .anthropicMessages
+        XCTAssertEqual(forcedAnthropic.resolvedProtocolMode(), .anthropicMessages)
+
+        XCTAssertTrue(OpenAIService.shouldOmitTemperature(modelName: "o3-mini"))
+        XCTAssertTrue(OpenAIService.shouldOmitTemperature(modelName: "o1"))
+        XCTAssertFalse(OpenAIService.shouldOmitTemperature(modelName: "gpt-4o"))
+    }
+
+    func testBilingualMCPToolDiscoveryAndTrailingReminder() {
+        let tools = [
+            PreparedMCPTool(
+                name: "m1_create_issue",
+                originalName: "create_issue",
+                serverId: "s1",
+                serverName: "GitHub",
+                description: "Create a new GitHub issue",
+                definition: [
+                    "type": "function",
+                    "function": ["name": "m1_create_issue", "parameters": ["type": "object"]]
+                ],
+                estimatedSchemaTokens: 50
+            ),
+            PreparedMCPTool(
+                name: "m1_search_files",
+                originalName: "search_files",
+                serverId: "s1",
+                serverName: "FS",
+                description: "Search local files by keyword",
+                definition: [
+                    "type": "function",
+                    "function": ["name": "m1_search_files", "parameters": ["type": "object"]]
+                ],
+                estimatedSchemaTokens: 50
+            )
+        ]
+
+        let cnIssue = MCPToolDiscovery.selectTools(query: "创建问题", allTools: tools, existingTools: [])
+        XCTAssertEqual(cnIssue.newlyLoaded.first?.name, "m1_create_issue")
+
+        let reminder = OpenAIService.composeTrailingReminder(
+            contextNotice: "Pruned earlier turns",
+            dynamicReminder: "Workspace changed"
+        )
+        XCTAssertNotNil(reminder)
+        XCTAssertTrue(reminder?.hasPrefix("<system-reminder>") == true)
+        XCTAssertTrue(reminder?.contains("Workspace changed") == true)
+    }
+
+    func testMCPToolOutputExtractsTextAndImagesAndRetryClassification() {
+        let payload: [String: Any] = [
+            "content": [
+                ["type": "text", "text": "Captured page"],
+                ["type": "image", "data": "AQID", "mimeType": "image/png"]
+            ]
+        ]
+        let parsed = MCPService.extractToolOutput(from: payload)
+        XCTAssertEqual(parsed.text, "Captured page")
+        XCTAssertEqual(parsed.images.count, 1)
+        XCTAssertEqual(parsed.images[0].mimeType, "image/png")
+        XCTAssertEqual(parsed.images[0].base64Data, "AQID")
+
+        XCTAssertTrue(OpenAIService.isRetryableHTTPStatus(429))
+        XCTAssertTrue(OpenAIService.isRetryableHTTPStatus(503))
+        XCTAssertFalse(OpenAIService.isRetryableHTTPStatus(400))
+    }
+
+    func testMediaStorageExternalizesAndCleansUpAttachment() {
+        let sampleData = Data([0x89, 0x50, 0x4E, 0x47])
+        let b64 = sampleData.base64EncodedString()
+        var att = ChatAttachment(
+            id: "media_test_1",
+            kind: .image,
+            fileName: "shot.png",
+            mimeType: "image/png",
+            fileSize: sampleData.count,
+            imageDataBase64: b64
+        )
+        let migrated = MediaStorageManager.shared.externalizeAttachment(&att, conversationId: "conv_media_test")
+        XCTAssertTrue(migrated)
+        XCTAssertNil(att.imageDataBase64)
+        XCTAssertNotNil(att.localMediaFileName)
+        XCTAssertTrue(att.hasImagePayload)
+        XCTAssertEqual(att.resolvedMediaData(), sampleData)
+        MediaStorageManager.shared.deleteMediaForConversation("conv_media_test")
     }
 }

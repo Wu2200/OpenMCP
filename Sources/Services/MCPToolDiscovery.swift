@@ -12,11 +12,66 @@ struct PreparedMCPTool {
 
 enum MCPToolDiscovery {
     static let functionName = "openmcp_discover_mcp_tools"
+    static let resourceReadName = "openmcp_read_mcp_resource"
     static let maximumSearchRounds = 8
     static let directToolsThreshold = 20
     static let directSchemaTokenBudget = 6_000
     static let maxNewToolsPerSearch = 8
-    static let maxSelectedTools = 16
+    static let maxSelectedTools = 24
+
+    static let resourceReadDefinition: [String: Any] = [
+        "type": "function",
+        "function": [
+            "name": resourceReadName,
+            "description": "读取已启用 MCP 服务暴露的只读资源内容 (resources/read)。当系统提示词列出了相关 MCP 资源 URI 时调用此工具读取内容。",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "server_name": [
+                        "type": "string",
+                        "description": "MCP 服务名称（与资源目录中一致）。"
+                    ],
+                    "uri": [
+                        "type": "string",
+                        "description": "要读取的资源 URI。"
+                    ]
+                ],
+                "required": ["server_name", "uri"]
+            ]
+        ]
+    ]
+
+    static func isResourceReadCall(name: String) -> Bool {
+        name == resourceReadName
+    }
+
+    static func parseResourceReadArguments(_ argumentsJSON: String) -> (serverName: String, uri: String) {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", "")
+        }
+        let serverName = (obj["server_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let uri = (obj["uri"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (serverName, uri)
+    }
+
+    static func resourceCatalogNotice(for servers: [MCPServer]) -> String? {
+        let enabledWithResources = servers.filter { $0.isEnabled && !$0.resources.isEmpty }
+        guard !enabledWithResources.isEmpty else { return nil }
+        var lines: [String] = []
+        for server in enabledWithResources {
+            let preview = server.resources.prefix(12).map { res in
+                let desc = (res.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return desc.isEmpty ? "`\(res.uri)` (\(res.name))" : "`\(res.uri)` (\(res.name): \(String(desc.prefix(40))))"
+            }
+            lines.append("- \(server.name): " + preview.joined(separator: ", "))
+        }
+        return """
+        [可用 MCP 资源目录]
+        可通过 `\(resourceReadName)(server_name=..., uri=...)` 读取以下只读资源：
+        \(lines.joined(separator: "\n"))
+        """
+    }
 
     static let definition: [String: Any] = [
         "type": "function",
@@ -119,7 +174,7 @@ enum MCPToolDiscovery {
 
         var newlyLoaded: [PreparedMCPTool] = []
         for (_, _, tool) in rankedTools {
-            if newlyLoaded.count >= maxNewToolsPerSearch {
+            if selected.count >= maxSelectedTools || newlyLoaded.count >= maxNewToolsPerSearch {
                 break
             }
             guard selectedNames.insert(tool.name).inserted else { continue }
@@ -127,6 +182,7 @@ enum MCPToolDiscovery {
             newlyLoaded.append(tool)
         }
 
+        // 仅在超过上限且刚加载了新工具时才淘汰最早条目，避免频繁变动工具列表破坏 KV Cache
         if selected.count > maxSelectedTools {
             selected = Array(selected.suffix(maxSelectedTools))
         }
@@ -199,6 +255,40 @@ enum MCPToolDiscovery {
         return score
     }
 
+    private static let bilingualSynonyms: [(cn: String, en: [String])] = [
+        ("搜索", ["search", "query", "find", "lookup"]),
+        ("查询", ["query", "search", "get", "list", "fetch"]),
+        ("检索", ["search", "query", "retrieve"]),
+        ("读取", ["read", "get", "fetch", "cat", "view"]),
+        ("查看", ["get", "view", "read", "show", "inspect"]),
+        ("列表", ["list", "ls", "index"]),
+        ("列出", ["list", "ls"]),
+        ("创建", ["create", "new", "add", "insert", "post"]),
+        ("新建", ["create", "new", "add"]),
+        ("修改", ["update", "edit", "patch", "modify", "set"]),
+        ("编辑", ["edit", "update", "patch", "modify"]),
+        ("删除", ["delete", "remove", "drop", "unlink"]),
+        ("移除", ["remove", "delete"]),
+        ("文件", ["file", "path", "document", "dir", "folder"]),
+        ("目录", ["dir", "directory", "folder", "tree", "list"]),
+        ("网页", ["web", "page", "url", "http", "html", "browser", "navigate"]),
+        ("浏览器", ["browser", "playwright", "page", "click", "navigate"]),
+        ("截图", ["screenshot", "snapshot", "capture", "image"]),
+        ("图片", ["image", "photo", "screenshot", "picture"]),
+        ("数据库", ["database", "db", "sql", "sqlite", "postgres", "mysql", "table"]),
+        ("邮件", ["mail", "email", "inbox", "message", "send"]),
+        ("日历", ["calendar", "event", "schedule", "meeting"]),
+        ("任务", ["task", "todo", "issue", "ticket", "job"]),
+        ("问题", ["issue", "bug", "ticket", "question"]),
+        ("提交", ["commit", "push", "submit", "pr", "pull"]),
+        ("仓库", ["repo", "repository", "git", "branch"]),
+        ("代码", ["code", "source", "diff", "symbol", "grep"]),
+        ("天气", ["weather", "forecast"]),
+        ("执行", ["run", "exec", "execute", "eval", "shell"]),
+        ("下载", ["download", "fetch", "get"]),
+        ("上传", ["upload", "put", "post"])
+    ]
+
     private static func terms(in text: String) -> Set<String> {
         let ignored: Set<String> = [
             "a", "an", "the", "and", "or", "for", "with", "from", "into", "using", "use",
@@ -209,6 +299,14 @@ enum MCPToolDiscovery {
             .replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression)
             .replacingOccurrences(of: "([A-Z])([A-Z][a-z])", with: "$1 $2", options: .regularExpression)
         let parts = separatedCamelCase.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
-        return Set(parts.filter { $0.count > 1 && !ignored.contains($0) })
+        var collected = Set(parts.filter { $0.count > 1 && !ignored.contains($0) })
+
+        let lowerRaw = text.lowercased()
+        for pair in bilingualSynonyms where lowerRaw.contains(pair.cn) {
+            for kw in pair.en {
+                collected.insert(kw)
+            }
+        }
+        return collected
     }
 }

@@ -20,10 +20,37 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
     var mimeType: String
     var fileSize: Int
     var imageDataBase64: String? = nil
+    var localMediaFileName: String? = nil
     var textContent: String? = nil
     var workspacePath: String? = nil
     var workspaceConversationId: String? = nil
     var cachedLineCount: Int? = nil
+
+    var hasImagePayload: Bool {
+        kind == .image && ((localMediaFileName?.isEmpty == false) || (imageDataBase64?.isEmpty == false))
+    }
+
+    var hasPDFBinaryPayload: Bool {
+        mimeType.lowercased() == "application/pdf" && (localMediaFileName?.isEmpty == false)
+    }
+
+    func resolvedMediaData() -> Data? {
+        if let key = localMediaFileName, !key.isEmpty,
+           let diskData = MediaStorageManager.shared.loadData(for: key) {
+            return diskData
+        }
+        if let b64 = imageDataBase64, !b64.isEmpty {
+            return Data(base64Encoded: b64)
+        }
+        return nil
+    }
+
+    func resolvedImageBase64() -> String? {
+        if let b64 = imageDataBase64, !b64.isEmpty {
+            return b64
+        }
+        return MediaStorageManager.shared.loadBase64(for: localMediaFileName)
+    }
 
     var formattedByteSize: String {
         if fileSize < 1024 {
@@ -145,6 +172,7 @@ struct ToolCallItem: Identifiable, Codable, Equatable, Hashable {
     var name: String
     var arguments: String
     var result: String?
+    var resultImages: [ChatAttachment]? = nil
     var isExecuting: Bool = false
     var error: String?
     var durationSeconds: TimeInterval? = nil
