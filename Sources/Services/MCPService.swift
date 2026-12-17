@@ -120,54 +120,74 @@ actor MCPService {
         return (data, httpResponse)
     }
 
-    func fetchTools(from server: MCPServer) async throws -> [MCPTool] {
+    private func rpcRequest(
+        server: MCPServer,
+        url: URL,
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval = 25
+    ) async throws -> [String: Any] {
+        let activeSession = try await session(for: server, url: url)
+        let requestId = UUID().uuidString
+        let body: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": requestId,
+            "method": method,
+            "params": params
+        ]
+        let req = try makeRequest(server: server, url: url, body: body, session: activeSession, timeout: timeout)
+        let (data, _) = try await send(req, serverId: server.id)
+        let parsedJSON = try parseResponse(data: data, expectedID: requestId).response
+        guard let dict = parsedJSON as? [String: Any] else {
+            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 返回数据格式无效"])
+        }
+        if let error = dict["error"] as? [String: Any] {
+            let code = (error["code"] as? Int) ?? (error["code"] as? NSNumber)?.intValue ?? -1
+            let message = error["message"] as? String ?? "未知 JSON-RPC 错误"
+            throw NSError(domain: "MCPService", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        guard let result = dict["result"] as? [String: Any] else {
+            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 响应缺少 result"])
+        }
+        return result
+    }
+
+    private func fetchPaginatedItems(
+        from server: MCPServer,
+        method: String,
+        arrayKey: String
+    ) async throws -> [[String: Any]] {
         guard let url = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw URLError(.badURL)
         }
-
-        let activeSession = try await session(for: server, url: url)
-        var toolsArray: [[String: Any]] = []
+        var items: [[String: Any]] = []
         var cursor: String? = nil
         var seenCursors: Set<String> = []
 
         while true {
-            let requestId = UUID().uuidString
             var params: [String: Any] = [:]
-            if let cursor = cursor {
+            if let cursor {
                 params["cursor"] = cursor
             }
-            let listBody: [String: Any] = [
-                "jsonrpc": "2.0",
-                "id": requestId,
-                "method": "tools/list",
-                "params": params
-            ]
-            let listRequest = try makeRequest(server: server, url: url, body: listBody, session: activeSession, timeout: 25)
-            let (data, _) = try await send(listRequest, serverId: server.id)
-            let parsedJSON = try parseResponse(data: data, expectedID: requestId).response
-            guard let dict = parsedJSON as? [String: Any] else {
-                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 返回数据格式无效"])
+            let result = try await rpcRequest(server: server, url: url, method: method, params: params, timeout: 25)
+            guard let page = result[arrayKey] as? [[String: Any]] else {
+                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP \(method) 响应缺少 \(arrayKey)"])
             }
-
-            if let error = dict["error"] as? [String: Any] {
-                let message = error["message"] as? String ?? "未知 JSON-RPC 错误"
-                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
-            }
-
-            guard let result = dict["result"] as? [String: Any],
-                  let pageTools = result["tools"] as? [[String: Any]] else {
-                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 工具列表响应缺少 tools"])
-            }
-            toolsArray.append(contentsOf: pageTools)
+            items.append(contentsOf: page)
 
             guard let nextCursor = result["nextCursor"] as? String, !nextCursor.isEmpty else {
                 break
             }
             guard seenCursors.insert(nextCursor).inserted else {
-                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 工具列表返回了重复分页游标"])
+                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP \(method) 返回了重复分页游标"])
             }
             cursor = nextCursor
         }
+        return items
+    }
+
+    func fetchTools(from server: MCPServer) async throws -> [MCPTool] {
+        let toolsArray = try await fetchPaginatedItems(from: server, method: "tools/list", arrayKey: "tools")
 
         let prefix = server.name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "_" }
         var tools: [MCPTool] = []
@@ -189,6 +209,115 @@ actor MCPService {
         }
 
         return tools
+    }
+
+    func fetchResources(from server: MCPServer) async throws -> [MCPResource] {
+        do {
+            let items = try await fetchPaginatedItems(from: server, method: "resources/list", arrayKey: "resources")
+            return items.compactMap { raw in
+                guard let uri = raw["uri"] as? String, !uri.isEmpty else { return nil }
+                let name = (raw["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? uri
+                let description = raw["description"] as? String
+                let mimeType = raw["mimeType"] as? String
+                return MCPResource(uri: uri, name: name, description: description, mimeType: mimeType)
+            }
+        } catch let error as NSError where error.domain == "MCPService" && (error.code == -32601 || error.code == -32602 || error.code == 404 || error.code == 405) {
+            return []
+        }
+    }
+
+    func readResource(server: MCPServer, uri: String) async throws -> (text: String, mimeType: String?) {
+        guard let url = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw URLError(.badURL)
+        }
+        let result = try await rpcRequest(server: server, url: url, method: "resources/read", params: ["uri": uri], timeout: 30)
+        guard let contents = result["contents"] as? [[String: Any]], !contents.isEmpty else {
+            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 资源内容为空"])
+        }
+        var chunks: [String] = []
+        var detectedMime: String? = nil
+        for item in contents {
+            if detectedMime == nil, let mime = item["mimeType"] as? String, !mime.isEmpty {
+                detectedMime = mime
+            }
+            if let text = item["text"] as? String {
+                chunks.append(text)
+            } else if let blob = item["blob"] as? String,
+                      let data = Data(base64Encoded: blob),
+                      let decoded = String(data: data, encoding: .utf8) {
+                chunks.append(decoded)
+            }
+        }
+        let joined = chunks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty else {
+            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "该 MCP 资源不包含可读取的文本内容"])
+        }
+        return (joined, detectedMime)
+    }
+
+    func fetchPrompts(from server: MCPServer) async throws -> [MCPPrompt] {
+        do {
+            let items = try await fetchPaginatedItems(from: server, method: "prompts/list", arrayKey: "prompts")
+            return items.compactMap { raw in
+                guard let name = raw["name"] as? String, !name.isEmpty else { return nil }
+                let description = raw["description"] as? String
+                let rawArgs = raw["arguments"] as? [[String: Any]] ?? []
+                let args: [MCPPromptArgument] = rawArgs.compactMap { arg in
+                    guard let argName = arg["name"] as? String, !argName.isEmpty else { return nil }
+                    return MCPPromptArgument(
+                        name: argName,
+                        description: arg["description"] as? String,
+                        required: (arg["required"] as? Bool) ?? false
+                    )
+                }
+                return MCPPrompt(name: name, description: description, arguments: args)
+            }
+        } catch let error as NSError where error.domain == "MCPService" && (error.code == -32601 || error.code == -32602 || error.code == 404 || error.code == 405) {
+            return []
+        }
+    }
+
+    func getPrompt(server: MCPServer, name: String, arguments: [String: String]) async throws -> String {
+        guard let url = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw URLError(.badURL)
+        }
+        var params: [String: Any] = ["name": name]
+        let filteredArgs = arguments.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !filteredArgs.isEmpty {
+            params["arguments"] = filteredArgs
+        }
+        let result = try await rpcRequest(server: server, url: url, method: "prompts/get", params: params, timeout: 25)
+        guard let messages = result["messages"] as? [[String: Any]], !messages.isEmpty else {
+            if let desc = result["description"] as? String, !desc.isEmpty {
+                return desc
+            }
+            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP Prompt 模板未返回消息内容"])
+        }
+
+        var pieces: [String] = []
+        for msg in messages {
+            if let contentDict = msg["content"] as? [String: Any] {
+                if let text = contentDict["text"] as? String, !text.isEmpty {
+                    pieces.append(text)
+                } else if let resource = contentDict["resource"] as? [String: Any],
+                          let resText = resource["text"] as? String, !resText.isEmpty {
+                    pieces.append(resText)
+                }
+            } else if let contentStr = msg["content"] as? String, !contentStr.isEmpty {
+                pieces.append(contentStr)
+            } else if let contentArray = msg["content"] as? [[String: Any]] {
+                for item in contentArray {
+                    if let text = item["text"] as? String, !text.isEmpty {
+                        pieces.append(text)
+                    }
+                }
+            }
+        }
+        let joined = pieces.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty else {
+            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP Prompt 模板内容为空"])
+        }
+        return joined
     }
 
     nonisolated static func mergeTools(existing: [MCPTool], fetched: [MCPTool]) -> [MCPTool] {
@@ -458,6 +587,8 @@ final class MCPToolSyncManager {
 
         do {
             let fetched = try await MCPService.shared.fetchTools(from: initial)
+            let fetchedResources = (try? await MCPService.shared.fetchResources(from: initial)) ?? initial.resources
+            let fetchedPrompts = (try? await MCPService.shared.fetchPrompts(from: initial)) ?? initial.prompts
             guard let latest = DataStorage.shared.servers.first(where: { $0.id == id }),
                   latest.url == initial.url,
                   latest.token == initial.token,
@@ -469,10 +600,14 @@ final class MCPToolSyncManager {
             lastSyncCheckAt[id] = Date()
             lastFailedAt.removeValue(forKey: id)
 
-            let toolsChanged = (latest.tools != merged)
-            if toolsChanged || (force && (latest.statusMessage != "连接正常" || latest.lastChecked == nil)) {
+            let changed = (latest.tools != merged)
+                || (latest.resources != fetchedResources)
+                || (latest.prompts != fetchedPrompts)
+            if changed || (force && (latest.statusMessage != "连接正常" || latest.lastChecked == nil)) {
                 var updated = latest
                 updated.tools = merged
+                updated.resources = fetchedResources
+                updated.prompts = fetchedPrompts
                 updated.lastChecked = Date()
                 updated.statusMessage = "连接正常"
                 DataStorage.shared.addOrUpdateServer(updated)
