@@ -163,6 +163,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
     var toolCallId: String?
     var didWebSearch: Bool? = nil
     var webSearchSourceCount: Int? = nil
+    var webSearchQueries: [String]? = nil
     var createdAt: Date = Date()
     var generationDuration: TimeInterval? = nil
 }
