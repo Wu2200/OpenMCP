@@ -20,11 +20,14 @@ class OpenAIService {
         if base.hasSuffix("/") {
             base = String(base.dropLast())
         }
-        if base.hasSuffix("/chat/completions") {
-            base = String(base.dropLast("/chat/completions".count))
-        } else if base.hasSuffix("/responses") {
-            base = String(base.dropLast("/responses".count))
+        if let baseMsgPrefix = base.hasSuffix("/chat/completions")
+            ? String(base.dropLast("/chat/completions".count))
+            : (base.hasSuffix("/responses")
+                ? String(base.dropLast("/responses".count))
+                : (base.hasSuffix("/messages") ? String(base.dropLast("/messages".count)) : nil)) {
+            base = baseMsgPrefix
         }
+        let protocolMode = settings.resolvedProtocolMode()
         let fullEndpoint = "\(base)/models"
         guard let url = URL(string: fullEndpoint) else {
             throw URLError(.badURL)
@@ -33,9 +36,14 @@ class OpenAIService {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            req.setValue(key.hasPrefix("Bearer ") ? key : "Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let trimmedKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            if protocolMode == .anthropicMessages {
+                req.setValue(trimmedKey.hasPrefix("Bearer ") ? String(trimmedKey.dropFirst(7)) : trimmedKey, forHTTPHeaderField: "x-api-key")
+                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            } else {
+                req.setValue(trimmedKey.hasPrefix("Bearer ") ? trimmedKey : "Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            }
         }
         req.timeoutInterval = 30
 
@@ -76,11 +84,43 @@ class OpenAIService {
         return modelIds.sorted()
     }
 
+    nonisolated static func isRetryableHTTPStatus(_ statusCode: Int) -> Bool {
+        statusCode == 408 || statusCode == 429 || (500...504).contains(statusCode)
+    }
+
+    nonisolated static func isTransientNetworkError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain else { return false }
+        let transientCodes: Set<Int> = [
+            NSURLErrorTimedOut,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorDNSLookupFailed,
+            NSURLErrorNotConnectedToInternet
+        ]
+        return transientCodes.contains(nsErr.code)
+    }
+
+    nonisolated static func shouldOmitTemperature(modelName: String) -> Bool {
+        let lower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
+    }
+
+    nonisolated static func composeTrailingReminder(contextNotice: String?, dynamicReminder: String?) -> String? {
+        let parts = [contextNotice, dynamicReminder]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        return "<system-reminder>\n" + parts.joined(separator: "\n\n") + "\n</system-reminder>"
+    }
+
     func streamChatCompletion(
         settings: OpenAISettings,
         messages: [ChatMessage],
         tools: [[String: Any]]? = nil,
         extraSystemNotice: String? = nil,
+        dynamicReminder: String? = nil,
         conversationId: String? = nil,
         conversationTitle: String? = nil,
         turnId: String? = nil,
@@ -97,29 +137,51 @@ class OpenAIService {
             base = String(base.dropLast())
         }
         let webSearchConfig = settings.resolvedWebSearchConfig()
-        let useResponsesAPI = base.hasSuffix("/responses") || (webSearchConfig?.mode == .responsesWebSearch)
+        let protocolMode = settings.resolvedProtocolMode()
         let fullEndpoint: String = {
-            if useResponsesAPI {
-                if base.hasSuffix("/responses") {
-                    return base
-                }
+            switch protocolMode {
+            case .openAIResponses:
+                if base.hasSuffix("/responses") { return base }
                 if base.hasSuffix("/chat/completions") {
                     return String(base.dropLast("/chat/completions".count)) + "/responses"
                 }
+                if base.hasSuffix("/messages") {
+                    return String(base.dropLast("/messages".count)) + "/responses"
+                }
                 return "\(base)/responses"
-            } else {
-                return base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
+            case .anthropicMessages:
+                if base.hasSuffix("/messages") { return base }
+                if base.hasSuffix("/chat/completions") {
+                    return String(base.dropLast("/chat/completions".count)) + "/messages"
+                }
+                if base.hasSuffix("/responses") {
+                    return String(base.dropLast("/responses".count)) + "/messages"
+                }
+                return base.hasSuffix("/v1") ? "\(base)/messages" : "\(base)/v1/messages"
+            case .auto, .openAIChatCompletions:
+                if base.hasSuffix("/chat/completions") { return base }
+                if base.hasSuffix("/responses") {
+                    return String(base.dropLast("/responses".count)) + "/chat/completions"
+                }
+                if base.hasSuffix("/messages") {
+                    return String(base.dropLast("/messages".count)) + "/chat/completions"
+                }
+                return "\(base)/chat/completions"
             }
         }()
         guard let url = URL(string: fullEndpoint) else {
             throw URLError(.badURL)
         }
 
+        let combinedBudgetNotice = [extraSystemNotice, dynamicReminder]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
         let contextPlan = ContextPruner.prepare(
             settings: settings,
             messages: messages,
             tools: tools,
-            extraSystemNotice: extraSystemNotice
+            extraSystemNotice: combinedBudgetNotice.isEmpty ? nil : combinedBudgetNotice
         )
         guard contextPlan.fitsBudget else {
             throw NSError(
@@ -139,33 +201,53 @@ class OpenAIService {
             )
         )
         let contextNoticeText = contextPlan.didPrune ? ContextPruner.contextNotice : nil
+        let trailingReminder = Self.composeTrailingReminder(
+            contextNotice: contextNoticeText,
+            dynamicReminder: dynamicReminder
+        )
         let openAIMessages = buildOpenAIMessages(
             settings: settings,
             messages: contextPlan.messages,
             extraSystemNotice: extraSystemNotice,
-            contextNotice: contextNoticeText
+            trailingReminder: trailingReminder
         )
 
         var payload: [String: Any]
         let webSearchSummary: String?
-        if useResponsesAPI {
+        switch protocolMode {
+        case .openAIResponses:
             let built = buildResponsesPayload(
                 settings: settings,
                 messages: contextPlan.messages,
                 tools: tools,
                 extraSystemNotice: extraSystemNotice,
-                contextNotice: contextNoticeText,
+                trailingReminder: trailingReminder,
                 webSearchConfig: webSearchConfig
             )
             payload = built.payload
             webSearchSummary = built.webSearchSummary
-        } else {
+        case .anthropicMessages:
+            let built = buildAnthropicPayload(
+                settings: settings,
+                messages: contextPlan.messages,
+                tools: tools,
+                extraSystemNotice: extraSystemNotice,
+                trailingReminder: trailingReminder
+            )
+            payload = built.payload
+            webSearchSummary = built.webSearchSummary
+        case .auto, .openAIChatCompletions:
             payload = [
                 "model": settings.modelName,
-                "temperature": settings.temperature,
                 "messages": openAIMessages,
                 "stream": true
             ]
+            if !Self.shouldOmitTemperature(modelName: settings.modelName) {
+                payload["temperature"] = settings.temperature
+            }
+            if settings.reasoningEffort != .auto {
+                payload["reasoning_effort"] = settings.reasoningEffort.rawValue
+            }
             if let tools = tools, !tools.isEmpty {
                 payload["tools"] = tools
             }
@@ -179,7 +261,7 @@ class OpenAIService {
         let effectiveModel = (payload["model"] as? String) ?? settings.modelName
         let stepPrefix = stepIndex.map { "第 \($0) 步 · " } ?? ""
         let webSearchLogLine = webSearchSummary.map { "\nWeb Search: \($0)" } ?? ""
-        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nMessages Count: \(openAIMessages.count)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count)"
+        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProtocol: \(protocolMode.rawValue)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nReasoning Effort: \(settings.reasoningEffort.rawValue)\nMessages Count: \((payload["messages"] as? [Any])?.count ?? (payload["input"] as? [Any])?.count ?? openAIMessages.count)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count)"
 
         let requestLogId = await MainActor.run {
             AppLogManager.shared.log(
@@ -201,65 +283,100 @@ class OpenAIService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        if !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            req.setValue(key.hasPrefix("Bearer ") ? key : "Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let trimmedApiKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedApiKey.isEmpty {
+            if protocolMode == .anthropicMessages {
+                let rawKey = trimmedApiKey.hasPrefix("Bearer ") ? String(trimmedApiKey.dropFirst(7)) : trimmedApiKey
+                req.setValue(rawKey, forHTTPHeaderField: "x-api-key")
+                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            } else {
+                req.setValue(trimmedApiKey.hasPrefix("Bearer ") ? trimmedApiKey : "Bearer \(trimmedApiKey)", forHTTPHeaderField: "Authorization")
+            }
         }
         req.httpBody = payloadData
         req.timeoutInterval = 300
 
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await URLSession.shared.bytes(for: req)
-        } catch {
-            let nsErr = error as NSError
-            await MainActor.run {
-                AppLogManager.shared.updateLog(
-                    id: requestLogId,
-                    category: .error,
-                    level: .error,
-                    title: "\(stepPrefix)AI 请求连接失败 [\(settings.modelName)]",
-                    summary: "\(nsErr.localizedDescription) (Code: \(nsErr.code))",
-                    details: "\(requestHeaderDetails)\n\nError Domain: \(nsErr.domain)\nCode: \(nsErr.code)\nDescription: \(nsErr.localizedDescription)"
-                )
+        let maxRetries = 2
+        var attempt = 0
+        var bytes: URLSession.AsyncBytes!
+        var httpRes: HTTPURLResponse!
+
+        while true {
+            try Task.checkCancellation()
+            do {
+                let (fetchedBytes, rawResponse) = try await URLSession.shared.bytes(for: req)
+                guard let parsedHTTP = rawResponse as? HTTPURLResponse else {
+                    throw URLError(.badServerResponse)
+                }
+                if (200...299).contains(parsedHTTP.statusCode) {
+                    bytes = fetchedBytes
+                    httpRes = parsedHTTP
+                    break
+                }
+
+                var errorData = Data()
+                for try await byte in fetchedBytes {
+                    try Task.checkCancellation()
+                    errorData.append(byte)
+                    if errorData.count > 8192 { break }
+                }
+                let errString = String(data: errorData, encoding: .utf8) ?? ""
+
+                if Self.isRetryableHTTPStatus(parsedHTTP.statusCode), attempt < maxRetries {
+                    attempt += 1
+                    let retryAfterSec = parsedHTTP.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+                    let delay = min(8.0, max(0.5, retryAfterSec ?? (pow(2.0, Double(attempt - 1)) + Double.random(in: 0.1...0.5))))
+                    await onStatusUpdate?("请求受限 (HTTP \(parsedHTTP.statusCode))，第 \(attempt) 次重试中...")
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    continue
+                }
+
+                let cType = (parsedHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                await MainActor.run {
+                    AppLogManager.shared.updateLog(
+                        id: requestLogId,
+                        category: .error,
+                        level: .error,
+                        title: "\(stepPrefix)上游返回 HTTP \(parsedHTTP.statusCode) [\(settings.modelName)]",
+                        summary: "状态码: \(parsedHTTP.statusCode) · 响应前 200 字符: \(errString.prefix(200))",
+                        details: "\(requestHeaderDetails)\n\nHTTP Status: \(parsedHTTP.statusCode)\nContent-Type: \(cType)\nBody:\n\(errString)"
+                    )
+                }
+                if let json = try? JSONSerialization.jsonObject(with: errorData) as? [String: Any],
+                   let errObj = json["error"] as? [String: Any],
+                   let msg = errObj["message"] as? String {
+                    throw NSError(domain: "OpenAIService", code: parsedHTTP.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+                }
+                throw NSError(domain: "OpenAIService", code: parsedHTTP.statusCode, userInfo: [NSLocalizedDescriptionKey: "API 响应错误 (\(parsedHTTP.statusCode)): \(errString.prefix(200))"])
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw error
+                }
+                if Self.isTransientNetworkError(error), attempt < maxRetries {
+                    attempt += 1
+                    let delay = pow(2.0, Double(attempt - 1)) + Double.random(in: 0.1...0.5)
+                    await onStatusUpdate?("网络波动，第 \(attempt) 次重连中...")
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    continue
+                }
+                let nsErr = error as NSError
+                if nsErr.domain != "OpenAIService" {
+                    await MainActor.run {
+                        AppLogManager.shared.updateLog(
+                            id: requestLogId,
+                            category: .error,
+                            level: .error,
+                            title: "\(stepPrefix)AI 请求连接失败 [\(settings.modelName)]",
+                            summary: "\(nsErr.localizedDescription) (Code: \(nsErr.code))",
+                            details: "\(requestHeaderDetails)\n\nError Domain: \(nsErr.domain)\nCode: \(nsErr.code)\nDescription: \(nsErr.localizedDescription)"
+                        )
+                    }
+                }
+                throw error
             }
-            throw error
-        }
-
-        try Task.checkCancellation()
-
-        guard let httpRes = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
         }
 
         let contentType = (httpRes.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-
-        guard (200...299).contains(httpRes.statusCode) else {
-            var errorData = Data()
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                errorData.append(byte)
-                if errorData.count > 8192 { break }
-            }
-            let errString = String(data: errorData, encoding: .utf8) ?? ""
-            await MainActor.run {
-                AppLogManager.shared.updateLog(
-                    id: requestLogId,
-                    category: .error,
-                    level: .error,
-                    title: "\(stepPrefix)上游返回 HTTP \(httpRes.statusCode) [\(settings.modelName)]",
-                    summary: "状态码: \(httpRes.statusCode) · 响应前 200 字符: \(errString.prefix(200))",
-                    details: "\(requestHeaderDetails)\n\nHTTP Status: \(httpRes.statusCode)\nContent-Type: \(contentType)\nBody:\n\(errString)"
-                )
-            }
-            if let json = try? JSONSerialization.jsonObject(with: errorData) as? [String: Any],
-               let errObj = json["error"] as? [String: Any],
-               let msg = errObj["message"] as? String {
-                throw NSError(domain: "OpenAIService", code: httpRes.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
-            }
-            throw NSError(domain: "OpenAIService", code: httpRes.statusCode, userInfo: [NSLocalizedDescriptionKey: "API 响应错误 (\(httpRes.statusCode)): \(errString.prefix(200))"])
-        }
 
         if !contentType.contains("event-stream") && contentType.contains("application/json") {
             var rawData = Data()
@@ -333,6 +450,7 @@ class OpenAIService {
         var lastFlushedLength = 0
         var lastFlushedReasoningLength = 0
         var lineBuffer = Data()
+        var accumulatedThinkingSignature = ""
         var webSearchQueries: [String] = []
         var webSearchCitations: [(title: String, url: String)] = []
 
@@ -510,11 +628,15 @@ class OpenAIService {
                 throw NSError(domain: "OpenAIService", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
             }
 
-            let usageObject = (json["usage"] as? [String: Any]) ?? ((json["response"] as? [String: Any])?["usage"] as? [String: Any])
+            let usageObject: [String: Any]? = (json["usage"] as? [String: Any])
+                ?? ((json["response"] as? [String: Any])?["usage"] as? [String: Any])
+                ?? ((json["message"] as? [String: Any])?["usage"] as? [String: Any])
             if let usage = usageObject {
                 if let count = contextInputTokenCount(from: usage) {
                     lastUsagePromptTokens = count
-                    lastUsageCompletionTokens = completionTokenCount(from: usage)
+                    if let comp = completionTokenCount(from: usage) {
+                        lastUsageCompletionTokens = comp
+                    }
                     await onContextTokenEvent?(
                         .usageReceived(
                             promptTokens: count,
@@ -527,9 +649,12 @@ class OpenAIService {
                         )
                     )
                 }
-                let p = usage["prompt_tokens"] ?? usage["input_tokens"] ?? 0
-                let c = usage["completion_tokens"] ?? usage["output_tokens"] ?? 0
-                let t = usage["total_tokens"] ?? 0
+                if let comp = completionTokenCount(from: usage) {
+                    lastUsageCompletionTokens = comp
+                }
+                let p = contextInputTokenCount(from: usage) ?? 0
+                let c = lastUsageCompletionTokens ?? 0
+                let t = usage["total_tokens"] ?? (p + c)
                 usageSummary = "prompt: \(p), completion: \(c), total: \(t)"
             }
 
@@ -772,6 +897,43 @@ class OpenAIService {
                             }
                         }
                     }
+                case "content_block_start":
+                    if let block = json["content_block"] as? [String: Any],
+                       (block["type"] as? String) == "tool_use" {
+                        let idx = (json["index"] as? Int) ?? toolCallsByIndex.count
+                        var entry = toolCallsByIndex[idx] ?? PartialToolCall()
+                        if let id = block["id"] as? String, !id.isEmpty {
+                            entry.id = id
+                        }
+                        if let name = block["name"] as? String, !name.isEmpty {
+                            entry.name = name
+                        }
+                        toolCallsByIndex[idx] = entry
+                    }
+                case "content_block_delta":
+                    if let delta = json["delta"] as? [String: Any],
+                       let deltaType = delta["type"] as? String {
+                        if deltaType == "text_delta", let t = delta["text"] as? String, !t.isEmpty {
+                            contentPiece = t
+                        } else if deltaType == "thinking_delta", let r = delta["thinking"] as? String, !r.isEmpty {
+                            reasoningPiece = r
+                        } else if deltaType == "signature_delta", let sig = delta["signature"] as? String, !sig.isEmpty {
+                            accumulatedThinkingSignature += sig
+                        } else if deltaType == "input_json_delta", let partialJSON = delta["partial_json"] as? String, !partialJSON.isEmpty {
+                            let idx = (json["index"] as? Int) ?? max(0, toolCallsByIndex.count - 1)
+                            var entry = toolCallsByIndex[idx] ?? PartialToolCall()
+                            entry.arguments += partialJSON
+                            toolCallsByIndex[idx] = entry
+                        }
+                    }
+                case "message_delta":
+                    if let delta = json["delta"] as? [String: Any],
+                       let stopReason = delta["stop_reason"] as? String, !stopReason.isEmpty {
+                        lastFinishReason = stopReason
+                    }
+                case "message_stop":
+                    receivedDoneMarker = true
+                    return true
                 default:
                     break
                 }
@@ -929,7 +1091,7 @@ class OpenAIService {
                         isExecuting: false,
                         error: nil,
                         extraContentJSON: extraJSON,
-                        thoughtSignature: item.thoughtSignature
+                        thoughtSignature: item.thoughtSignature ?? ((list.isEmpty && !accumulatedThinkingSignature.isEmpty) ? accumulatedThinkingSignature : nil)
                     )
                 )
             }
@@ -1068,7 +1230,8 @@ class OpenAIService {
         selectedMCPTools: [[String: Any]],
         includeDiscoveryTool: Bool,
         includeLocalWorkspaceTools: Bool = true,
-        includeTaskPlanTool: Bool = true
+        includeTaskPlanTool: Bool = true,
+        includeMCPResourceTool: Bool = false
     ) -> [[String: Any]]? {
         var tools: [[String: Any]] = []
         if includeLocalWorkspaceTools {
@@ -1076,6 +1239,9 @@ class OpenAIService {
         }
         if includeTaskPlanTool {
             tools.append(TaskPlanTools.definition)
+        }
+        if includeMCPResourceTool {
+            tools.append(MCPToolDiscovery.resourceReadDefinition)
         }
         tools.append(contentsOf: selectedMCPTools)
         if includeDiscoveryTool {
@@ -1604,10 +1770,11 @@ class OpenAIService {
     }
 
     private func contextInputTokenCount(from usage: [String: Any]) -> Int? {
-        guard let promptValue = usage["prompt_tokens"] ?? usage["input_tokens"],
-              let prompt = tokenCount(from: promptValue),
-              prompt > 0 else { return nil }
-        return prompt
+        let base = (usage["prompt_tokens"] ?? usage["input_tokens"]).flatMap(tokenCount) ?? 0
+        let cacheRead = usage["cache_read_input_tokens"].flatMap(tokenCount) ?? 0
+        let cacheCreate = usage["cache_creation_input_tokens"].flatMap(tokenCount) ?? 0
+        let total = base + cacheRead + cacheCreate
+        return total > 0 ? total : nil
     }
 
     private func completionTokenCount(from usage: [String: Any]) -> Int? {
@@ -1683,37 +1850,66 @@ class OpenAIService {
         return combinedText
     }
 
+    private func messagesWithTrailingReminder(_ messages: [ChatMessage], reminder: String?) -> [ChatMessage] {
+        guard let trimmed = reminder?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return messages
+        }
+        var copy = messages
+        if let lastUserIdx = copy.lastIndex(where: { $0.role == .user }),
+           lastUserIdx == copy.count - 1 {
+            let existing = copy[lastUserIdx].content
+            copy[lastUserIdx].content = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? trimmed
+                : "\(existing)\n\n\(trimmed)"
+        } else {
+            copy.append(ChatMessage(role: .user, content: trimmed))
+        }
+        return copy
+    }
+
     private func buildResponsesPayload(
         settings: OpenAISettings,
         messages: [ChatMessage],
         tools: [[String: Any]]?,
         extraSystemNotice: String?,
-        contextNotice: String?,
+        trailingReminder: String?,
         webSearchConfig: (mode: WebSearchInjectionMode, customJSON: String)?
     ) -> (payload: [String: Any], webSearchSummary: String?) {
         let systemPrompt = mergedSystemInstructions(
             settings: settings,
             extraSystemNotice: extraSystemNotice,
-            contextNotice: contextNotice
+            contextNotice: nil
         )
+        let effectiveMessages = messagesWithTrailingReminder(messages, reminder: trailingReminder)
 
         var inputItems: [[String: Any]] = []
-        for msg in messages {
+        for msg in effectiveMessages {
             let combinedText = mergedMessageText(for: msg)
             let attachments = msg.attachments ?? []
-            let imageAttachments = attachments.filter { $0.kind == .image && ($0.imageDataBase64?.isEmpty == false) }
+            let imageAttachments = attachments.filter { $0.hasImagePayload }
+            let pdfAttachments = attachments.filter { $0.hasPDFBinaryPayload }
 
             switch msg.role {
             case .user:
-                if !imageAttachments.isEmpty {
+                if !imageAttachments.isEmpty || !pdfAttachments.isEmpty {
                     var contentParts: [[String: Any]] = []
                     let textBody = combinedText.trimmingCharacters(in: .whitespacesAndNewlines)
                     contentParts.append([
                         "type": "input_text",
-                        "text": textBody.isEmpty ? "请分析上传的图片内容" : textBody
+                        "text": textBody.isEmpty ? "请分析上传的附件内容" : textBody
                     ])
+                    for pdf in pdfAttachments {
+                        if let b64 = pdf.resolvedImageBase64() {
+                            contentParts.append([
+                                "type": "input_file",
+                                "filename": pdf.fileName,
+                                "file_data": "data:application/pdf;base64,\(b64)"
+                            ])
+                        }
+                    }
                     for img in imageAttachments {
-                        if let b64 = img.imageDataBase64 {
+                        if let b64 = img.resolvedImageBase64() {
                             contentParts.append([
                                 "type": "input_image",
                                 "image_url": "data:\(img.mimeType);base64,\(b64)"
@@ -1752,6 +1948,21 @@ class OpenAIService {
                     "call_id": msg.toolCallId ?? "",
                     "output": combinedText
                 ])
+                if !imageAttachments.isEmpty {
+                    var obsParts: [[String: Any]] = [[
+                        "type": "input_text",
+                        "text": "上述工具返回了 \(imageAttachments.count) 张图片输出："
+                    ]]
+                    for img in imageAttachments {
+                        if let b64 = img.resolvedImageBase64() {
+                            obsParts.append([
+                                "type": "input_image",
+                                "image_url": "data:\(img.mimeType);base64,\(b64)"
+                            ])
+                        }
+                    }
+                    inputItems.append(["role": "user", "content": obsParts])
+                }
             }
         }
 
@@ -1795,9 +2006,11 @@ class OpenAIService {
         var payload: [String: Any] = [
             "model": settings.modelName,
             "input": inputItems,
-            "temperature": settings.temperature,
             "stream": true
         ]
+        if !Self.shouldOmitTemperature(modelName: settings.modelName) {
+            payload["temperature"] = settings.temperature
+        }
         if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             payload["instructions"] = systemPrompt
         }
@@ -1811,24 +2024,224 @@ class OpenAIService {
             payload["include"] = ["web_search_call.action.sources"]
         }
         let lowerModel = settings.modelName.lowercased()
-        if lowerModel.contains("gemini") || lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.contains("gpt-5") || lowerModel.contains("reason") || lowerModel.contains("think") || lowerModel.contains("r1") {
-            payload["reasoning"] = ["summary": "auto"]
+        var reasoningObj: [String: Any] = [:]
+        if settings.reasoningEffort != .auto {
+            reasoningObj["effort"] = settings.reasoningEffort.rawValue
+            reasoningObj["summary"] = "auto"
+        } else if lowerModel.contains("gemini") || lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.contains("gpt-5") || lowerModel.contains("reason") || lowerModel.contains("think") || lowerModel.contains("r1") {
+            reasoningObj["summary"] = "auto"
+        }
+        if !reasoningObj.isEmpty {
+            payload["reasoning"] = reasoningObj
         }
 
         return (payload, webSearchSummary)
+    }
+
+    private func buildAnthropicPayload(
+        settings: OpenAISettings,
+        messages: [ChatMessage],
+        tools: [[String: Any]]?,
+        extraSystemNotice: String?,
+        trailingReminder: String?
+    ) -> (payload: [String: Any], webSearchSummary: String?) {
+        let systemPrompt = mergedSystemInstructions(
+            settings: settings,
+            extraSystemNotice: extraSystemNotice,
+            contextNotice: nil
+        )
+        let effectiveMessages = messagesWithTrailingReminder(messages, reminder: trailingReminder)
+
+        var anthropicMessages: [[String: Any]] = []
+
+        func appendAnthropicMessage(role: String, blocks: [[String: Any]]) {
+            guard !blocks.isEmpty else { return }
+            if let lastIdx = anthropicMessages.indices.last,
+               (anthropicMessages[lastIdx]["role"] as? String) == role,
+               var existingBlocks = anthropicMessages[lastIdx]["content"] as? [[String: Any]] {
+                existingBlocks.append(contentsOf: blocks)
+                anthropicMessages[lastIdx]["content"] = existingBlocks
+            } else {
+                anthropicMessages.append([
+                    "role": role,
+                    "content": blocks
+                ])
+            }
+        }
+
+        for msg in effectiveMessages {
+            let combinedText = mergedMessageText(for: msg)
+            let attachments = msg.attachments ?? []
+            let imageAttachments = attachments.filter { $0.hasImagePayload }
+            let pdfAttachments = attachments.filter { $0.hasPDFBinaryPayload }
+
+            switch msg.role {
+            case .system:
+                if !combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    appendAnthropicMessage(role: "user", blocks: [["type": "text", "text": combinedText]])
+                }
+            case .user:
+                var blocks: [[String: Any]] = []
+                for pdf in pdfAttachments {
+                    if let b64 = pdf.resolvedImageBase64() {
+                        blocks.append([
+                            "type": "document",
+                            "source": [
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": b64
+                            ]
+                        ])
+                    }
+                }
+                for img in imageAttachments {
+                    if let b64 = img.resolvedImageBase64() {
+                        blocks.append([
+                            "type": "image",
+                            "source": [
+                                "type": "base64",
+                                "media_type": img.mimeType,
+                                "data": b64
+                            ]
+                        ])
+                    }
+                }
+                let trimmed = combinedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty || blocks.isEmpty {
+                    blocks.append([
+                        "type": "text",
+                        "text": trimmed.isEmpty ? "请分析上传的附件内容" : combinedText
+                    ])
+                }
+                appendAnthropicMessage(role: "user", blocks: blocks)
+            case .assistant:
+                var blocks: [[String: Any]] = []
+                if let r = msg.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !r.isEmpty,
+                   let sig = msg.toolCalls?.first?.thoughtSignature,
+                   !sig.isEmpty {
+                    blocks.append([
+                        "type": "thinking",
+                        "thinking": r,
+                        "signature": sig
+                    ])
+                }
+                if !combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    blocks.append(["type": "text", "text": combinedText])
+                }
+                if let toolCalls = msg.toolCalls {
+                    for tc in toolCalls {
+                        let inputObj: Any = {
+                            if let data = tc.arguments.data(using: .utf8),
+                               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                                return parsed
+                            }
+                            return [String: Any]()
+                        }()
+                        blocks.append([
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": inputObj
+                        ])
+                    }
+                }
+                appendAnthropicMessage(role: "assistant", blocks: blocks)
+            case .tool:
+                var toolContentBlocks: [[String: Any]] = []
+                if !combinedText.isEmpty {
+                    toolContentBlocks.append(["type": "text", "text": combinedText])
+                }
+                for img in imageAttachments {
+                    if let b64 = img.resolvedImageBase64() {
+                        toolContentBlocks.append([
+                            "type": "image",
+                            "source": [
+                                "type": "base64",
+                                "media_type": img.mimeType,
+                                "data": b64
+                            ]
+                        ])
+                    }
+                }
+                let resultPayload: Any = toolContentBlocks.count == 1 && toolContentBlocks[0]["type"] as? String == "text"
+                    ? (toolContentBlocks[0]["text"] as? String ?? combinedText)
+                    : (toolContentBlocks.isEmpty ? combinedText : toolContentBlocks)
+                appendAnthropicMessage(role: "user", blocks: [[
+                    "type": "tool_result",
+                    "tool_use_id": msg.toolCallId ?? "",
+                    "content": resultPayload
+                ]])
+            }
+        }
+
+        var anthropicTools: [[String: Any]] = []
+        if let tools {
+            for tool in tools {
+                guard (tool["type"] as? String) == "function",
+                      let fn = tool["function"] as? [String: Any],
+                      let name = fn["name"] as? String else { continue }
+                var entry: [String: Any] = [
+                    "name": name,
+                    "input_schema": (fn["parameters"] as? [String: Any]) ?? ["type": "object", "properties": [String: Any]()]
+                ]
+                if let desc = fn["description"] as? String, !desc.isEmpty {
+                    entry["description"] = desc
+                }
+                anthropicTools.append(entry)
+            }
+            if !anthropicTools.isEmpty {
+                anthropicTools[anthropicTools.count - 1]["cache_control"] = ["type": "ephemeral"]
+            }
+        }
+
+        var thinkingBudget = 0
+        switch settings.reasoningEffort {
+        case .auto: thinkingBudget = 0
+        case .low: thinkingBudget = 2_048
+        case .medium: thinkingBudget = 8_192
+        case .high: thinkingBudget = 16_384
+        }
+
+        var payload: [String: Any] = [
+            "model": settings.modelName,
+            "messages": anthropicMessages,
+            "max_tokens": max(8_192, thinkingBudget + 4_096),
+            "stream": true
+        ]
+        if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["system"] = [[
+                "type": "text",
+                "text": systemPrompt,
+                "cache_control": ["type": "ephemeral"]
+            ]]
+        }
+        if !anthropicTools.isEmpty {
+            payload["tools"] = anthropicTools
+        }
+        if thinkingBudget > 0 {
+            payload["thinking"] = [
+                "type": "enabled",
+                "budget_tokens": thinkingBudget
+            ]
+        } else {
+            payload["temperature"] = min(1.0, max(0.0, settings.temperature))
+        }
+        return (payload, nil)
     }
 
     private func buildOpenAIMessages(
         settings: OpenAISettings,
         messages: [ChatMessage],
         extraSystemNotice: String?,
-        contextNotice: String?
+        trailingReminder: String?
     ) -> [[String: Any]] {
         let systemPrompt = mergedSystemInstructions(
             settings: settings,
             extraSystemNotice: extraSystemNotice,
-            contextNotice: contextNotice
+            contextNotice: nil
         )
+        let effectiveMessages = messagesWithTrailingReminder(messages, reminder: trailingReminder)
 
         var openAIMessages: [[String: Any]] = []
         if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1838,10 +2251,10 @@ class OpenAIService {
             ])
         }
 
-        for msg in messages {
+        for msg in effectiveMessages {
             let combinedText = mergedMessageText(for: msg)
             let attachments = msg.attachments ?? []
-            let imageAttachments = attachments.filter { $0.kind == .image && ($0.imageDataBase64?.isEmpty == false) }
+            let imageAttachments = attachments.filter { $0.hasImagePayload }
 
             var m: [String: Any] = [
                 "role": msg.role.rawValue
@@ -1855,7 +2268,7 @@ class OpenAIService {
                     "text": textBody.isEmpty ? "请分析上传的图片内容" : textBody
                 ])
                 for img in imageAttachments {
-                    if let b64 = img.imageDataBase64 {
+                    if let b64 = img.resolvedImageBase64() {
                         contentParts.append([
                             "type": "image_url",
                             "image_url": [
@@ -1894,6 +2307,27 @@ class OpenAIService {
                 m["tool_call_id"] = toolCallId
             }
             openAIMessages.append(m)
+
+            if msg.role == .tool && !imageAttachments.isEmpty {
+                var obsParts: [[String: Any]] = [[
+                    "type": "text",
+                    "text": "上述工具返回了 \(imageAttachments.count) 张图片输出："
+                ]]
+                for img in imageAttachments {
+                    if let b64 = img.resolvedImageBase64() {
+                        obsParts.append([
+                            "type": "image_url",
+                            "image_url": [
+                                "url": "data:\(img.mimeType);base64,\(b64)"
+                            ]
+                        ])
+                    }
+                }
+                openAIMessages.append([
+                    "role": "user",
+                    "content": obsParts
+                ])
+            }
         }
         return openAIMessages
     }
@@ -2050,6 +2484,58 @@ class OpenAIService {
                     let args = (item["arguments"] as? String) ?? (item["input"] as? String) ?? "{}"
                     if !name.isEmpty {
                         items.append(ToolCallItem(id: id, name: name, arguments: args, result: nil, isExecuting: false, error: nil))
+                    }
+                }
+            }
+
+            let finalContent = contentParts.joined()
+            let finalReasoning = reasoningParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (
+                finalContent.isEmpty ? nil : finalContent,
+                finalReasoning.isEmpty ? nil : finalReasoning,
+                items.isEmpty ? nil : items
+            )
+        }
+
+        if let blocks = json["content"] as? [[String: Any]] {
+            var contentParts: [String] = []
+            var reasoningParts: [String] = []
+            var thinkingSig: String? = nil
+            var items: [ToolCallItem] = []
+
+            for block in blocks {
+                let blockType = block["type"] as? String ?? ""
+                if blockType == "text", let text = block["text"] as? String {
+                    contentParts.append(text)
+                } else if blockType == "thinking", let thinking = block["thinking"] as? String {
+                    reasoningParts.append(thinking)
+                    if let sig = block["signature"] as? String, !sig.isEmpty {
+                        thinkingSig = sig
+                    }
+                } else if blockType == "tool_use" {
+                    let id = (block["id"] as? String) ?? "toolu_\(items.count)"
+                    let name = (block["name"] as? String) ?? ""
+                    let args: String = {
+                        if let input = block["input"],
+                           JSONSerialization.isValidJSONObject(input),
+                           let data = try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys]),
+                           let str = String(data: data, encoding: .utf8) {
+                            return str
+                        }
+                        return "{}"
+                    }()
+                    if !name.isEmpty {
+                        items.append(
+                            ToolCallItem(
+                                id: id,
+                                name: name,
+                                arguments: args,
+                                result: nil,
+                                isExecuting: false,
+                                error: nil,
+                                thoughtSignature: items.isEmpty ? thinkingSig : nil
+                            )
+                        )
                     }
                 }
             }
