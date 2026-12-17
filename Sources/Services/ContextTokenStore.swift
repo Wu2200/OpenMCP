@@ -25,20 +25,46 @@ enum ContextTokenEvent {
 final class ContextTokenStore: ObservableObject {
     static let shared = ContextTokenStore()
 
-    /// Formats a token count compactly using `K` below 10k and `万` from 10k upward.
+    /// Formats a token count strictly in `万` (10,000-unit), e.g. `0.3万`, `7.1万`, `100万`.
     static func formatCompactCount(_ value: Int) -> String {
         let clamped = max(0, value)
-        if clamped < 1_000 {
-            return "\(clamped)"
+        if clamped == 0 {
+            return "0万"
         }
         if clamped < 10_000 {
-            let rounded = min(9.9, (Double(clamped) / 1_000.0 * 10.0).rounded() / 10.0)
-            return String(format: "%.1fK", rounded)
+            return formatWanNumber(clamped, fractionDigits: 2) + "万"
         }
-        if clamped < 999_500 {
-            return String(format: "%.1f万", Double(clamped) / 10_000.0)
+        return formatWanNumber(clamped, fractionDigits: 1) + "万"
+    }
+
+    /// Formats a token count in `万` with up to 2 decimal places for detail views.
+    static func formatDetailWanCount(_ value: Int) -> String {
+        let clamped = max(0, value)
+        if clamped == 0 {
+            return "0万"
         }
-        return String(format: "%.0f万", Double(clamped) / 10_000.0)
+        return formatWanNumber(clamped, fractionDigits: 2) + "万"
+    }
+
+    static func formatWanNumber(_ value: Int, fractionDigits: Int = 2) -> String {
+        let clamped = max(0, value)
+        if clamped == 0 {
+            return "0"
+        }
+        let wan = Double(clamped) / 10_000.0
+        var formatted = String(format: "%.\(fractionDigits)f", wan)
+        if formatted.contains(".") {
+            while formatted.hasSuffix("0") {
+                formatted.removeLast()
+            }
+            if formatted.hasSuffix(".") {
+                formatted.removeLast()
+            }
+        }
+        if formatted == "0" {
+            return fractionDigits >= 2 ? "<0.01" : "<0.1"
+        }
+        return formatted
     }
 
     struct Entry: Codable, Equatable {
