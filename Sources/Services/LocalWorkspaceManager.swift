@@ -134,6 +134,13 @@ private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
         lock.unlock()
         return v
     }
+
+    func removeBucket(for conversationId: String?) {
+        let key = Self.scopeKey(for: conversationId)
+        lock.lock()
+        buckets.removeValue(forKey: key)
+        lock.unlock()
+    }
 }
 
 struct WorkspaceFileItem: Identifiable, Equatable, Hashable {
@@ -233,6 +240,14 @@ final class LocalWorkspaceManager: ObservableObject {
             return filesByConversation[id] ?? []
         }
         return legacyFiles
+    }
+
+    func deleteWorkspace(for conversationId: String) {
+        guard let safeId = Self.normalizedConversationId(conversationId) else { return }
+        let dirURL = Self.rootURL(for: safeId)
+        try? FileManager.default.removeItem(at: dirURL)
+        filesByConversation.removeValue(forKey: safeId)
+        WorkspaceMetadataCacheBox.shared.removeBucket(for: safeId)
     }
 
     nonisolated static func formatByteSize(_ byteCount: Int) -> String {
