@@ -24,6 +24,8 @@ struct SettingsView: View {
         case contextWindow
         case systemPrompt
         case webSearchCustomJSON
+        case webSearchRulePattern(String)
+        case webSearchRuleCustomJSON(String)
         case modelSearch
         case customModel
     }
@@ -78,6 +80,17 @@ struct SettingsView: View {
         )
     }
 
+    private var activeWebSearchEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { storage.settings.isWebSearchEnabled },
+            set: { newValue in
+                storage.settings.updateActiveProfile { profile in
+                    profile.webSearchEnabled = newValue
+                }
+            }
+        )
+    }
+
     private var activeWebSearchModeBinding: Binding<WebSearchInjectionMode> {
         Binding(
             get: { storage.settings.webSearchMode },
@@ -100,13 +113,40 @@ struct SettingsView: View {
         )
     }
 
-    private var isValidCustomWebSearchJSON: Bool {
-        let trimmed = storage.settings.webSearchCustomJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func isValidWebSearchJSON(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let data = trimmed.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
         return !obj.isEmpty
+    }
+
+    private func addWebSearchRule(defaultPattern: String = "gemini*") {
+        dismissKeyboard()
+        let newRule = WebSearchModelRule(
+            isEnabled: true,
+            modelPattern: defaultPattern,
+            mode: storage.settings.webSearchMode,
+            customJSON: storage.settings.webSearchCustomJSON
+        )
+        storage.settings.updateActiveProfile { profile in
+            profile.webSearchRules.append(newRule)
+        }
+    }
+
+    private func updateWebSearchRule(id: String, _ mutate: (inout WebSearchModelRule) -> Void) {
+        storage.settings.updateActiveProfile { profile in
+            guard let idx = profile.webSearchRules.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&profile.webSearchRules[idx])
+        }
+    }
+
+    private func removeWebSearchRule(id: String) {
+        dismissKeyboard()
+        storage.settings.updateActiveProfile { profile in
+            profile.webSearchRules.removeAll { $0.id == id }
+        }
     }
 
     private let customSoftSwatches: [(name: String, bg: String, accent: String)] = [
@@ -750,84 +790,294 @@ struct SettingsView: View {
             Divider()
                 .overlay(theme.border)
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(theme.accent)
-                    Text("联网搜索参数注入")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(theme.primaryText)
-                    Spacer()
-                    Menu {
-                        ForEach(WebSearchInjectionMode.allCases) { mode in
-                            Button(action: {
-                                dismissKeyboard()
-                                activeWebSearchModeBinding.wrappedValue = mode
-                            }) {
-                                HStack {
-                                    Text(mode.displayName)
-                                    if storage.settings.webSearchMode == mode {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: activeWebSearchEnabledBinding) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(storage.settings.isWebSearchEnabled ? theme.accent : theme.secondaryText)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("联网搜索参数注入")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(theme.primaryText)
+                            Text("在设置中按接口或模型规则（如 gemini*）自动注入请求参数")
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.mutedText)
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(storage.settings.webSearchMode.shortLabel)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(theme.accent)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(theme.accent)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(theme.accent.opacity(0.12))
-                        .clipShape(Capsule())
                     }
                 }
+                .tint(theme.accent)
 
-                Text("\(storage.settings.webSearchMode.previewDescription)。在对话底栏点击 🌐 图标开启后，发送请求时将自动注入此配置。")
-                    .font(.system(size: 11))
-                    .foregroundColor(theme.mutedText)
-                    .fixedSize(horizontal: false, vertical: true)
+                if storage.settings.isWebSearchEnabled {
+                    let rules = storage.settings.webSearchRules
+                    let activeModels = storage.settings.enabledModels
 
-                if storage.settings.webSearchMode == .customJSON {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("自定义注入 JSON 对象")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(theme.secondaryText)
-                            Spacer()
-                            HStack(spacing: 4) {
-                                Image(systemName: isValidCustomWebSearchJSON ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                Text(isValidCustomWebSearchJSON ? "JSON 格式有效" : "请输入非空 JSON 对象")
+                    if rules.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text("全部模型默认方式")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(theme.secondaryText)
+                                Spacer()
+                                Menu {
+                                    ForEach(WebSearchInjectionMode.allCases) { mode in
+                                        Button(action: {
+                                            dismissKeyboard()
+                                            activeWebSearchModeBinding.wrappedValue = mode
+                                        }) {
+                                            HStack {
+                                                Text(mode.displayName)
+                                                if storage.settings.webSearchMode == mode {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(storage.settings.webSearchMode.shortLabel)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(theme.accent)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundColor(theme.accent)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(theme.accent.opacity(0.12))
+                                    .clipShape(Capsule())
+                                }
                             }
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(isValidCustomWebSearchJSON ? theme.accent : .orange)
+
+                            Text("\(storage.settings.webSearchMode.previewDescription)。未添加模型规则时对本接口全部模型生效；添加规则后将仅对匹配规则的模型注入。")
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.mutedText)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if storage.settings.webSearchMode == .customJSON {
+                                let valid = isValidWebSearchJSON(storage.settings.webSearchCustomJSON)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("自定义注入 JSON 对象")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundColor(theme.secondaryText)
+                                        Spacer()
+                                        HStack(spacing: 4) {
+                                            Image(systemName: valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                            Text(valid ? "JSON 格式有效" : "请输入非空 JSON 对象")
+                                        }
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(valid ? theme.accent : .orange)
+                                    }
+
+                                    TextField("{\"enable_search\": true}", text: activeWebSearchCustomJSONBinding, axis: .vertical)
+                                        .lineLimit(2...6)
+                                        .focused($focusedField, equals: .webSearchCustomJSON)
+                                        .textInputAutocapitalization(.never)
+                                        .disableAutocorrection(true)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .foregroundColor(theme.primaryText)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                                        .background(theme.elevatedBackground)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(focusedField == .webSearchCustomJSON ? theme.accent : theme.border.opacity(0.6), lineWidth: 1)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .onTapGesture {
+                                            focusedField = .webSearchCustomJSON
+                                        }
+                                }
+                            }
+
+                            Button(action: { addWebSearchRule(defaultPattern: "gemini*") }) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus.circle.fill")
+                                    Text("添加模型匹配规则（如 gemini*）")
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
                         }
-
-                        TextField("{\"enable_search\": true}", text: activeWebSearchCustomJSONBinding, axis: .vertical)
-                            .lineLimit(2...6)
-                            .focused($focusedField, equals: .webSearchCustomJSON)
-                            .textInputAutocapitalization(.never)
-                            .disableAutocorrection(true)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundColor(theme.primaryText)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                            .background(theme.elevatedBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(focusedField == .webSearchCustomJSON ? theme.accent : theme.border.opacity(0.6), lineWidth: 1)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .onTapGesture {
-                                focusedField = .webSearchCustomJSON
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("模型匹配规则（按顺序优先匹配，逗号分隔多规则）")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.secondaryText)
+                                Spacer()
                             }
+
+                            ForEach(rules) { rule in
+                                let matched = rule.matchedModels(in: activeModels)
+                                let patternBinding = Binding<String>(
+                                    get: { rule.modelPattern },
+                                    set: { newPattern in
+                                        updateWebSearchRule(id: rule.id) { $0.modelPattern = newPattern }
+                                    }
+                                )
+                                let enabledBinding = Binding<Bool>(
+                                    get: { rule.isEnabled },
+                                    set: { newEnabled in
+                                        updateWebSearchRule(id: rule.id) { $0.isEnabled = newEnabled }
+                                    }
+                                )
+                                let modeBinding = Binding<WebSearchInjectionMode>(
+                                    get: { rule.mode },
+                                    set: { newMode in
+                                        updateWebSearchRule(id: rule.id) { $0.mode = newMode }
+                                    }
+                                )
+                                let jsonBinding = Binding<String>(
+                                    get: { rule.customJSON },
+                                    set: { newJSON in
+                                        updateWebSearchRule(id: rule.id) { $0.customJSON = newJSON }
+                                    }
+                                )
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Toggle("", isOn: enabledBinding)
+                                            .labelsHidden()
+                                            .tint(theme.accent)
+
+                                        TextField("gemini*, gpt-4o*", text: patternBinding)
+                                            .focused($focusedField, equals: .webSearchRulePattern(rule.id))
+                                            .textInputAutocapitalization(.never)
+                                            .disableAutocorrection(true)
+                                            .submitLabel(.done)
+                                            .onSubmit { focusedField = nil }
+                                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                            .foregroundColor(rule.isEnabled ? theme.primaryText : theme.mutedText)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 6)
+                                            .background(theme.cardBackground)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .stroke(focusedField == .webSearchRulePattern(rule.id) ? theme.accent : theme.border.opacity(0.6), lineWidth: 1)
+                                            )
+
+                                        Button(action: { removeWebSearchRule(id: rule.id) }) {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundColor(.red.opacity(0.8))
+                                                .frame(width: 28, height: 28)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    HStack(spacing: 8) {
+                                        Menu {
+                                            ForEach(WebSearchInjectionMode.allCases) { mode in
+                                                Button(action: {
+                                                    dismissKeyboard()
+                                                    modeBinding.wrappedValue = mode
+                                                }) {
+                                                    HStack {
+                                                        Text(mode.displayName)
+                                                        if rule.mode == mode {
+                                                            Image(systemName: "checkmark")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(rule.mode.shortLabel)
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                                    .foregroundColor(theme.accent)
+                                                Image(systemName: "chevron.up.chevron.down")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundColor(theme.accent)
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(theme.accent.opacity(0.12))
+                                            .clipShape(Capsule())
+                                        }
+
+                                        Spacer(minLength: 4)
+
+                                        Text(matched.isEmpty ? "未匹配已启用模型" : "匹配 \(matched.count) 个已启用模型")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(matched.isEmpty ? theme.mutedText : theme.accent)
+                                            .lineLimit(1)
+                                    }
+
+                                    if rule.mode == .customJSON {
+                                        let ruleJSONValid = isValidWebSearchJSON(rule.customJSON)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack {
+                                                Text("自定义 JSON")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundColor(theme.secondaryText)
+                                                Spacer()
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: ruleJSONValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                                    Text(ruleJSONValid ? "有效" : "格式无效")
+                                                }
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundColor(ruleJSONValid ? theme.accent : .orange)
+                                            }
+
+                                            TextField("{\"web_search_options\": {\"search_context_size\": \"medium\"}}", text: jsonBinding, axis: .vertical)
+                                                .lineLimit(2...5)
+                                                .focused($focusedField, equals: .webSearchRuleCustomJSON(rule.id))
+                                                .textInputAutocapitalization(.never)
+                                                .disableAutocorrection(true)
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundColor(theme.primaryText)
+                                                .padding(8)
+                                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                                .background(theme.cardBackground)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .stroke(focusedField == .webSearchRuleCustomJSON(rule.id) ? theme.accent : theme.border.opacity(0.6), lineWidth: 1)
+                                                )
+                                        }
+                                    }
+
+                                    if !matched.isEmpty {
+                                        let previewList = matched.prefix(3).joined(separator: ", ")
+                                        let suffix = matched.count > 3 ? " 等 \(matched.count) 个" : ""
+                                        Text("\(rule.mode.previewDescription) · 命中：\(previewList)\(suffix)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(theme.mutedText)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else {
+                                        Text(rule.mode.previewDescription)
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(theme.mutedText)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .padding(10)
+                                .background(theme.elevatedBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(theme.border.opacity(0.65), lineWidth: 1)
+                                )
+                            }
+
+                            Button(action: { addWebSearchRule(defaultPattern: "gpt-4o*, o3*") }) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus.circle.fill")
+                                    Text("添加匹配规则")
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                                .padding(.top, 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
