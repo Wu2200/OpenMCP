@@ -254,7 +254,7 @@ struct ActiveStreamingAssistantView: View {
         let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedReasoning = currentReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasNonPlanTools = turn.toolCalls.contains { !TaskPlanTools.isTaskPlanTool($0.name) }
-        let hasProcess = hasNonPlanTools || !trimmedReasoning.isEmpty || turn.didWebSearch
+        let hasProcess = hasNonPlanTools || !trimmedReasoning.isEmpty
         let isPureThinking = trimmedText.isEmpty && !hasProcess
         let isCurrentlyStreamingReasoning = streamingState.isStreamingReasoning || (trimmedText.isEmpty && !trimmedReasoning.isEmpty)
 
@@ -279,9 +279,6 @@ struct ActiveStreamingAssistantView: View {
                     liveReasoningStartDate: isCurrentlyStreamingReasoning ? streamingState.activeReasoningStartTime : nil,
                     isLiveGenerating: true,
                     liveStatusText: statusText,
-                    didWebSearch: turn.didWebSearch,
-                    webSearchSourceCount: turn.webSearchSourceCount,
-                    webSearchQueries: turn.webSearchQueries,
                     hasBodyText: !trimmedText.isEmpty,
                     totalDurationSeconds: nil,
                     startDate: thinkingStartTime ?? turn.createdAt,
