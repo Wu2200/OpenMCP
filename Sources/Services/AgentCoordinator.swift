@@ -230,6 +230,7 @@ class AgentCoordinator: ObservableObject {
     @Published var errorMessage: String? = nil
     @Published var thinkingStartTime: Date? = nil
     @Published var isCompacting: Bool = false
+    @Published var compactionProgressText: String? = nil
     @Published var compactionError: String? = nil
     @Published var lastCompactionNotice: String? = nil
 
@@ -310,25 +311,45 @@ class AgentCoordinator: ObservableObject {
         activeCompactionToken = nil
         compactionTask = nil
         isCompacting = false
+        compactionProgressText = nil
         if !isGenerating {
             releaseAfterGeneration(conversationId)
         }
     }
 
-    static func canCompactConversation(_ messages: [ChatMessage]) -> Bool {
-        let nonEmpty = messages.filter {
+    static func canCompactConversation(
+        _ messages: [ChatMessage],
+        checkpoint: CompactionCheckpoint? = nil
+    ) -> Bool {
+        let activeMessages: [ChatMessage]
+        let hasPriorCheckpoint: Bool
+        if let cp = checkpoint,
+           let cpIdx = messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
+            hasPriorCheckpoint = true
+            let tailStart = cpIdx + 1
+            activeMessages = tailStart < messages.count ? Array(messages[tailStart...]) : []
+        } else {
+            hasPriorCheckpoint = false
+            activeMessages = messages
+        }
+
+        let nonEmpty = activeMessages.filter {
             !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !($0.attachments ?? []).isEmpty
                 || !($0.toolCalls ?? []).isEmpty
         }
         guard nonEmpty.count >= 2 else { return false }
         let turns = ContextPruner.turnRanges(in: nonEmpty)
-        if turns.count == 1,
+        if !hasPriorCheckpoint,
+           turns.count == 1,
            let first = nonEmpty.first,
            first.id.hasPrefix(compactedUserMessageIdPrefix) {
             return false
         }
-        return true
+        if turns.count >= 2 {
+            return true
+        }
+        return hasPriorCheckpoint && ContextPruner.estimatedMessageTokens(nonEmpty) >= 4_000
     }
 
     func startCompactConversation(
@@ -338,20 +359,22 @@ class AgentCoordinator: ObservableObject {
     ) {
         guard activeGenerationToken == nil, !isGenerating, activeCompactionToken == nil, !isCompacting else { return }
         guard let conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
-              Self.canCompactConversation(conversation.messages) else { return }
+              Self.canCompactConversation(conversation.messages, checkpoint: conversation.compactionCheckpoint) else { return }
 
         compactionError = nil
         lastCompactionNotice = nil
+        compactionProgressText = nil
         isCompacting = true
         let token = UUID()
         activeCompactionToken = token
         retainForActiveGeneration(conversationId)
         compactionTask = Task { @MainActor in
             defer { completeCompactionTask(token: token, conversationId: conversationId) }
-            await performCompactConversation(
+            _ = await performCompactConversation(
                 conversationId: conversationId,
                 settings: settings,
-                servers: servers
+                servers: servers,
+                isAutomatic: false
             )
         }
     }
@@ -362,105 +385,154 @@ class AgentCoordinator: ObservableObject {
         compactionTask?.cancel()
         compactionTask = nil
         isCompacting = false
+        compactionProgressText = nil
         compactionError = nil
     }
 
+    @discardableResult
     private func performCompactConversation(
         conversationId: String,
         settings: OpenAISettings,
-        servers: [MCPServer]
-    ) async {
+        servers: [MCPServer],
+        isAutomatic: Bool
+    ) async -> Bool {
         guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }),
-              Self.canCompactConversation(conversation.messages) else {
-            return
+              Self.canCompactConversation(conversation.messages, checkpoint: conversation.compactionCheckpoint) else {
+            return false
         }
 
         let effectiveSettings = settings.resolvedSettings(for: conversation)
-        let allMessages = conversation.messages
-        let turns = ContextPruner.turnRanges(in: allMessages)
-
-        let messagesToCompact: [ChatMessage]
-        let keptTail: [ChatMessage]
-        if turns.count >= 3, let lastRange = turns.last {
-            let tailSlice = Array(allMessages[lastRange])
-            let tailTokens = ContextPruner.estimatedMessageTokens(tailSlice)
-            let totalTokens = max(1, ContextPruner.estimatedMessageTokens(allMessages))
-            if tailTokens <= 2_500 && Double(tailTokens) < Double(totalTokens) * 0.35 {
-                messagesToCompact = Array(allMessages[0..<lastRange.lowerBound])
-                keptTail = tailSlice
-            } else {
-                messagesToCompact = allMessages
-                keptTail = []
-            }
-        } else {
-            messagesToCompact = allMessages
-            keptTail = []
-        }
-
-        guard !messagesToCompact.isEmpty else { return }
-
-        let beforeTokens = ContextTokenStore.shared.entries[conversationId]?.count
-            ?? ContextPruner.estimatedMessageTokens(allMessages)
-
         let contextLimit = ContextPruner.effectiveContextLimit(for: effectiveSettings)
         let inputBudget = ContextPruner.inputBudgetTokens(for: contextLimit)
-        let transcript = ContextPruner.compactionTranscript(for: messagesToCompact, inputBudgetTokens: inputBudget)
 
-        guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            compactionError = "当前对话没有可用于总结的文本内容。"
-            return
+        guard let plan = ContextPruner.makeCompactionPlan(
+            messages: conversation.messages,
+            checkpoint: conversation.compactionCheckpoint,
+            inputBudgetTokens: inputBudget
+        ) else {
+            if !isAutomatic {
+                compactionError = "当前新增对话内容不足，暂无需继续压缩。"
+            }
+            return false
         }
+
+        let chunks = ContextPruner.compactionTranscriptChunks(
+            for: plan.newlyCompactedMessages,
+            inputBudgetTokens: inputBudget
+        )
+        guard !chunks.isEmpty else {
+            if !isAutomatic {
+                compactionError = "当前对话没有可用于总结的文本内容。"
+            }
+            return false
+        }
+
+        let beforeTokens = ContextTokenStore.shared.entries[conversationId]?.count
+            ?? ContextPruner.estimatedMessageTokens(conversation.effectiveModelMessages)
 
         var compactionSettings = effectiveSettings
         compactionSettings.temperature = 0.2
         compactionSettings.systemPrompt = """
-        你是一个精准的对话上下文压缩助手。请将用户提供的历史对话记录压缩成一份高密度、结构化的中文交接摘要，用于替代原始冗长历史并支持后续继续对话。
+        你是一个精准的对话上下文交接摘要专家。请将历史对话记录压缩成一份高密度、结构化的中文交接摘要，用于替代早期冗长历史并支持后续无损衔接对话。
+
+        请严格按照以下 5 个二级标题输出（某节若无内容则简写“无”）：
+        ## 1. 核心目标与约束
+        - 用户的核心意图、明确要求、偏好及明确禁止事项。
+        ## 2. 已核实事实与关键细节
+        - 精确文件路径、代码标识符（类名/方法名/字段名）、接口参数、配置数值与 URL。
+        ## 3. 已完成事项与阶段结论
+        - 已确认的结论、已完成修改、以及工具调用提炼出的核心结果（过滤重复日志噪音）。
+        ## 4. 未解决报错与排障避坑
+        - 尚未解决的问题、报错原因及已证伪的尝试（避免后续重复踩坑）。
+        ## 5. 当前进度与下一步
+        - 尚未完成的事项及紧接着要执行的下一步操作。
 
         要求：
-        1. 严格保留关键事实、技术决策、约束条件、重要文件路径、代码标识符、接口参数、报错原因及最终结论；
-        2. 若包含工具调用，提炼已查明的关键结果与产物，去掉重复日志与过程噪音；
-        3. 明确列出当前已完成事项与未完成/待确认的下一步；
-        4. 只输出结构化摘要正文，不要包含寒暄、开场白或额外解释。
+        - 严格忠实于原文数字、路径、标识符与错误信息，不得臆造未出现内容；
+        - 若输入中包含“既有交接摘要”，必须将其与新增历史片段合并去重，保留完整连续性；
+        - 只输出结构化摘要正文，不要寒暄或额外开场白。
         """
 
-        let promptMsg = ChatMessage(
-            role: .user,
-            content: "请将以下历史对话记录压缩整理为结构化摘要：\n\n\(transcript)"
-        )
-
         do {
-            let result = try await OpenAIService.shared.streamChatCompletion(
-                settings: compactionSettings,
-                messages: [promptMsg],
-                tools: nil,
-                extraSystemNotice: nil,
-                conversationId: conversationId,
-                conversationTitle: conversation.title,
-                turnId: UUID().uuidString,
-                turnPrompt: "大总结压缩对话",
-                stepIndex: 1
-            )
+            var runningSummary = plan.existingCheckpoint?.summaryContent
+            for (chunkIdx, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
+                if isAutomatic && isCancelledByUser {
+                    return false
+                }
 
-            try Task.checkCancellation()
+                if chunks.count > 1 {
+                    let progressLabel = isAutomatic
+                        ? "上下文接近上限，自动压缩 (\(chunkIdx + 1)/\(chunks.count))"
+                        : "正在分段压缩总结 (\(chunkIdx + 1)/\(chunks.count))"
+                    compactionProgressText = progressLabel
+                    if isAutomatic {
+                        statusText = progressLabel
+                    }
+                } else if isAutomatic {
+                    statusText = "上下文接近上限，正在自动总结"
+                }
 
-            guard let rawSummary = result.content?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawSummary.isEmpty else {
-                compactionError = "模型未返回有效总结内容，原始对话已保留。"
-                return
+                let promptBody: String
+                if let prev = runningSummary, !prev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    promptBody = """
+                    【既有交接摘要】
+                    \(prev)
+
+                    【新增历史片段（第 \(chunkIdx + 1)/\(chunks.count) 段）】
+                    \(chunk)
+
+                    请将上述新增历史片段中的关键信息合并进既有交接摘要，去除重复并更新进度与下一步，输出完整的新版 5 段结构化交接摘要：
+                    """
+                } else {
+                    promptBody = "请将以下历史对话记录整理为完整的 5 段结构化交接摘要：\n\n\(chunk)"
+                }
+
+                let promptMsg = ChatMessage(role: .user, content: promptBody)
+                let result = try await OpenAIService.shared.streamChatCompletion(
+                    settings: compactionSettings,
+                    messages: [promptMsg],
+                    tools: nil,
+                    extraSystemNotice: nil,
+                    conversationId: conversationId,
+                    conversationTitle: conversation.title,
+                    turnId: UUID().uuidString,
+                    turnPrompt: isAutomatic ? "自动上下文压缩" : "大总结压缩对话",
+                    stepIndex: chunkIdx + 1
+                )
+
+                try Task.checkCancellation()
+                if isAutomatic && isCancelledByUser {
+                    return false
+                }
+
+                guard let stageSummary = result.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !stageSummary.isEmpty else {
+                    if !isAutomatic {
+                        compactionError = "模型未返回有效总结内容，原始对话已保留。"
+                    }
+                    return false
+                }
+                runningSummary = stageSummary
             }
 
-            let summaryUserMsg = ChatMessage(
-                id: "\(Self.compactedUserMessageIdPrefix)\(UUID().uuidString)",
-                role: .user,
-                content: "【对话压缩摘要】已整理此前 \(messagesToCompact.count) 条消息的关键上下文，请基于以下摘要继续后续对话。"
-            )
-            let summaryAssistantMsg = ChatMessage(
-                id: "\(Self.compactedAssistantMessageIdPrefix)\(UUID().uuidString)",
-                role: .assistant,
-                content: rawSummary
-            )
+            guard let finalSummary = runningSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !finalSummary.isEmpty else {
+                if !isAutomatic {
+                    compactionError = "模型未返回有效总结内容，原始对话已保留。"
+                }
+                return false
+            }
 
-            conversation.messages = [summaryUserMsg, summaryAssistantMsg] + keptTail
+            if let latestConv = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) {
+                conversation = latestConv
+            }
+
+            conversation.compactionCheckpoint = CompactionCheckpoint(
+                compactedThroughMessageId: plan.compactedThroughMessageId,
+                compactedMessageCount: plan.totalCompactedMessageCount,
+                summaryContent: finalSummary
+            )
             conversation.updatedAt = Date()
             DataStorage.shared.updateConversation(conversation, persistImmediately: true)
 
@@ -472,28 +544,42 @@ class AgentCoordinator: ObservableObject {
             )
 
             let afterTokens = ContextTokenStore.shared.entries[conversationId]?.count
-                ?? ContextPruner.estimatedMessageTokens(conversation.messages)
+                ?? ContextPruner.estimatedMessageTokens(conversation.effectiveModelMessages)
             let freedTokens = max(0, beforeTokens - afterTokens)
             let freedLabel = Self.compactTokenDisplay(freedTokens)
+            let prefix = isAutomatic ? "已自动压缩前 " : "已压缩前 "
             let notice = freedTokens > 0
-                ? "已压缩 \(messagesToCompact.count) 条消息，释放 \(freedLabel) tokens"
-                : "已将 \(messagesToCompact.count) 条消息压缩为结构化摘要"
+                ? "\(prefix)\(plan.totalCompactedMessageCount) 条消息（保留最近 \(plan.keptTailCount) 条原文），释放 \(freedLabel)"
+                : "\(prefix)\(plan.totalCompactedMessageCount) 条消息为结构化摘要（原文已保留）"
             lastCompactionNotice = notice
 
             AppLogManager.shared.log(
                 category: .aiStop,
                 level: .info,
-                title: "对话大总结压缩完成",
+                title: isAutomatic ? "自动上下文压缩完成" : "对话大总结压缩完成",
                 summary: notice,
-                details: "压缩消息数: \(messagesToCompact.count)\n保留尾部消息数: \(keptTail.count)\n压缩前估算: \(beforeTokens) tokens\n压缩后估算: \(afterTokens) tokens",
+                details: "分段数: \(chunks.count)\n涵盖原始消息数: \(plan.totalCompactedMessageCount)\n保留近端消息数: \(plan.keptTailCount)\n压缩前估算: \(beforeTokens) tokens\n压缩后估算: \(afterTokens) tokens",
                 conversationId: conversationId,
                 conversationTitle: conversation.title
             )
+            return true
         } catch {
             if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
-                return
+                return false
             }
-            compactionError = "压缩失败：\(error.localizedDescription)"
+            if !isAutomatic {
+                compactionError = "压缩失败：\(error.localizedDescription)"
+            } else {
+                AppLogManager.shared.log(
+                    category: .aiStop,
+                    level: .warning,
+                    title: "自动上下文压缩失败（已回退常规裁剪）",
+                    summary: error.localizedDescription,
+                    conversationId: conversationId,
+                    conversationTitle: conversation.title
+                )
+            }
+            return false
         }
     }
 
@@ -685,6 +771,20 @@ class AgentCoordinator: ObservableObject {
             }
         }
 
+        if let cp = conversation.compactionCheckpoint {
+            if let cpIdx = conversation.messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
+                if cpIdx >= idx {
+                    conversation.compactionCheckpoint = nil
+                } else if conversation.messages[idx].role != .user {
+                    let userIdx = conversation.messages[0...idx].lastIndex(where: { $0.role == .user }) ?? idx
+                    if cpIdx >= userIdx {
+                        conversation.compactionCheckpoint = nil
+                    }
+                }
+            } else {
+                conversation.compactionCheckpoint = nil
+            }
+        }
         conversation.updatedAt = Date()
         DataStorage.shared.updateConversation(conversation)
 
@@ -746,7 +846,46 @@ class AgentCoordinator: ObservableObject {
             ($0["function"] as? [String: Any])?["name"] as? String
         })
         var discoveryAttempts = 0
-        var requestMessages = conversation.messages
+        if effectiveSettings.autoCompactionEnabled,
+           Self.canCompactConversation(conversation.messages, checkpoint: conversation.compactionCheckpoint) {
+            let initialTools = OpenAIService.shared.buildRequestTools(
+                selectedMCPTools: selectedMCPTools,
+                includeDiscoveryTool: useDiscovery,
+                includeLocalWorkspaceTools: true
+            )
+            let initialNotice = Self.combineExtraSystemNotices(
+                mcpCatalogNotice,
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
+                TaskPlanTools.systemNotice
+            )
+            let preflight = ContextPruner.prepare(
+                settings: effectiveSettings,
+                messages: conversation.effectiveModelMessages,
+                tools: initialTools,
+                extraSystemNotice: initialNotice
+            )
+            let ratio = ContextTokenStore.shared.calibrationRatio(for: effectiveSettings)
+            let calibratedEstimate = Int(round(Double(preflight.estimatedInputTokens) * ratio))
+            let anchoredCount = ContextTokenStore.shared.entries[conversationId]?.count ?? 0
+            if preflight.didPrune || Double(max(calibratedEstimate, anchoredCount)) >= Double(inputBudget) * 0.85 {
+                statusText = "上下文接近上限，正在自动总结"
+                _ = await performCompactConversation(
+                    conversationId: conversationId,
+                    settings: effectiveSettings,
+                    servers: servers,
+                    isAutomatic: true
+                )
+                if isCancelledByUser || Task.isCancelled {
+                    return
+                }
+                if let refreshed = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) {
+                    conversation = refreshed
+                }
+                statusText = "等待响应"
+            }
+        }
+
+        var requestMessages = conversation.effectiveModelMessages
         var stepIndex = 0
 
         while true {
