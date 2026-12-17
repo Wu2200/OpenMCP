@@ -17,6 +17,8 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
     var selectedProfileId: String? = nil
     var selectedModelName: String? = nil
     var isWebSearchEnabled: Bool = false
+    var isPinned: Bool = false
+    var customSystemPrompt: String? = nil
     var compactionCheckpoint: CompactionCheckpoint? = nil
 
     var effectiveModelMessages: [ChatMessage] {
@@ -32,6 +34,8 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
         selectedProfileId: String? = nil,
         selectedModelName: String? = nil,
         isWebSearchEnabled: Bool = false,
+        isPinned: Bool = false,
+        customSystemPrompt: String? = nil,
         compactionCheckpoint: CompactionCheckpoint? = nil
     ) {
         self.id = id
@@ -42,6 +46,8 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
         self.selectedProfileId = selectedProfileId
         self.selectedModelName = selectedModelName
         self.isWebSearchEnabled = isWebSearchEnabled
+        self.isPinned = isPinned
+        self.customSystemPrompt = customSystemPrompt
         self.compactionCheckpoint = compactionCheckpoint
     }
 
@@ -55,6 +61,8 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
         self.selectedProfileId = try container.decodeIfPresent(String.self, forKey: .selectedProfileId)
         self.selectedModelName = try container.decodeIfPresent(String.self, forKey: .selectedModelName)
         self.isWebSearchEnabled = try container.decodeIfPresent(Bool.self, forKey: .isWebSearchEnabled) ?? false
+        self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.customSystemPrompt = try container.decodeIfPresent(String.self, forKey: .customSystemPrompt)
         self.compactionCheckpoint = try container.decodeIfPresent(CompactionCheckpoint.self, forKey: .compactionCheckpoint)
     }
 }
