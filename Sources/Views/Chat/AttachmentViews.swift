@@ -68,7 +68,7 @@ struct ThinkingStatusView: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: statusText.contains("联网") ? "globe" : "sparkles")
+            Image(systemName: "sparkles")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(theme.accent)
                 .frame(width: 15, height: 15)
