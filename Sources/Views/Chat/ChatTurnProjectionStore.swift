@@ -52,6 +52,7 @@ final class ChatTurnProjectionStore: ObservableObject {
     @Published private(set) var conversationTitle: String
     @Published private(set) var selectedProfileId: String?
     @Published private(set) var selectedModelName: String?
+    @Published private(set) var customSystemPrompt: String?
     @Published private(set) var rawMessageCount: Int
     @Published private(set) var compactionCheckpoint: CompactionCheckpoint?
 
@@ -59,6 +60,7 @@ final class ChatTurnProjectionStore: ObservableObject {
         let title: String
         let selectedProfileId: String?
         let selectedModelName: String?
+        let customSystemPrompt: String?
         let messageCount: Int
         let firstMessageId: String?
         let lastMessageId: String?
@@ -71,6 +73,7 @@ final class ChatTurnProjectionStore: ObservableObject {
             self.title = conversation.title
             self.selectedProfileId = conversation.selectedProfileId
             self.selectedModelName = conversation.selectedModelName
+            self.customSystemPrompt = conversation.customSystemPrompt
             self.messageCount = conversation.messages.count
             self.firstMessageId = conversation.messages.first?.id
             self.lastMessageId = conversation.messages.last?.id
@@ -138,6 +141,7 @@ final class ChatTurnProjectionStore: ObservableObject {
         self.conversationTitle = initialConv?.title ?? "对话"
         self.selectedProfileId = initialConv?.selectedProfileId
         self.selectedModelName = initialConv?.selectedModelName
+        self.customSystemPrompt = initialConv?.customSystemPrompt
         self.rawMessageCount = initialConv?.messages.count ?? 0
         self.compactionCheckpoint = initialConv?.compactionCheckpoint
 
@@ -180,10 +184,11 @@ final class ChatTurnProjectionStore: ObservableObject {
     private func ingest(_ conversations: [Conversation]) {
         guard let conv = conversations.first(where: { $0.id == conversationId }) else {
             Self.projectionCache.removeValue(forKey: conversationId)
-            if !turns.isEmpty || rawMessageCount != 0 || compactionCheckpoint != nil {
+            if !turns.isEmpty || rawMessageCount != 0 || compactionCheckpoint != nil || customSystemPrompt != nil {
                 lastStamp = nil
                 rawMessageCount = 0
                 compactionCheckpoint = nil
+                customSystemPrompt = nil
                 turns = []
             }
             return
@@ -212,6 +217,9 @@ final class ChatTurnProjectionStore: ObservableObject {
             }
             if selectedModelName != conv.selectedModelName {
                 selectedModelName = conv.selectedModelName
+            }
+            if customSystemPrompt != conv.customSystemPrompt {
+                customSystemPrompt = conv.customSystemPrompt
             }
             if rawMessageCount != conv.messages.count {
                 rawMessageCount = conv.messages.count
