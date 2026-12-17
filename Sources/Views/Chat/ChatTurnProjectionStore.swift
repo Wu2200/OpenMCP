@@ -52,14 +52,12 @@ final class ChatTurnProjectionStore: ObservableObject {
     @Published private(set) var conversationTitle: String
     @Published private(set) var selectedProfileId: String?
     @Published private(set) var selectedModelName: String?
-    @Published private(set) var isWebSearchEnabled: Bool
     @Published private(set) var rawMessageCount: Int
 
     private struct QuickStamp: Equatable {
         let title: String
         let selectedProfileId: String?
         let selectedModelName: String?
-        let isWebSearchEnabled: Bool
         let messageCount: Int
         let firstMessageId: String?
         let lastMessageId: String?
@@ -69,7 +67,6 @@ final class ChatTurnProjectionStore: ObservableObject {
             self.title = conversation.title
             self.selectedProfileId = conversation.selectedProfileId
             self.selectedModelName = conversation.selectedModelName
-            self.isWebSearchEnabled = conversation.isWebSearchEnabled
             self.messageCount = conversation.messages.count
             self.firstMessageId = conversation.messages.first?.id
             self.lastMessageId = conversation.messages.last?.id
@@ -134,7 +131,6 @@ final class ChatTurnProjectionStore: ObservableObject {
         self.conversationTitle = initialConv?.title ?? "对话"
         self.selectedProfileId = initialConv?.selectedProfileId
         self.selectedModelName = initialConv?.selectedModelName
-        self.isWebSearchEnabled = initialConv?.isWebSearchEnabled ?? false
         self.rawMessageCount = initialConv?.messages.count ?? 0
 
         if let initialConv {
@@ -207,9 +203,6 @@ final class ChatTurnProjectionStore: ObservableObject {
             }
             if selectedModelName != conv.selectedModelName {
                 selectedModelName = conv.selectedModelName
-            }
-            if isWebSearchEnabled != conv.isWebSearchEnabled {
-                isWebSearchEnabled = conv.isWebSearchEnabled
             }
             if rawMessageCount != conv.messages.count {
                 rawMessageCount = conv.messages.count
