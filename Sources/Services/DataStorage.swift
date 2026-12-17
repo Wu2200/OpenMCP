@@ -287,12 +287,6 @@ class DataStorage: ObservableObject {
         saveConversations()
     }
 
-    func updateConversationWebSearch(conversationId: String, enabled: Bool) {
-        guard let idx = conversations.firstIndex(where: { $0.id == conversationId }) else { return }
-        conversations[idx].isWebSearchEnabled = enabled
-        saveConversations()
-    }
-
     @discardableResult
     func addConversation(title: String = "新对话") -> Conversation {
         let conv = Conversation(
