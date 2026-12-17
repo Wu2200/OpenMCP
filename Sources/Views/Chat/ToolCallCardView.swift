@@ -828,6 +828,7 @@ struct ToolCallCardView: View {
     var stepNumber: Int? = nil
     var isExpanded: Bool = false
     var onToggleExpanded: () -> Void = {}
+    @State private var previewImageAttachment: ChatAttachment? = nil
 
     private static let previewCharacterLimit = 1200
 
@@ -903,10 +904,43 @@ struct ToolCallCardView: View {
                         }
                         .frame(maxHeight: 96)
                     }
+
+                    if let images = toolCall.resultImages, !images.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("返回图片 (\(images.count))")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(theme.secondaryText)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(images) { att in
+                                        if let data = att.resolvedMediaData(),
+                                           let uiImg = UIImage(data: data) {
+                                            Image(uiImage: uiImg)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 64, height: 64)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .stroke(theme.border, lineWidth: 1)
+                                                )
+                                                .onTapGesture {
+                                                    previewImageAttachment = att
+                                                }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.leading, stepNumber == nil ? 21 : 15)
                 .transition(.identity)
             }
+        }
+        .sheet(item: $previewImageAttachment) { att in
+            AttachmentImagePreviewSheet(attachment: att, theme: theme)
         }
         .animation(nil, value: isExpanded)
         .transaction { transaction in
