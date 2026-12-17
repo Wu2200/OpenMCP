@@ -1295,6 +1295,27 @@ struct SettingsView: View {
             Divider()
                 .overlay(theme.border)
 
+            VStack(alignment: .leading, spacing: 6) {
+                Stepper(value: $storage.settings.maxAgentSteps, in: 10...100, step: 5) {
+                    HStack {
+                        Text("单轮 Agent 最大步数")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(theme.primaryText)
+                        Spacer()
+                        Text("\(storage.settings.maxAgentSteps) 步")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(theme.accent)
+                    }
+                }
+                Text("单次对话最多允许的模型工具循环步数（默认 50 步）；到达上限或连续 3 次重复调用相同工具与参数时会自动收敛总结，防止死循环。")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.mutedText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+                .overlay(theme.border)
+
             Toggle(isOn: $storage.settings.autoCompactionEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("自动上下文压缩")
