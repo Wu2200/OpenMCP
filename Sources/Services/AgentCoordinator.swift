@@ -257,7 +257,10 @@ class AgentCoordinator: ObservableObject {
         activeCoordinators[conversationId] ?? AgentCoordinator()
     }
 
-    private static func readableToolName(_ rawName: String) -> String {
+    nonisolated private static func readableToolName(_ rawName: String) -> String {
+        if MCPToolDiscovery.isResourceReadCall(name: rawName) {
+            return "读取 MCP 资源"
+        }
         if LocalWorkspaceTools.isWorkspaceTool(rawName) {
             return LocalWorkspaceTools.readableName(rawName)
         }
@@ -911,6 +914,13 @@ class AgentCoordinator: ObservableObject {
         let inputBudget = max(1, contextLimit - outputReserve)
         let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableMCPTools, inputBudgetTokens: inputBudget)
         let mcpCatalogNotice = useDiscovery ? MCPToolDiscovery.catalogNotice(for: availableMCPTools) : nil
+        let mcpResourceNotice = MCPToolDiscovery.resourceCatalogNotice(for: servers)
+        let hasMCPResources = (mcpResourceNotice != nil)
+        let staticSystemNotice = Self.combineExtraSystemNotices(
+            mcpCatalogNotice,
+            mcpResourceNotice,
+            TaskPlanTools.systemNotice
+        )
         var selectedMCPTools: [[String: Any]] = useDiscovery ? [] : availableMCPTools.map(\.definition)
         var exposedToolNames = Set(selectedMCPTools.compactMap {
             ($0["function"] as? [String: Any])?["name"] as? String
@@ -921,12 +931,12 @@ class AgentCoordinator: ObservableObject {
             let initialTools = OpenAIService.shared.buildRequestTools(
                 selectedMCPTools: selectedMCPTools,
                 includeDiscoveryTool: useDiscovery,
-                includeLocalWorkspaceTools: true
+                includeLocalWorkspaceTools: true,
+                includeMCPResourceTool: hasMCPResources
             )
             let initialNotice = Self.combineExtraSystemNotices(
-                mcpCatalogNotice,
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
-                TaskPlanTools.systemNotice
+                staticSystemNotice,
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
             )
             let preflight = ContextPruner.prepare(
                 settings: effectiveSettings,
@@ -975,7 +985,8 @@ class AgentCoordinator: ObservableObject {
                 : OpenAIService.shared.buildRequestTools(
                     selectedMCPTools: selectedMCPTools,
                     includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
-                    includeLocalWorkspaceTools: true
+                    includeLocalWorkspaceTools: true,
+                    includeMCPResourceTool: hasMCPResources
                 )
             let wrapUpNotice: String? = {
                 if shouldForceFinalizeNextStep {
@@ -986,10 +997,8 @@ class AgentCoordinator: ObservableObject {
                 }
                 return nil
             }()
-            let combinedExtraNotice = Self.combineExtraSystemNotices(
-                mcpCatalogNotice,
+            let dynamicTurnReminder = Self.combineExtraSystemNotices(
                 LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
-                TaskPlanTools.systemNotice,
                 wrapUpNotice
             )
             let placeholderMsg = ChatMessage(
@@ -1010,7 +1019,8 @@ class AgentCoordinator: ObservableObject {
                     settings: effectiveSettings,
                     messages: contextMessages,
                     tools: requestTools,
-                    extraSystemNotice: combinedExtraNotice,
+                    extraSystemNotice: staticSystemNotice,
+                    dynamicReminder: dynamicTurnReminder,
                     conversationId: conversationId,
                     conversationTitle: conversation.title,
                     turnId: turnId,
@@ -1204,6 +1214,7 @@ class AgentCoordinator: ObservableObject {
                     } else if !executingCalls.isEmpty {
                         struct ToolOutcome {
                             let output: String
+                            let images: [MCPExtractedImage]
                             let error: String?
                             let duration: TimeInterval
                             let serverName: String
@@ -1219,6 +1230,8 @@ class AgentCoordinator: ObservableObject {
                             let call = executingCalls[i]
                             if TaskPlanTools.isTaskPlanTool(call.name) || LocalWorkspaceTools.isWorkspaceTool(call.name) {
                                 localIndices.append(i)
+                            } else if MCPToolDiscovery.isResourceReadCall(name: call.name) {
+                                remoteIndices.append(i)
                             } else if toolServerMap[call.name] != nil {
                                 if !Set(selectedMCPTools.compactMap {
                                     ($0["function"] as? [String: Any])?["name"] as? String
@@ -1236,6 +1249,7 @@ class AgentCoordinator: ObservableObject {
                                 let output = "Error: 未找到对应的 MCP 工具映射 (\(call.name))"
                                 outcomes[i] = ToolOutcome(
                                     output: output,
+                                    images: [],
                                     error: errMsg,
                                     duration: 0,
                                     serverName: "未知服务",
@@ -1263,6 +1277,7 @@ class AgentCoordinator: ObservableObject {
                                 let execResult = TaskPlanTools.execute(argumentsJSON: call.arguments)
                                 outcomes[i] = ToolOutcome(
                                     output: execResult.output,
+                                    images: [],
                                     error: execResult.error,
                                     duration: CFAbsoluteTimeGetCurrent() - callStart,
                                     serverName: "任务规划",
@@ -1277,6 +1292,7 @@ class AgentCoordinator: ObservableObject {
                                 )
                                 outcomes[i] = ToolOutcome(
                                     output: execResult.output,
+                                    images: [],
                                     error: execResult.error,
                                     duration: CFAbsoluteTimeGetCurrent() - callStart,
                                     serverName: "本地工作区",
@@ -1289,6 +1305,7 @@ class AgentCoordinator: ObservableObject {
                         // 远程 MCP 工具并发执行（最大 8 并发），按原顺序写回结果
                         if !remoteIndices.isEmpty {
                             let snapshotCalls = executingCalls
+                            let enabledServers = servers.filter(\.isEnabled)
                             let maxConcurrency = 8
                             await withTaskGroup(of: (Int, ToolOutcome).self) { group in
                                 var nextOffset = 0
@@ -1298,22 +1315,86 @@ class AgentCoordinator: ObservableObject {
                                     let idx = remoteIndices[nextOffset]
                                     nextOffset += 1
                                     let call = snapshotCalls[idx]
+                                    let args = call.arguments
+                                    if MCPToolDiscovery.isResourceReadCall(name: call.name) {
+                                        group.addTask {
+                                            let callStart = CFAbsoluteTimeGetCurrent()
+                                            let parsed = MCPToolDiscovery.parseResourceReadArguments(args)
+                                            let targetServer = enabledServers.first(where: {
+                                                $0.name.caseInsensitiveCompare(parsed.serverName) == .orderedSame
+                                            }) ?? enabledServers.first(where: { srv in
+                                                srv.resources.contains(where: { $0.uri == parsed.uri })
+                                            })
+                                            guard let server = targetServer else {
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: "Error: 未找到提供资源 \(parsed.uri) 的已启用 MCP 服务 (\(parsed.serverName))",
+                                                        images: [],
+                                                        error: "未找到 MCP 服务",
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: parsed.serverName.isEmpty ? "MCP 资源" : parsed.serverName,
+                                                        displayToolName: "resources/read",
+                                                        isRemoteMCP: false
+                                                    )
+                                                )
+                                            }
+                                            do {
+                                                let res = try await MCPService.shared.readResource(server: server, uri: parsed.uri)
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: res.text,
+                                                        images: [],
+                                                        error: nil,
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: server.name,
+                                                        displayToolName: "resources/read",
+                                                        isRemoteMCP: true
+                                                    )
+                                                )
+                                            } catch {
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: "Error: \(error.localizedDescription)",
+                                                        images: [],
+                                                        error: error.localizedDescription,
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: server.name,
+                                                        displayToolName: "resources/read",
+                                                        isRemoteMCP: true
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        return
+                                    }
+
                                     guard let mapping = toolServerMap[call.name] else { return }
                                     let server = mapping.server
                                     let rawToolName = mapping.originalToolName
-                                    let args = call.arguments
+                                    let totalRemote = remoteIndices.count
                                     group.addTask {
                                         let callStart = CFAbsoluteTimeGetCurrent()
                                         do {
-                                            let output = try await MCPService.shared.callTool(
+                                            let detailed = try await MCPService.shared.callToolDetailed(
                                                 server: server,
                                                 rawName: rawToolName,
-                                                argumentsJSON: args
+                                                argumentsJSON: args,
+                                                onProgress: { [weak self] label in
+                                                    guard totalRemote == 1 else { return }
+                                                    Task { @MainActor [weak self] in
+                                                        guard let self = self, !self.isCancelledByUser else { return }
+                                                        self.statusText = "\(Self.readableToolName(rawToolName)) · \(label)"
+                                                    }
+                                                }
                                             )
                                             return (
                                                 idx,
                                                 ToolOutcome(
-                                                    output: output,
+                                                    output: detailed.text,
+                                                    images: detailed.images,
                                                     error: nil,
                                                     duration: CFAbsoluteTimeGetCurrent() - callStart,
                                                     serverName: server.name,
@@ -1326,6 +1407,7 @@ class AgentCoordinator: ObservableObject {
                                                 idx,
                                                 ToolOutcome(
                                                     output: "Error: \(error.localizedDescription)",
+                                                    images: [],
                                                     error: error.localizedDescription,
                                                     duration: CFAbsoluteTimeGetCurrent() - callStart,
                                                     serverName: server.name,
@@ -1358,6 +1440,31 @@ class AgentCoordinator: ObservableObject {
                             let callElapsed = String(format: "%.2fs", outcome.duration)
                             var modelToolOutput = outcome.output
 
+                            var savedToolImages: [ChatAttachment] = []
+                            for (imgIdx, extractedImg) in outcome.images.enumerated() {
+                                guard let imgData = Data(base64Encoded: extractedImg.base64Data) else { continue }
+                                let attId = UUID().uuidString
+                                let savedKey = MediaStorageManager.shared.saveData(
+                                    imgData,
+                                    mimeType: extractedImg.mimeType,
+                                    conversationId: conversationId,
+                                    attachmentId: attId
+                                )
+                                let ext = extractedImg.mimeType.contains("png") ? "png" : (extractedImg.mimeType.contains("webp") ? "webp" : "jpg")
+                                savedToolImages.append(
+                                    ChatAttachment(
+                                        id: attId,
+                                        kind: .image,
+                                        fileName: "tool_\(stepIndex)_\(imgIdx + 1).\(ext)",
+                                        mimeType: extractedImg.mimeType,
+                                        fileSize: imgData.count,
+                                        imageDataBase64: savedKey == nil ? extractedImg.base64Data : nil,
+                                        localMediaFileName: savedKey,
+                                        workspaceConversationId: conversationId
+                                    )
+                                )
+                            }
+
                             // 超大远程 MCP 输出自动溢写至当前对话工作区文件，避免撑爆上下文
                             if outcome.isRemoteMCP,
                                outcome.error == nil,
@@ -1386,6 +1493,7 @@ class AgentCoordinator: ObservableObject {
                             }
 
                             executingCalls[i].result = outcome.output
+                            executingCalls[i].resultImages = savedToolImages.isEmpty ? nil : savedToolImages
                             executingCalls[i].error = outcome.error
                             executingCalls[i].durationSeconds = outcome.duration
                             executingCalls[i].isExecuting = false
@@ -1402,7 +1510,7 @@ class AgentCoordinator: ObservableObject {
                                 elapsed: callElapsed,
                                 isSuccess: outcome.error == nil,
                                 summary: outcome.error == nil
-                                    ? "服务: \(outcome.serverName) · 耗时: \(callElapsed) · 返回: \(outcome.output.count) 字"
+                                    ? "服务: \(outcome.serverName) · 耗时: \(callElapsed) · 返回: \(outcome.output.count) 字\(savedToolImages.isEmpty ? "" : " · 图片: \(savedToolImages.count) 张")"
                                     : "服务: \(outcome.serverName) · 失败: \(outcome.error ?? "")",
                                 arguments: call.arguments,
                                 outputPreview: String(outcome.output.prefix(600))
@@ -1411,6 +1519,7 @@ class AgentCoordinator: ObservableObject {
                             let toolMsg = ChatMessage(
                                 role: .tool,
                                 content: modelToolOutput,
+                                attachments: savedToolImages.isEmpty ? nil : savedToolImages,
                                 toolCallId: call.id
                             )
                             currentRunGeneratedMessageIds.insert(toolMsg.id)
@@ -1422,12 +1531,12 @@ class AgentCoordinator: ObservableObject {
                         let nextToolsPreview = OpenAIService.shared.buildRequestTools(
                             selectedMCPTools: selectedMCPTools,
                             includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
-                            includeLocalWorkspaceTools: true
+                            includeLocalWorkspaceTools: true,
+                            includeMCPResourceTool: hasMCPResources
                         )
                         let nextExtraNotice = Self.combineExtraSystemNotices(
-                            mcpCatalogNotice,
-                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
-                            TaskPlanTools.systemNotice
+                            staticSystemNotice,
+                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
                         )
                         ContextTokenStore.shared.refreshBaseline(
                             conversation: conversation,
