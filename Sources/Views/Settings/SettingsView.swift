@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var showingAddProfileAlert: Bool = false
     @State private var newProfileName: String = ""
     @State private var isThemeSectionExpanded: Bool = false
+    @State private var isWebSearchSectionExpanded: Bool = false
     @State private var showingLogViewerSheet: Bool = false
     @ObservedObject private var logger = AppLogManager.shared
 
@@ -89,6 +90,28 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+
+    private var webSearchSectionSummaryText: String {
+        guard storage.settings.isWebSearchEnabled else {
+            return isWebSearchSectionExpanded
+                ? "在设置中按接口或模型规则（如 gemini*）自动注入请求参数"
+                : "已关闭 · 点击展开配置规则"
+        }
+        let rules = storage.settings.webSearchRules
+        let actionText = isWebSearchSectionExpanded ? "点击收起" : "点击展开"
+        if rules.isEmpty {
+            return "已开启 · 全部模型 (\(storage.settings.webSearchMode.shortLabel)) · \(actionText)"
+        }
+        let enabledRules = rules.filter(\.isEnabled)
+        let activeModels = storage.settings.enabledModels
+        let matchedCount = activeModels.filter { model in
+            enabledRules.contains { $0.matches(modelName: model) }
+        }.count
+        if matchedCount > 0 {
+            return "已开启 · \(enabledRules.count)/\(rules.count) 条规则 · 命中 \(matchedCount) 个模型 · \(actionText)"
+        }
+        return "已开启 · \(enabledRules.count)/\(rules.count) 条规则 · \(actionText)"
     }
 
     private var activeWebSearchModeBinding: Binding<WebSearchInjectionMode> {
@@ -791,26 +814,51 @@ struct SettingsView: View {
                 .overlay(theme.border)
 
             VStack(alignment: .leading, spacing: 10) {
-                Toggle(isOn: activeWebSearchEnabledBinding) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(storage.settings.isWebSearchEnabled ? theme.accent : theme.secondaryText)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("联网搜索参数注入")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(theme.primaryText)
-                            Text("在设置中按接口或模型规则（如 gemini*）自动注入请求参数")
-                                .font(.system(size: 11))
-                                .foregroundColor(theme.mutedText)
+                HStack(spacing: 10) {
+                    Button(action: {
+                        dismissKeyboard()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isWebSearchSectionExpanded.toggle()
                         }
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(storage.settings.isWebSearchEnabled ? theme.accent : theme.secondaryText)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text("联网搜索参数注入")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(theme.primaryText)
+                                    Image(systemName: isWebSearchSectionExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(theme.secondaryText)
+                                }
+                                Text(webSearchSectionSummaryText)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(theme.mutedText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .contentShape(Rectangle())
                     }
-                }
-                .tint(theme.accent)
+                    .buttonStyle(.plain)
 
-                if storage.settings.isWebSearchEnabled {
-                    let rules = storage.settings.webSearchRules
-                    let activeModels = storage.settings.enabledModels
+                    Toggle("", isOn: activeWebSearchEnabledBinding)
+                        .labelsHidden()
+                        .tint(theme.accent)
+                }
+
+                if isWebSearchSectionExpanded {
+                    if !storage.settings.isWebSearchEnabled {
+                        Text("开启右侧开关后，可按接口默认方式或模型规则（如 gemini*）自动注入联网搜索参数。")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.mutedText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let rules = storage.settings.webSearchRules
+                        let activeModels = storage.settings.enabledModels
 
                     if rules.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1078,6 +1126,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                    }
                     }
                 }
             }
