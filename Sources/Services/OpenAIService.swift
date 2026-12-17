@@ -1370,11 +1370,14 @@ class OpenAIService {
 
         case .googleSearchTool:
             var currentTools = (payload["tools"] as? [[String: Any]]) ?? []
-            if !currentTools.contains(where: { $0["google_search"] != nil }) {
-                currentTools.append(["google_search": [String: Any]()])
+            if !currentTools.contains(where: {
+                let t = $0["type"] as? String
+                return t == "web_search" || t == "web_search_preview"
+            }) {
+                currentTools.append(["type": "web_search"])
             }
             payload["tools"] = currentTools
-            return "tools+={google_search: {}}"
+            return "tools+={type: web_search}"
 
         case .customJSON:
             let trimmed = settings.webSearchCustomJSON.trimmingCharacters(in: .whitespacesAndNewlines)
