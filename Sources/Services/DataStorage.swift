@@ -57,6 +57,7 @@ class DataStorage: ObservableObject {
         didSet { saveServers() }
     }
     @Published var conversations: [Conversation] = []
+    @Published var pendingOpenConversationId: String? = nil
 
     private let settingsKey = "OpenMCP_OpenAISettings"
     private let serversKey = "OpenMCP_MCPServers"
@@ -65,6 +66,8 @@ class DataStorage: ObservableObject {
     private var pendingServersSave: DispatchWorkItem?
     private var pendingConversationsSave: DispatchWorkItem?
     private var lifecycleObservers: [NSObjectProtocol] = []
+    private var lastPersistedById: [String: Conversation] = [:]
+    private var lastPersistedOrder: [String] = []
 
     private init() {
         let loadedSettings: OpenAISettings
@@ -97,31 +100,14 @@ class DataStorage: ObservableObject {
             self.servers = []
         }
 
-        if let data = UserDefaults.standard.data(forKey: conversationsKey),
-           let decoded = try? JSONDecoder().decode([Conversation].self, from: data) {
-            var migrated = decoded
-            var didMigrate = false
-            for idx in migrated.indices {
-                if migrated[idx].selectedProfileId == nil && migrated[idx].selectedModelName == nil {
-                    migrated[idx].selectedProfileId = loadedSettings.activeProfileId
-                    migrated[idx].selectedModelName = loadedSettings.modelName
-                    didMigrate = true
-                }
-            }
-            self.conversations = migrated
-            if didMigrate, let encoded = try? JSONEncoder().encode(migrated) {
-                UserDefaults.standard.set(encoded, forKey: conversationsKey)
-            }
-        } else {
-            self.conversations = [
-                Conversation(
-                    title: "新对话",
-                    messages: [],
-                    selectedProfileId: loadedSettings.activeProfileId,
-                    selectedModelName: loadedSettings.modelName
-                )
-            ]
-        }
+        let loadedConversations = Self.loadConversationsFromDiskOrLegacy(
+            legacyKey: conversationsKey,
+            defaultProfileId: loadedSettings.activeProfileId,
+            defaultModelName: loadedSettings.modelName
+        )
+        self.conversations = loadedConversations
+        self.lastPersistedById = Dictionary(uniqueKeysWithValues: loadedConversations.map { ($0.id, $0) })
+        self.lastPersistedOrder = loadedConversations.map(\.id)
 
         let center = NotificationCenter.default
         let resignObserver = center.addObserver(
@@ -222,16 +208,162 @@ class DataStorage: ObservableObject {
         }
     }
 
+    private static func appSupportRootURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("OpenMCP", isDirectory: true)
+    }
+
+    private static func conversationsDirectoryURL() -> URL {
+        appSupportRootURL().appendingPathComponent("Conversations", isDirectory: true)
+    }
+
+    private static func conversationOrderFileURL() -> URL {
+        appSupportRootURL().appendingPathComponent("conversations_order.json", isDirectory: false)
+    }
+
+    private static func sanitizeConversationFileName(_ id: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = id.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let name = String(cleaned)
+        return name.isEmpty ? UUID().uuidString : name
+    }
+
+    private static func loadConversationsFromDiskOrLegacy(
+        legacyKey: String,
+        defaultProfileId: String,
+        defaultModelName: String
+    ) -> [Conversation] {
+        let fm = FileManager.default
+        let dirURL = conversationsDirectoryURL()
+        try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let decoder = JSONDecoder()
+        var loadedById: [String: Conversation] = [:]
+        if let fileURLs = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) {
+            for fileURL in fileURLs where fileURL.pathExtension == "json" {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let conv = try? decoder.decode(Conversation.self, from: data) else { continue }
+                loadedById[conv.id] = conv
+            }
+        }
+
+        if !loadedById.isEmpty {
+            var ordered: [Conversation] = []
+            if let orderData = try? Data(contentsOf: conversationOrderFileURL()),
+               let orderIds = try? decoder.decode([String].self, from: orderData) {
+                var seen: Set<String> = []
+                for id in orderIds {
+                    if let conv = loadedById[id], seen.insert(id).inserted {
+                        ordered.append(conv)
+                    }
+                }
+                let leftovers = loadedById.values
+                    .filter { !seen.contains($0.id) }
+                    .sorted { $0.updatedAt > $1.updatedAt }
+                ordered.append(contentsOf: leftovers)
+            } else {
+                ordered = loadedById.values.sorted { $0.updatedAt > $1.updatedAt }
+            }
+            return ordered
+        }
+
+        if let data = UserDefaults.standard.data(forKey: legacyKey),
+           var migrated = try? decoder.decode([Conversation].self, from: data),
+           !migrated.isEmpty {
+            for idx in migrated.indices {
+                if migrated[idx].selectedProfileId == nil && migrated[idx].selectedModelName == nil {
+                    migrated[idx].selectedProfileId = defaultProfileId
+                    migrated[idx].selectedModelName = defaultModelName
+                }
+            }
+            var dummyById: [String: Conversation] = [:]
+            var dummyOrder: [String] = []
+            if persistConversationsSnapshot(migrated, lastPersistedById: &dummyById, lastPersistedOrder: &dummyOrder) {
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+            }
+            return migrated
+        }
+
+        let initial = [
+            Conversation(
+                title: "新对话",
+                messages: [],
+                selectedProfileId: defaultProfileId,
+                selectedModelName: defaultModelName
+            )
+        ]
+        var dummyById: [String: Conversation] = [:]
+        var dummyOrder: [String] = []
+        _ = persistConversationsSnapshot(initial, lastPersistedById: &dummyById, lastPersistedOrder: &dummyOrder)
+        return initial
+    }
+
+    @discardableResult
+    private static func persistConversationsSnapshot(
+        _ snapshot: [Conversation],
+        lastPersistedById: inout [String: Conversation],
+        lastPersistedOrder: inout [String]
+    ) -> Bool {
+        let fm = FileManager.default
+        let dirURL = conversationsDirectoryURL()
+        do {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        } catch {
+            return false
+        }
+
+        let encoder = JSONEncoder()
+        var allSucceeded = true
+        var currentIds: Set<String> = []
+
+        for conv in snapshot {
+            currentIds.insert(conv.id)
+            if lastPersistedById[conv.id] != conv {
+                let fileURL = dirURL.appendingPathComponent("\(sanitizeConversationFileName(conv.id)).json", isDirectory: false)
+                do {
+                    let data = try encoder.encode(conv)
+                    try data.write(to: fileURL, options: .atomic)
+                    lastPersistedById[conv.id] = conv
+                } catch {
+                    allSucceeded = false
+                }
+            }
+        }
+
+        let staleIds = lastPersistedById.keys.filter { !currentIds.contains($0) }
+        for staleId in staleIds {
+            let fileURL = dirURL.appendingPathComponent("\(sanitizeConversationFileName(staleId)).json", isDirectory: false)
+            try? fm.removeItem(at: fileURL)
+            lastPersistedById.removeValue(forKey: staleId)
+        }
+
+        let nextOrder = snapshot.map(\.id)
+        if nextOrder != lastPersistedOrder {
+            do {
+                let orderData = try encoder.encode(nextOrder)
+                try orderData.write(to: conversationOrderFileURL(), options: .atomic)
+                lastPersistedOrder = nextOrder
+            } catch {
+                allSucceeded = false
+            }
+        }
+
+        return allSucceeded
+    }
+
     func saveConversations() {
         pendingConversationsSave?.cancel()
         let snapshot = conversations
-        let key = conversationsKey
         let item = DispatchWorkItem { [weak self] in
-            if let data = try? JSONEncoder().encode(snapshot) {
-                UserDefaults.standard.set(data, forKey: key)
-            }
+            guard let self else { return }
+            _ = Self.persistConversationsSnapshot(
+                snapshot,
+                lastPersistedById: &self.lastPersistedById,
+                lastPersistedOrder: &self.lastPersistedOrder
+            )
             DispatchQueue.main.async {
-                self?.pendingConversationsSave = nil
+                self.pendingConversationsSave = nil
             }
         }
         pendingConversationsSave = item
@@ -243,11 +375,12 @@ class DataStorage: ObservableObject {
             pendingConversationsSave?.cancel()
             pendingConversationsSave = nil
             let snapshot = conversations
-            let key = conversationsKey
             persistenceQueue.sync {
-                if let data = try? JSONEncoder().encode(snapshot) {
-                    UserDefaults.standard.set(data, forKey: key)
-                }
+                _ = Self.persistConversationsSnapshot(
+                    snapshot,
+                    lastPersistedById: &self.lastPersistedById,
+                    lastPersistedOrder: &self.lastPersistedOrder
+                )
             }
         }
         if pendingServersSave != nil {
@@ -391,6 +524,232 @@ class DataStorage: ObservableObject {
         }
         conversations[cIdx].updatedAt = Date()
         saveConversations()
+    }
+
+    func togglePinConversation(id: String) {
+        guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[idx].isPinned.toggle()
+        saveConversations()
+    }
+
+    func updateConversationSystemPrompt(id: String, systemPrompt: String?) {
+        guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversations[idx].customSystemPrompt = (trimmed?.isEmpty == false) ? trimmed : nil
+        conversations[idx].updatedAt = Date()
+        saveConversations()
+    }
+
+    @discardableResult
+    func forkConversation(from conversationId: String, throughMessageIds: [String]) -> Conversation? {
+        guard let source = conversations.first(where: { $0.id == conversationId }),
+              !source.messages.isEmpty else { return nil }
+        let targetSet = Set(throughMessageIds)
+        guard let cutIndex = source.messages.lastIndex(where: { targetSet.contains($0.id) }) else {
+            return nil
+        }
+
+        let slicedMessages = Array(source.messages[0...cutIndex])
+        var forkedCheckpoint: CompactionCheckpoint? = nil
+        if let cp = source.compactionCheckpoint,
+           let cpIdx = source.messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }),
+           cpIdx <= cutIndex {
+            forkedCheckpoint = cp
+        }
+
+        let baseTitle = source.title.hasSuffix(" · 分支")
+            ? source.title
+            : "\(source.title) · 分支"
+        var uniqueTitle = baseTitle
+        var suffixNum = 2
+        while conversations.contains(where: { $0.title == uniqueTitle }) {
+            uniqueTitle = "\(baseTitle) (\(suffixNum))"
+            suffixNum += 1
+        }
+
+        let now = Date()
+        let forked = Conversation(
+            title: uniqueTitle,
+            messages: slicedMessages,
+            createdAt: now,
+            updatedAt: now,
+            selectedProfileId: source.selectedProfileId,
+            selectedModelName: source.selectedModelName,
+            isWebSearchEnabled: source.isWebSearchEnabled,
+            isPinned: false,
+            customSystemPrompt: source.customSystemPrompt,
+            compactionCheckpoint: forkedCheckpoint
+        )
+        conversations.insert(forked, at: 0)
+        saveConversations()
+        return forked
+    }
+
+    func exportConversationMarkdown(id: String) -> String? {
+        guard let conv = conversations.first(where: { $0.id == id }) else { return nil }
+        let resolved = settings.resolvedSettings(for: conv)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        var lines: [String] = [
+            "# \(conv.title)",
+            "",
+            "- 模型：`\(resolved.modelName)`",
+            "- 更新时间：\(formatter.string(from: conv.updatedAt))"
+        ]
+        if let customPrompt = conv.customSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customPrompt.isEmpty {
+            lines.append("- 独立系统提示词：\(customPrompt)")
+        }
+        if let cp = conv.compactionCheckpoint {
+            lines.append("")
+            lines.append("> **上下文压缩检查点（涵盖前 \(cp.compactedMessageCount) 条历史）**")
+            lines.append(">")
+            for summaryLine in cp.summaryContent.components(separatedBy: .newlines) {
+                lines.append("> \(summaryLine)")
+            }
+        }
+        lines.append("")
+        lines.append("---")
+
+        for msg in conv.messages where msg.role != .tool {
+            let roleTitle: String
+            switch msg.role {
+            case .user: roleTitle = "用户"
+            case .assistant: roleTitle = "助手"
+            case .system: roleTitle = "系统"
+            case .tool: continue
+            }
+
+            lines.append("")
+            lines.append("### \(roleTitle) · \(formatter.string(from: msg.createdAt))")
+
+            if let reasoning = msg.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reasoning.isEmpty {
+                lines.append("")
+                lines.append("<details>")
+                lines.append("<summary>思考过程</summary>")
+                lines.append("")
+                lines.append(reasoning)
+                lines.append("")
+                lines.append("</details>")
+            }
+
+            if let calls = msg.toolCalls, !calls.isEmpty {
+                lines.append("")
+                for call in calls {
+                    lines.append("- 工具调用 `\(call.name)`")
+                    if let err = call.error, !err.isEmpty {
+                        lines.append("  - 错误：\(err)")
+                    }
+                }
+            }
+
+            let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                lines.append("")
+                lines.append(trimmed)
+            }
+
+            if let atts = msg.attachments, !atts.isEmpty {
+                lines.append("")
+                for att in atts {
+                    lines.append("- 附件：`\(att.fileName)` (\(att.formattedByteSize))")
+                    if let text = att.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !text.isEmpty, att.kind == .longText {
+                        lines.append("")
+                        lines.append("```text")
+                        lines.append(text)
+                        lines.append("```")
+                    }
+                }
+            }
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    struct OpenMCPBackupPayload: Codable {
+        var version: Int = 1
+        var exportedAt: Date = Date()
+        var includeSecrets: Bool
+        var settings: OpenAISettings
+        var servers: [MCPServer]
+    }
+
+    func exportConfigurationBackupData(includeSecrets: Bool) -> Data? {
+        var exportedSettings = settings
+        var exportedServers = servers
+        if !includeSecrets {
+            exportedSettings.apiKey = ""
+            for idx in exportedSettings.providerProfiles.indices {
+                exportedSettings.providerProfiles[idx].apiKey = ""
+            }
+            for idx in exportedServers.indices {
+                exportedServers[idx].token = ""
+            }
+        }
+        let payload = OpenMCPBackupPayload(
+            includeSecrets: includeSecrets,
+            settings: exportedSettings,
+            servers: exportedServers
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(payload)
+    }
+
+    func importConfigurationBackupData(_ data: Data) throws -> (profilesCount: Int, serversCount: Int, presetsCount: Int) {
+        let payload = try JSONDecoder().decode(OpenMCPBackupPayload.self, from: data)
+        var importedSettings = payload.settings
+        var importedServers = payload.servers
+
+        // 若导入为脱敏备份（未带密钥），则自动保留本机同 ID 配置/服务的既有密钥
+        if !payload.includeSecrets {
+            let existingKeysByProfileId = Dictionary(
+                uniqueKeysWithValues: settings.providerProfiles.map { ($0.id, $0.apiKey) }
+            )
+            for idx in importedSettings.providerProfiles.indices {
+                if importedSettings.providerProfiles[idx].apiKey.isEmpty,
+                   let prevKey = existingKeysByProfileId[importedSettings.providerProfiles[idx].id],
+                   !prevKey.isEmpty {
+                    importedSettings.providerProfiles[idx].apiKey = prevKey
+                }
+            }
+            if importedSettings.apiKey.isEmpty,
+               let activeKey = existingKeysByProfileId[importedSettings.activeProfileId],
+               !activeKey.isEmpty {
+                importedSettings.apiKey = activeKey
+            } else if importedSettings.apiKey.isEmpty, !settings.apiKey.isEmpty {
+                importedSettings.apiKey = settings.apiKey
+            }
+
+            let existingTokensByServerId = Dictionary(
+                uniqueKeysWithValues: servers.map { ($0.id, $0.token) }
+            )
+            for idx in importedServers.indices {
+                if importedServers[idx].token.isEmpty,
+                   let prevToken = existingTokensByServerId[importedServers[idx].id],
+                   !prevToken.isEmpty {
+                    importedServers[idx].token = prevToken
+                }
+            }
+        }
+
+        if let active = importedSettings.providerProfiles.first(where: { $0.id == importedSettings.activeProfileId }) {
+            importedSettings.baseURL = active.baseURL
+            importedSettings.apiKey = active.apiKey
+            importedSettings.availableModels = active.availableModels
+            importedSettings.enabledModels = active.enabledModels
+        }
+
+        self.settings = importedSettings
+        self.servers = importedServers
+        return (
+            profilesCount: importedSettings.providerProfiles.count,
+            serversCount: importedServers.count,
+            presetsCount: importedSettings.promptPresets.count
+        )
     }
 
     func addOrUpdateServer(_ server: MCPServer) {
