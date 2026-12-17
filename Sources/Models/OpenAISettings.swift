@@ -62,6 +62,73 @@ enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct WebSearchModelRule: Identifiable, Codable, Equatable {
+    var id: String = UUID().uuidString
+    var isEnabled: Bool = true
+    var modelPattern: String = "*"
+    var mode: WebSearchInjectionMode = .webSearchOptions
+    var customJSON: String = "{\n  \"web_search_options\": {\n    \"search_context_size\": \"medium\"\n  }\n}"
+
+    init(
+        id: String = UUID().uuidString,
+        isEnabled: Bool = true,
+        modelPattern: String = "*",
+        mode: WebSearchInjectionMode = .webSearchOptions,
+        customJSON: String = "{\n  \"web_search_options\": {\n    \"search_context_size\": \"medium\"\n  }\n}"
+    ) {
+        self.id = id
+        self.isEnabled = isEnabled
+        self.modelPattern = modelPattern
+        self.mode = mode
+        self.customJSON = customJSON
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        self.modelPattern = try container.decodeIfPresent(String.self, forKey: .modelPattern) ?? "*"
+        self.mode = try container.decodeIfPresent(WebSearchInjectionMode.self, forKey: .mode) ?? .webSearchOptions
+        self.customJSON = try container.decodeIfPresent(String.self, forKey: .customJSON)
+            ?? "{\n  \"web_search_options\": {\n    \"search_context_size\": \"medium\"\n  }\n}"
+    }
+
+    func matches(modelName: String) -> Bool {
+        let target = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return false }
+
+        let separators = CharacterSet(charactersIn: ",，;\n")
+        let tokens = modelPattern
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return false }
+
+        for token in tokens {
+            if Self.globMatch(pattern: token, text: target) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func matchedModels(in models: [String]) -> [String] {
+        models.filter { matches(modelName: $0) }
+    }
+
+    private static func globMatch(pattern: String, text: String) -> Bool {
+        if pattern == "*" { return true }
+        let escaped = NSRegularExpression.escapedPattern(for: pattern)
+            .replacingOccurrences(of: "\\*", with: ".*")
+            .replacingOccurrences(of: "\\?", with: ".")
+        guard let regex = try? NSRegularExpression(pattern: "^\(escaped)$", options: [.caseInsensitive]) else {
+            return pattern.caseInsensitiveCompare(text) == .orderedSame
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+}
+
 struct AIProviderProfile: Identifiable, Codable, Equatable {
     var id: String = UUID().uuidString
     var name: String
@@ -69,7 +136,9 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
     var apiKey: String
     var availableModels: [String] = []
     var enabledModels: [String] = []
-    var webSearchMode: WebSearchInjectionMode = .enableSearch
+    var webSearchEnabled: Bool = false
+    var webSearchRules: [WebSearchModelRule] = []
+    var webSearchMode: WebSearchInjectionMode = .webSearchOptions
     var webSearchCustomJSON: String = "{\n  \"enable_search\": true\n}"
 
     init(
@@ -79,7 +148,9 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         apiKey: String = "",
         availableModels: [String] = [],
         enabledModels: [String] = [],
-        webSearchMode: WebSearchInjectionMode = .enableSearch,
+        webSearchEnabled: Bool = false,
+        webSearchRules: [WebSearchModelRule] = [],
+        webSearchMode: WebSearchInjectionMode = .webSearchOptions,
         webSearchCustomJSON: String = "{\n  \"enable_search\": true\n}"
     ) {
         self.id = id
@@ -88,6 +159,8 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         self.apiKey = apiKey
         self.availableModels = availableModels
         self.enabledModels = enabledModels
+        self.webSearchEnabled = webSearchEnabled
+        self.webSearchRules = webSearchRules
         self.webSearchMode = webSearchMode
         self.webSearchCustomJSON = webSearchCustomJSON
     }
@@ -104,7 +177,9 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         } else {
             self.enabledModels = self.availableModels
         }
-        self.webSearchMode = try container.decodeIfPresent(WebSearchInjectionMode.self, forKey: .webSearchMode) ?? .enableSearch
+        self.webSearchEnabled = try container.decodeIfPresent(Bool.self, forKey: .webSearchEnabled) ?? false
+        self.webSearchRules = try container.decodeIfPresent([WebSearchModelRule].self, forKey: .webSearchRules) ?? []
+        self.webSearchMode = try container.decodeIfPresent(WebSearchInjectionMode.self, forKey: .webSearchMode) ?? .webSearchOptions
         self.webSearchCustomJSON = try container.decodeIfPresent(String.self, forKey: .webSearchCustomJSON) ?? "{\n  \"enable_search\": true\n}"
     }
 }
@@ -125,7 +200,8 @@ struct OpenAISettings: Codable, Equatable {
     var useCustomBackground: Bool = false
     var customBackgroundHex: String = "F6F1E7"
     var customAccentHex: String = "9C6B3B"
-    var webSearchMode: WebSearchInjectionMode = .enableSearch
+    var webSearchRules: [WebSearchModelRule] = []
+    var webSearchMode: WebSearchInjectionMode = .webSearchOptions
     var webSearchCustomJSON: String = "{\n  \"enable_search\": true\n}"
     var isWebSearchEnabled: Bool = false
 
@@ -232,6 +308,8 @@ struct OpenAISettings: Codable, Equatable {
                 self.apiKey = active.apiKey
                 self.availableModels = active.availableModels
                 self.enabledModels = active.enabledModels
+                self.isWebSearchEnabled = active.webSearchEnabled
+                self.webSearchRules = active.webSearchRules
                 self.webSearchMode = active.webSearchMode
                 self.webSearchCustomJSON = active.webSearchCustomJSON
             }
@@ -290,10 +368,22 @@ struct OpenAISettings: Codable, Equatable {
         return entries
     }
 
+    func resolvedWebSearchConfig() -> (mode: WebSearchInjectionMode, customJSON: String)? {
+        guard isWebSearchEnabled else { return nil }
+        if webSearchRules.isEmpty {
+            return (webSearchMode, webSearchCustomJSON)
+        }
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty else { return nil }
+        if let matched = webSearchRules.first(where: { $0.isEnabled && $0.matches(modelName: trimmedModel) }) {
+            return (matched.mode, matched.customJSON)
+        }
+        return nil
+    }
+
     func resolvedSettings(for conversation: Conversation?) -> OpenAISettings {
         guard let conv = conversation else { return self }
         var copy = self
-        copy.isWebSearchEnabled = conv.isWebSearchEnabled
 
         if let pid = conv.selectedProfileId,
            let profile = providerProfiles.first(where: { $0.id == pid }) {
@@ -302,6 +392,8 @@ struct OpenAISettings: Codable, Equatable {
             copy.apiKey = profile.apiKey
             copy.availableModels = profile.availableModels
             copy.enabledModels = profile.enabledModels
+            copy.isWebSearchEnabled = profile.webSearchEnabled
+            copy.webSearchRules = profile.webSearchRules
             copy.webSearchMode = profile.webSearchMode
             copy.webSearchCustomJSON = profile.webSearchCustomJSON
             if let m = conv.selectedModelName?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
@@ -327,6 +419,8 @@ struct OpenAISettings: Codable, Equatable {
                 copy.apiKey = matchedProfile.apiKey
                 copy.availableModels = matchedProfile.availableModels
                 copy.enabledModels = matchedProfile.enabledModels
+                copy.isWebSearchEnabled = matchedProfile.webSearchEnabled
+                copy.webSearchRules = matchedProfile.webSearchRules
                 copy.webSearchMode = matchedProfile.webSearchMode
                 copy.webSearchCustomJSON = matchedProfile.webSearchCustomJSON
                 copy.modelName = m
@@ -344,6 +438,8 @@ struct OpenAISettings: Codable, Equatable {
         apiKey = profile.apiKey
         availableModels = profile.availableModels
         enabledModels = profile.enabledModels
+        isWebSearchEnabled = profile.webSearchEnabled
+        webSearchRules = profile.webSearchRules
         webSearchMode = profile.webSearchMode
         webSearchCustomJSON = profile.webSearchCustomJSON
         if !profile.enabledModels.isEmpty && !profile.enabledModels.contains(modelName) {
@@ -358,6 +454,8 @@ struct OpenAISettings: Codable, Equatable {
             apiKey = profile.apiKey
             availableModels = profile.availableModels
             enabledModels = profile.enabledModels
+            isWebSearchEnabled = profile.webSearchEnabled
+            webSearchRules = profile.webSearchRules
             webSearchMode = profile.webSearchMode
             webSearchCustomJSON = profile.webSearchCustomJSON
         }
@@ -370,6 +468,8 @@ struct OpenAISettings: Codable, Equatable {
         providerProfiles[idx].apiKey = apiKey
         providerProfiles[idx].availableModels = availableModels
         providerProfiles[idx].enabledModels = enabledModels
+        providerProfiles[idx].webSearchEnabled = isWebSearchEnabled
+        providerProfiles[idx].webSearchRules = webSearchRules
         providerProfiles[idx].webSearchMode = webSearchMode
         providerProfiles[idx].webSearchCustomJSON = webSearchCustomJSON
     }
@@ -382,6 +482,8 @@ struct OpenAISettings: Codable, Equatable {
                 apiKey: apiKey,
                 availableModels: availableModels,
                 enabledModels: enabledModels,
+                webSearchEnabled: isWebSearchEnabled,
+                webSearchRules: webSearchRules,
                 webSearchMode: webSearchMode,
                 webSearchCustomJSON: webSearchCustomJSON
             )
@@ -396,6 +498,8 @@ struct OpenAISettings: Codable, Equatable {
         apiKey = updated.apiKey
         availableModels = updated.availableModels
         enabledModels = updated.enabledModels
+        isWebSearchEnabled = updated.webSearchEnabled
+        webSearchRules = updated.webSearchRules
         webSearchMode = updated.webSearchMode
         webSearchCustomJSON = updated.webSearchCustomJSON
         if !updated.enabledModels.isEmpty && !updated.enabledModels.contains(modelName) {
