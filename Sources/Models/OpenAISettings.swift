@@ -7,6 +7,7 @@ enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
     case openRouterPlugin = "openrouter_plugin"
     case onlineModelSuffix = "online_suffix"
     case googleSearchTool = "google_search"
+    case responsesWebSearch = "responses_web_search"
     case customJSON = "custom_json"
 
     var id: String { rawValue }
@@ -25,6 +26,8 @@ enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
             return "模型后缀 :online (OpenRouter / 反代)"
         case .googleSearchTool:
             return "web_search 工具 (AIStudio2API / Gemini)"
+        case .responsesWebSearch:
+            return "Responses 实时搜索 (AIStudio2API / OpenAI)"
         case .customJSON:
             return "自定义 JSON 参数注入"
         }
@@ -38,6 +41,7 @@ enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
         case .openRouterPlugin: return "OpenRouter web"
         case .onlineModelSuffix: return ":online 后缀"
         case .googleSearchTool: return "web_search 工具"
+        case .responsesWebSearch: return "Responses 实时"
         case .customJSON: return "自定义 JSON"
         }
     }
@@ -56,6 +60,8 @@ enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
             return "请求时自动为 model 追加 \":online\" 后缀"
         case .googleSearchTool:
             return "向请求体 tools 数组追加 {\"type\": \"web_search\"}"
+        case .responsesWebSearch:
+            return "使用 /responses 接口并注入 {\"type\": \"web_search\"}，可实时显示搜索中状态与查询词"
         case .customJSON:
             return "解析下方自定义 JSON 对象并合并到 /chat/completions 请求体"
         }
