@@ -15,6 +15,8 @@ struct AddMCPServerView: View {
     @State private var testResult: String? = nil
     @State private var isSuccess: Bool = false
     @State private var fetchedTools: [MCPTool] = []
+    @State private var fetchedResources: [MCPResource] = []
+    @State private var fetchedPrompts: [MCPPrompt] = []
 
     private enum ServerField: Hashable {
         case name
@@ -286,6 +288,8 @@ struct AddMCPServerView: View {
                     url = s.url
                     token = s.token
                     fetchedTools = s.tools
+                    fetchedResources = s.resources
+                    fetchedPrompts = s.prompts
                 }
             }
         }
@@ -305,11 +309,19 @@ struct AddMCPServerView: View {
         Task {
             do {
                 let tools = try await MCPService.shared.fetchTools(from: target)
+                let resources = (try? await MCPService.shared.fetchResources(from: target)) ?? []
+                let prompts = (try? await MCPService.shared.fetchPrompts(from: target)) ?? []
                 await MainActor.run {
                     let merged = MCPService.mergeTools(existing: fetchedTools, fetched: tools)
                     fetchedTools = merged
+                    fetchedResources = resources
+                    fetchedPrompts = prompts
                     isSuccess = true
-                    testResult = "连接成功，共发现 \(merged.count) 个可用工具"
+                    var extra: [String] = []
+                    if !resources.isEmpty { extra.append("\(resources.count) 个资源") }
+                    if !prompts.isEmpty { extra.append("\(prompts.count) 个模板") }
+                    let extraSuffix = extra.isEmpty ? "" : "（\(extra.joined(separator: "、"))）"
+                    testResult = "连接成功，共发现 \(merged.count) 个可用工具\(extraSuffix)"
                     isTesting = false
                 }
             } catch {
@@ -328,8 +340,10 @@ struct AddMCPServerView: View {
         s.name = name
         s.url = url
         s.token = token
-        if !fetchedTools.isEmpty {
+        if !fetchedTools.isEmpty || !fetchedResources.isEmpty || !fetchedPrompts.isEmpty {
             s.tools = fetchedTools
+            s.resources = fetchedResources
+            s.prompts = fetchedPrompts
             s.lastChecked = Date()
             s.statusMessage = "连接正常"
         }
