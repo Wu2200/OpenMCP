@@ -65,14 +65,34 @@ final class AppLogManager: ObservableObject {
     @Published private(set) var logs: [AppLogEntry] = []
     @Published private(set) var isLoggingEnabled: Bool
     private let maxLogCount = 250
-    private let storageKey = "OpenMCP_AppDiagnosticLogs"
+    private let legacyStorageKey = "OpenMCP_AppDiagnosticLogs"
     private let loggingEnabledKey = "OpenMCP_DiagnosticLoggingEnabled"
+    private let persistenceQueue = DispatchQueue(label: "OpenMCP.AppLogger.persistence", qos: .utility)
+
+    private static var logFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("OpenMCP/diagnostic_logs.json", isDirectory: false)
+    }
 
     private init() {
         isLoggingEnabled = UserDefaults.standard.object(forKey: loggingEnabledKey) as? Bool ?? true
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode([AppLogEntry].self, from: data) {
-            self.logs = decoded.map { entry in
+        let decoder = JSONDecoder()
+        var loadedEntries: [AppLogEntry]? = nil
+        if let fileData = try? Data(contentsOf: Self.logFileURL),
+           let decoded = try? decoder.decode([AppLogEntry].self, from: fileData) {
+            loadedEntries = decoded
+        } else if let legacyData = UserDefaults.standard.data(forKey: legacyStorageKey),
+                  let decoded = try? decoder.decode([AppLogEntry].self, from: legacyData) {
+            loadedEntries = decoded
+            let dirURL = Self.logFileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            if (try? legacyData.write(to: Self.logFileURL, options: .atomic)) != nil {
+                UserDefaults.standard.removeObject(forKey: legacyStorageKey)
+            }
+        }
+        if let loadedEntries {
+            self.logs = loadedEntries.map { entry in
                 var updated = entry
                 if updated.category == .aiStop && (updated.level != .info || updated.title.contains("截断") || updated.title.contains("异常断开")) {
                     updated.category = .aiTruncated
@@ -253,7 +273,11 @@ final class AppLogManager: ObservableObject {
             persist()
         } else {
             logs.removeAll()
-            UserDefaults.standard.removeObject(forKey: storageKey)
+            UserDefaults.standard.removeObject(forKey: legacyStorageKey)
+            let url = Self.logFileURL
+            persistenceQueue.async {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
     }
 
@@ -275,9 +299,14 @@ final class AppLogManager: ObservableObject {
     }
 
     private func persist() {
-        let snapshot = Array(logs.prefix(150))
-        if let data = try? JSONEncoder().encode(snapshot) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+        let snapshot = Array(logs.prefix(maxLogCount))
+        let targetURL = Self.logFileURL
+        persistenceQueue.async {
+            let dirURL = targetURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
         }
     }
 }
