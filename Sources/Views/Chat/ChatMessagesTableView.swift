@@ -87,6 +87,7 @@ enum ChatListRowItem: Identifiable, Equatable {
     )
     case generatingStatus(statusText: String, startDate: Date)
     case errorBanner(message: String, canRetry: Bool)
+    case compactionDivider(checkpoint: CompactionCheckpoint, isExpanded: Bool)
 
     var id: String {
         switch self {
@@ -114,6 +115,8 @@ enum ChatListRowItem: Identifiable, Equatable {
             return "__generating_status__"
         case .errorBanner:
             return "__error_banner__"
+        case .compactionDivider(let checkpoint, _):
+            return "compaction_\(checkpoint.id)"
         }
     }
 
@@ -139,7 +142,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return turnId
         case .assistantActions(let turn, _):
             return turn.id
-        case .generatingStatus, .errorBanner:
+        case .generatingStatus, .errorBanner, .compactionDivider:
             return nil
         }
     }
@@ -154,10 +157,19 @@ enum ChatListRowBuilder {
         statusText: String,
         thinkingStartTime: Date?,
         errorMessage: String?,
-        conversationId: String? = nil
+        conversationId: String? = nil,
+        compactionCheckpoint: CompactionCheckpoint? = nil,
+        isCompactionExpanded: Bool = false
     ) -> [ChatListRowItem] {
         var items: [ChatListRowItem] = []
-        items.reserveCapacity(turns.count * 3 + 2)
+        items.reserveCapacity(turns.count * 3 + 3)
+
+        func appendCheckpointIfNeeded(for turn: MessageDisplayTurn) {
+            if let cp = compactionCheckpoint,
+               turn.underlyingMessageIds.contains(cp.compactedThroughMessageId) {
+                items.append(.compactionDivider(checkpoint: cp, isExpanded: isCompactionExpanded))
+            }
+        }
 
         for (index, turn) in turns.enumerated() {
             if turn.role == .user {
@@ -168,11 +180,13 @@ enum ChatListRowBuilder {
                         isGeneratingGlobal: isGenerating
                     )
                 )
+                appendCheckpointIfNeeded(for: turn)
                 continue
             }
 
             if editingTurnId == turn.id {
                 items.append(.editingAssistantTurn(turn: turn))
+                appendCheckpointIfNeeded(for: turn)
                 continue
             }
 
@@ -191,6 +205,7 @@ enum ChatListRowBuilder {
                         liveReasoningDuration: nil
                     )
                 )
+                appendCheckpointIfNeeded(for: turn)
                 continue
             }
 
@@ -286,6 +301,7 @@ enum ChatListRowBuilder {
                     )
                 )
             }
+            appendCheckpointIfNeeded(for: turn)
         }
 
         if isGenerating && turns.last?.role != .assistant {
@@ -323,6 +339,7 @@ private enum ChatCellReuseKind {
     static let assistantActions = "ChatCell_Actions"
     static let generatingStatus = "ChatCell_Status"
     static let errorBanner = "ChatCell_Error"
+    static let compactionDivider = "ChatCell_Compaction"
 
     static func identifier(for item: ChatListRowItem) -> String {
         switch item {
@@ -338,6 +355,7 @@ private enum ChatCellReuseKind {
         case .assistantActions: return assistantActions
         case .generatingStatus: return generatingStatus
         case .errorBanner: return errorBanner
+        case .compactionDivider: return compactionDivider
         }
     }
 }
@@ -470,6 +488,9 @@ private final class ChatRowHeightCache {
 
         case .assistantActions:
             return 34
+
+        case .compactionDivider(_, let isExpanded):
+            return isExpanded ? 240 : 40
         }
     }
 }
@@ -966,6 +987,7 @@ private struct ChatRowHostedView: View {
     let onInspectLiveReasoning: (String, String) -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onOpenWorkspaceFile: (String) -> Void
+    let onToggleCompactionExpanded: () -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
     private var innerAssistantWidth: CGFloat {
@@ -1154,6 +1176,65 @@ private struct ChatRowHostedView: View {
                         .stroke(Color.red.opacity(0.25), lineWidth: 1)
                 )
                 .frame(width: rowAvailableWidth, alignment: .leading)
+
+            case .compactionDivider(let checkpoint, let isExpanded):
+                VStack(alignment: .leading, spacing: 8) {
+                    Button(action: onToggleCompactionExpanded) {
+                        HStack(spacing: 8) {
+                            Rectangle()
+                                .fill(theme.border)
+                                .frame(height: 0.75)
+
+                            HStack(spacing: 5) {
+                                Image(systemName: "rectangle.compress.vertical")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("以上 \(checkpoint.compactedMessageCount) 条历史已压缩为摘要 · \(isExpanded ? "收起" : "查看")")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .foregroundColor(theme.secondaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(theme.elevatedBackground)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(theme.border.opacity(0.8), lineWidth: 0.75)
+                            )
+                            .fixedSize()
+
+                            Rectangle()
+                                .fill(theme.border)
+                                .frame(height: 0.75)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if isExpanded {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("结构化上下文交接摘要")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                            Text(checkpoint.summaryContent)
+                                .font(.system(size: 12))
+                                .foregroundColor(theme.primaryText)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(theme.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(theme.border, lineWidth: 1)
+                        )
+                    }
+                }
+                .frame(width: rowAvailableWidth, alignment: .center)
 
             case .assistantProse, .assistantBlockquote, .assistantDivider:
                 EmptyView()
@@ -1407,6 +1488,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onRetryLastFromError: () -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onOpenWorkspaceFile: (String) -> Void
+    let onToggleCompactionExpanded: () -> Void
 
     func makeUIViewController(context: Context) -> ChatMessagesTableViewController {
         let vc = ChatMessagesTableViewController()
@@ -1450,6 +1532,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onRetryLastFromError: (() -> Void)?
     private var onPreviewAttachment: ((ChatAttachment) -> Void)?
     private var onOpenWorkspaceFile: ((String) -> Void)?
+    private var onToggleCompactionExpanded: (() -> Void)?
 
     private var didPerformInitialPlacement: Bool = false
     private var initialAutoFollowRequested: Bool = false
@@ -1503,6 +1586,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.assistantActions)
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.generatingStatus)
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.errorBanner)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.compactionDivider)
 
         view.addSubview(tableView)
         NSLayoutConstraint.activate([
@@ -1884,6 +1968,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return MessageBubbleView.editableRawText(for: turn).isEmpty ? "0" : "1"
         case .generatingStatus, .errorBanner:
             return "0"
+        case .compactionDivider(let checkpoint, let isExpanded):
+            return "\(checkpoint.id)|\(checkpoint.summaryContent.utf8.count)|\(isExpanded ? 1 : 0)"
         }
     }
 
@@ -1899,7 +1985,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return (top, bottom)
         case .assistantActions:
             return (2, 6)
-        case .userTurn, .editingAssistantTurn, .generatingStatus, .errorBanner:
+        case .userTurn, .editingAssistantTurn, .generatingStatus, .errorBanner, .compactionDivider:
             return (6, 6)
         }
     }
@@ -2055,6 +2141,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onRetryLastFromError = props.onRetryLastFromError
         self.onPreviewAttachment = props.onPreviewAttachment
         self.onOpenWorkspaceFile = props.onOpenWorkspaceFile
+        self.onToggleCompactionExpanded = props.onToggleCompactionExpanded
 
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
@@ -2483,6 +2570,13 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 return cached
             }
             return UITableView.automaticDimension
+        case .compactionDivider:
+            let width = rowAvailableWidth
+            let key = stateKey(for: item)
+            if let cached = ChatRowHeightCache.shared.height(conversationId: conversationId, rowId: item.id, width: width, stateKey: key) {
+                return cached
+            }
+            return UITableView.automaticDimension
         case .editingAssistantTurn:
             return UITableView.automaticDimension
         case .assistantCode, .assistantTable, .generatingStatus, .errorBanner:
@@ -2604,6 +2698,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             },
             onPreviewAttachment: { [weak self] att in self?.onPreviewAttachment?(att) },
             onOpenWorkspaceFile: { [weak self] path in self?.onOpenWorkspaceFile?(path) },
+            onToggleCompactionExpanded: { [weak self] in self?.onToggleCompactionExpanded?() },
             onIntrinsicLayoutInvalidated: onIntrinsicInvalidated
         )
     }
