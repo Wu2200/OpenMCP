@@ -242,7 +242,11 @@ struct MCPServersView: View {
                 NavigationLink(destination: MCPToolDetailView(server: server)) {
                     HStack(spacing: 5) {
                         Image(systemName: "list.bullet.rectangle")
-                        Text("管理 \(enabledTools)/\(server.tools.count) 个工具")
+                        if server.resources.isEmpty && server.prompts.isEmpty {
+                            Text("管理 \(enabledTools)/\(server.tools.count) 个工具")
+                        } else {
+                            Text("工具 \(enabledTools)/\(server.tools.count) · 资源 \(server.resources.count) · 模板 \(server.prompts.count)")
+                        }
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(theme.accent)
