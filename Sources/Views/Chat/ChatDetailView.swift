@@ -153,6 +153,10 @@ struct ChatDetailView: View {
     @State private var showingLayoutInspector: Bool = false
     @State private var layoutInspectorReport: String = ""
     @State private var showingContextSheet: Bool = false
+    @State private var showingPromptConfigSheet: Bool = false
+    @State private var showingMCPResourceSheet: Bool = false
+    @State private var showingMCPPromptSheet: Bool = false
+    @State private var shareExportFile: ShareableExportFile? = nil
     @State private var isCompactionSummaryExpanded: Bool = false
     @State private var isComposerTaskPlanExpanded: Bool = false
     @State private var dismissedTaskPlanTurnId: String? = nil
@@ -183,7 +187,8 @@ struct ChatDetailView: View {
             title: turnProjection.conversationTitle,
             messages: [],
             selectedProfileId: turnProjection.selectedProfileId,
-            selectedModelName: turnProjection.selectedModelName
+            selectedModelName: turnProjection.selectedModelName,
+            customSystemPrompt: turnProjection.customSystemPrompt
         )
     }
 
@@ -416,6 +421,15 @@ struct ChatDetailView: View {
                     servers: workspace.servers
                 )
             },
+            onForkTurn: { turn in
+                dismissKeyboard()
+                if let forked = storage.forkConversation(
+                    from: conversationId,
+                    throughMessageIds: turn.underlyingMessageIds
+                ) {
+                    storage.pendingOpenConversationId = forked.id
+                }
+            },
             onDeleteTurn: { turn in
                 dismissKeyboard()
                 pendingDeleteTurn = turn
@@ -530,6 +544,32 @@ struct ChatDetailView: View {
 
                             Button(action: {
                                 dismissKeyboard()
+                                showingPromptConfigSheet = true
+                            }) {
+                                Label(
+                                    (turnProjection.customSystemPrompt?.isEmpty == false)
+                                        ? "本对话系统提示词（已自定义）"
+                                        : "本对话系统提示词（预设/自定义）",
+                                    systemImage: "text.bubble"
+                                )
+                            }
+
+                            Button(action: {
+                                dismissKeyboard()
+                                if let md = storage.exportConversationMarkdown(id: conversationId),
+                                   let data = md.data(using: .utf8),
+                                   let file = ShareableExportFile.makeTemporaryFile(
+                                       named: "\(turnProjection.conversationTitle).md",
+                                       content: data
+                                   ) {
+                                    shareExportFile = file
+                                }
+                            }) {
+                                Label("导出对话 Markdown", systemImage: "square.and.arrow.up")
+                            }
+
+                            Button(action: {
+                                dismissKeyboard()
                                 showingWorkspaceSheet = true
                             }) {
                                 Label("本地文件工作区", systemImage: "folder")
@@ -595,6 +635,28 @@ struct ChatDetailView: View {
                     servers: workspace.servers,
                     theme: theme
                 )
+            }
+            .sheet(isPresented: $showingPromptConfigSheet) {
+                ConversationSystemPromptSheet(
+                    conversationId: conversationId,
+                    theme: theme
+                )
+            }
+            .sheet(isPresented: $showingMCPResourceSheet) {
+                MCPResourcePickerSheet(theme: theme) { attachment in
+                    appendPendingAttachment(attachment)
+                }
+            }
+            .sheet(isPresented: $showingMCPPromptSheet) {
+                MCPPromptPickerSheet(theme: theme) { resolvedPrompt in
+                    let trimmedExisting = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    inputText = trimmedExisting.isEmpty
+                        ? resolvedPrompt
+                        : "\(inputText)\n\n\(resolvedPrompt)"
+                }
+            }
+            .sheet(item: $shareExportFile) { file in
+                ActivityShareSheet(activityItems: [file.url])
             }
             .sheet(isPresented: $showingPhotoPicker) {
                 PhotoLibraryPicker { images in
@@ -903,6 +965,20 @@ struct ChatDetailView: View {
                         showingWorkspaceSheet = true
                     }) {
                         Label("引用工作区文件", systemImage: "folder")
+                    }
+
+                    Button(action: {
+                        dismissKeyboard()
+                        showingMCPResourceSheet = true
+                    }) {
+                        Label("引用 MCP 资源", systemImage: "tray.full")
+                    }
+
+                    Button(action: {
+                        dismissKeyboard()
+                        showingMCPPromptSheet = true
+                    }) {
+                        Label("使用 MCP 提示词模板", systemImage: "text.badge.star")
                     }
 
                     Button(action: {
@@ -1579,6 +1655,481 @@ private struct ContextTokenDetailSheet: View {
             Text(value)
                 .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
                 .foregroundColor(muted ? theme.mutedText : theme.primaryText)
+        }
+    }
+}
+
+private struct ConversationSystemPromptSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var storage = DataStorage.shared
+    let conversationId: String
+    let theme: AppThemePalette
+
+    @State private var useCustomPrompt: Bool = false
+    @State private var draftPrompt: String = ""
+
+    private var presets: [SystemPromptPreset] {
+        storage.settings.promptPresets
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Toggle(isOn: $useCustomPrompt) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("为本对话使用独立系统提示词")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(theme.primaryText)
+                                Text("开启后仅覆盖当前对话；关闭则跟随设置中的全局系统提示词")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.mutedText)
+                            }
+                        }
+                        .tint(theme.accent)
+                        .padding(14)
+                        .background(theme.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(theme.border, lineWidth: 1)
+                        )
+
+                        if !presets.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("快速套用预设")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(theme.secondaryText)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(presets) { preset in
+                                            Button {
+                                                useCustomPrompt = true
+                                                draftPrompt = preset.prompt
+                                            } label: {
+                                                Text(preset.name)
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundColor(draftPrompt == preset.prompt && useCustomPrompt ? .white : theme.accent)
+                                                    .padding(.horizontal, 11)
+                                                    .padding(.vertical, 6)
+                                                    .background(
+                                                        draftPrompt == preset.prompt && useCustomPrompt
+                                                            ? theme.accent
+                                                            : theme.accent.opacity(0.12)
+                                                    )
+                                                    .clipShape(Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if useCustomPrompt {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("独立系统提示词内容")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(theme.secondaryText)
+
+                                TextField("输入当前对话专用 System Prompt...", text: $draftPrompt, axis: .vertical)
+                                    .lineLimit(5...12)
+                                    .font(.system(size: 14))
+                                    .foregroundColor(theme.primaryText)
+                                    .padding(12)
+                                    .background(theme.cardBackground)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(theme.border, lineWidth: 1)
+                                    )
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("当前生效（全局系统提示词）")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(theme.mutedText)
+                                Text(storage.settings.systemPrompt.isEmpty ? "（空）" : storage.settings.systemPrompt)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(theme.secondaryText)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(theme.elevatedBackground)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("对话系统提示词")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        storage.updateConversationSystemPrompt(
+                            id: conversationId,
+                            systemPrompt: useCustomPrompt ? draftPrompt : nil
+                        )
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                if let existing = storage.conversations.first(where: { $0.id == conversationId })?.customSystemPrompt,
+                   !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    useCustomPrompt = true
+                    draftPrompt = existing
+                } else {
+                    useCustomPrompt = false
+                    draftPrompt = storage.settings.systemPrompt
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+private struct MCPResourcePickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var storage = DataStorage.shared
+    let theme: AppThemePalette
+    let onSelectAttachment: (ChatAttachment) -> Void
+
+    @State private var isReadingUri: String? = nil
+    @State private var errorMessage: String? = nil
+
+    private struct ResourceEntry: Identifiable {
+        let server: MCPServer
+        let resource: MCPResource
+        var id: String { "\(server.id)::\(resource.uri)" }
+    }
+
+    private var entries: [ResourceEntry] {
+        storage.servers
+            .filter { $0.isEnabled }
+            .flatMap { srv in srv.resources.map { ResourceEntry(server: srv, resource: $0) } }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.red)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.red.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        if entries.isEmpty {
+                            VStack(spacing: 8) {
+                                Text("暂无可用的 MCP 资源")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(theme.primaryText)
+                                Text("请确认已启用支持 resources/list 的 MCP 服务，并在「MCP 工具」页同步刷新。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(theme.secondaryText)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                        } else {
+                            ForEach(entries) { entry in
+                                Button {
+                                    readAndAttach(server: entry.server, resource: entry.resource)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack {
+                                            Text(entry.resource.name)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundColor(theme.primaryText)
+                                            Spacer()
+                                            if isReadingUri == entry.resource.uri {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text(entry.server.name)
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundColor(theme.accent)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(theme.accent.opacity(0.12))
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+                                        Text(entry.resource.uri)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(theme.mutedText)
+                                            .lineLimit(1)
+                                        if let desc = entry.resource.description, !desc.isEmpty {
+                                            Text(desc)
+                                                .font(.system(size: 12))
+                                                .foregroundColor(theme.secondaryText)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(theme.cardBackground)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(theme.border, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isReadingUri != nil)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("引用 MCP 资源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func readAndAttach(server: MCPServer, resource: MCPResource) {
+        isReadingUri = resource.uri
+        errorMessage = nil
+        Task {
+            do {
+                let res = try await MCPService.shared.readResource(server: server, uri: resource.uri)
+                let capped = res.text.count > 120_000
+                    ? String(res.text.prefix(120_000)) + "\n...(资源内容过长已截断)..."
+                    : res.text
+                let att = ChatAttachment(
+                    kind: .file,
+                    fileName: resource.name,
+                    mimeType: res.mimeType ?? resource.mimeType ?? "text/plain",
+                    fileSize: capped.utf8.count,
+                    textContent: capped
+                )
+                await MainActor.run {
+                    isReadingUri = nil
+                    onSelectAttachment(att)
+                    dismiss()
+                }
+            } catch {
+                await MainActor.run {
+                    isReadingUri = nil
+                    errorMessage = "读取资源失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+}
+
+private struct MCPPromptPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var storage = DataStorage.shared
+    let theme: AppThemePalette
+    let onInsertPrompt: (String) -> Void
+
+    private struct PromptEntry: Identifiable {
+        let server: MCPServer
+        let prompt: MCPPrompt
+        var id: String { "\(server.id)::\(prompt.name)" }
+    }
+
+    @State private var selectedEntry: PromptEntry? = nil
+    @State private var argValues: [String: String] = [:]
+    @State private var isLoading: Bool = false
+    @State private var errorMessage: String? = nil
+
+    private var entries: [PromptEntry] {
+        storage.servers
+            .filter { $0.isEnabled }
+            .flatMap { srv in srv.prompts.map { PromptEntry(server: srv, prompt: $0) } }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.red)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.red.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        if let selected = selectedEntry {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text(selected.prompt.name)
+                                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                        .foregroundColor(theme.primaryText)
+                                    Spacer()
+                                    Button("重选") {
+                                        selectedEntry = nil
+                                        argValues = [:]
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(theme.accent)
+                                }
+                                if let desc = selected.prompt.description, !desc.isEmpty {
+                                    Text(desc)
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(theme.secondaryText)
+                                }
+
+                                ForEach(selected.prompt.arguments) { arg in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(arg.name)\(arg.required ? " *" : "")")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(theme.secondaryText)
+                                        TextField(
+                                            arg.description ?? "请输入 \(arg.name)",
+                                            text: Binding(
+                                                get: { argValues[arg.name] ?? "" },
+                                                set: { argValues[arg.name] = $0 }
+                                            )
+                                        )
+                                        .font(.system(size: 13.5))
+                                        .foregroundColor(theme.primaryText)
+                                        .padding(10)
+                                        .background(theme.elevatedBackground)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                }
+
+                                Button {
+                                    fetchAndInsert(server: selected.server, prompt: selected.prompt)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if isLoading {
+                                            ProgressView().controlSize(.small).tint(.white)
+                                        }
+                                        Text(isLoading ? "正在生成模板内容..." : "填入输入框")
+                                            .font(.system(size: 14, weight: .semibold))
+                                    }
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(theme.accent)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isLoading)
+                            }
+                            .padding(14)
+                            .background(theme.cardBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        } else if entries.isEmpty {
+                            VStack(spacing: 8) {
+                                Text("暂无可用的 MCP 提示词模板")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(theme.primaryText)
+                                Text("请确认已启用支持 prompts/list 的 MCP 服务，并在「MCP 工具」页同步刷新。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(theme.secondaryText)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                        } else {
+                            ForEach(entries) { entry in
+                                Button {
+                                    if entry.prompt.arguments.isEmpty {
+                                        fetchAndInsert(server: entry.server, prompt: entry.prompt)
+                                    } else {
+                                        selectedEntry = entry
+                                        argValues = [:]
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack {
+                                            Text(entry.prompt.name)
+                                                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                                                .foregroundColor(theme.primaryText)
+                                            Spacer()
+                                            Text(entry.server.name)
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(theme.accent)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(theme.accent.opacity(0.12))
+                                                .clipShape(Capsule())
+                                        }
+                                        if let desc = entry.prompt.description, !desc.isEmpty {
+                                            Text(desc)
+                                                .font(.system(size: 12))
+                                                .foregroundColor(theme.secondaryText)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(theme.cardBackground)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(theme.border, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isLoading)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("MCP 提示词模板")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func fetchAndInsert(server: MCPServer, prompt: MCPPrompt) {
+        isLoading = true
+        errorMessage = nil
+        Task {
+            do {
+                let text = try await MCPService.shared.getPrompt(server: server, name: prompt.name, arguments: argValues)
+                await MainActor.run {
+                    isLoading = false
+                    onInsertPrompt(text)
+                    dismiss()
+                }
+            } catch {
+                await MainActor.run {
+                    isLoading = false
+                    errorMessage = "获取模板失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 }
