@@ -1,5 +1,41 @@
 import Foundation
 
+enum APIProtocolMode: String, Codable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case openAIChatCompletions = "openai_chat"
+    case openAIResponses = "openai_responses"
+    case anthropicMessages = "anthropic_messages"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动识别 (按 URL / 搜索规则)"
+        case .openAIChatCompletions: return "OpenAI Chat Completions (/chat/completions)"
+        case .openAIResponses: return "OpenAI Responses API (/responses)"
+        case .anthropicMessages: return "Anthropic Messages API (/v1/messages)"
+        }
+    }
+}
+
+enum ReasoningEffortMode: String, Codable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
+}
+
 enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
     case enableSearch = "enable_search"
     case webSearchFlag = "web_search"
@@ -140,6 +176,7 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
     var name: String
     var baseURL: String
     var apiKey: String
+    var protocolMode: APIProtocolMode = .auto
     var availableModels: [String] = []
     var enabledModels: [String] = []
     var webSearchEnabled: Bool = false
@@ -152,6 +189,7 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         name: String = "默认接口配置",
         baseURL: String = "https://api.openai.com/v1",
         apiKey: String = "",
+        protocolMode: APIProtocolMode = .auto,
         availableModels: [String] = [],
         enabledModels: [String] = [],
         webSearchEnabled: Bool = false,
@@ -163,6 +201,7 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         self.name = name
         self.baseURL = baseURL
         self.apiKey = apiKey
+        self.protocolMode = protocolMode
         self.availableModels = availableModels
         self.enabledModels = enabledModels
         self.webSearchEnabled = webSearchEnabled
@@ -177,6 +216,7 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "默认接口配置"
         self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? "https://api.openai.com/v1"
         self.apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        self.protocolMode = try container.decodeIfPresent(APIProtocolMode.self, forKey: .protocolMode) ?? .auto
         self.availableModels = try container.decodeIfPresent([String].self, forKey: .availableModels) ?? []
         if let explicitEnabled = try container.decodeIfPresent([String].self, forKey: .enabledModels) {
             self.enabledModels = explicitEnabled
@@ -222,6 +262,7 @@ struct SystemPromptPreset: Identifiable, Codable, Equatable, Hashable {
 struct OpenAISettings: Codable, Equatable {
     var baseURL: String = "https://api.openai.com/v1"
     var apiKey: String = ""
+    var protocolMode: APIProtocolMode = .auto
     var modelName: String = "gpt-4o"
     var availableModels: [String] = []
     var enabledModels: [String] = []
@@ -233,6 +274,7 @@ struct OpenAISettings: Codable, Equatable {
     private var contextWindowTokensMigrationVersion: Int = 1
     var autoCompactionEnabled: Bool = true
     var maxAgentSteps: Int = 50
+    var reasoningEffort: ReasoningEffortMode = .auto
     var temperature: Double = 0.7
     var themePreset: String = SoftThemePreset.warmOat.rawValue
     var useCustomBackground: Bool = false
@@ -246,6 +288,7 @@ struct OpenAISettings: Codable, Equatable {
     init(
         baseURL: String = "https://api.openai.com/v1",
         apiKey: String = "",
+        protocolMode: APIProtocolMode = .auto,
         modelName: String = "gpt-4o",
         availableModels: [String] = [],
         enabledModels: [String] = [],
@@ -256,6 +299,7 @@ struct OpenAISettings: Codable, Equatable {
         contextWindowTokens: Int = 1_000_000,
         autoCompactionEnabled: Bool = true,
         maxAgentSteps: Int = 50,
+        reasoningEffort: ReasoningEffortMode = .auto,
         temperature: Double = 0.7,
         themePreset: String = SoftThemePreset.warmOat.rawValue,
         useCustomBackground: Bool = false,
@@ -264,6 +308,7 @@ struct OpenAISettings: Codable, Equatable {
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
+        self.protocolMode = protocolMode
         self.modelName = modelName
         self.availableModels = availableModels
         self.enabledModels = enabledModels
@@ -273,6 +318,7 @@ struct OpenAISettings: Codable, Equatable {
         self.contextWindowTokensMigrationVersion = 1
         self.autoCompactionEnabled = autoCompactionEnabled
         self.maxAgentSteps = max(10, min(100, maxAgentSteps))
+        self.reasoningEffort = reasoningEffort
         self.temperature = temperature
         self.themePreset = themePreset
         self.useCustomBackground = useCustomBackground
@@ -285,6 +331,7 @@ struct OpenAISettings: Codable, Equatable {
                 name: "默认接口配置",
                 baseURL: baseURL,
                 apiKey: apiKey,
+                protocolMode: protocolMode,
                 availableModels: availableModels,
                 enabledModels: initialEnabled
             )
@@ -308,6 +355,7 @@ struct OpenAISettings: Codable, Equatable {
 
         self.baseURL = decodedBaseURL
         self.apiKey = decodedApiKey
+        self.protocolMode = try container.decodeIfPresent(APIProtocolMode.self, forKey: .protocolMode) ?? .auto
         self.modelName = decodedModelName
         self.availableModels = decodedAvailable
         self.enabledModels = decodedEnabled
@@ -325,6 +373,7 @@ struct OpenAISettings: Codable, Equatable {
         self.autoCompactionEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoCompactionEnabled) ?? true
         let decodedMaxSteps = try container.decodeIfPresent(Int.self, forKey: .maxAgentSteps) ?? 50
         self.maxAgentSteps = max(10, min(100, decodedMaxSteps))
+        self.reasoningEffort = try container.decodeIfPresent(ReasoningEffortMode.self, forKey: .reasoningEffort) ?? .auto
         self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.7
         self.themePreset = try container.decodeIfPresent(String.self, forKey: .themePreset) ?? SoftThemePreset.warmOat.rawValue
         self.useCustomBackground = try container.decodeIfPresent(Bool.self, forKey: .useCustomBackground) ?? false
@@ -354,6 +403,7 @@ struct OpenAISettings: Codable, Equatable {
             if let active = self.providerProfiles.first(where: { $0.id == self.activeProfileId }) {
                 self.baseURL = active.baseURL
                 self.apiKey = active.apiKey
+                self.protocolMode = active.protocolMode
                 self.availableModels = active.availableModels
                 self.enabledModels = active.enabledModels
                 self.isWebSearchEnabled = active.webSearchEnabled
@@ -362,6 +412,23 @@ struct OpenAISettings: Codable, Equatable {
                 self.webSearchCustomJSON = active.webSearchCustomJSON
             }
         }
+    }
+
+    func resolvedProtocolMode() -> APIProtocolMode {
+        if protocolMode != .auto {
+            return protocolMode
+        }
+        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        if resolvedWebSearchConfig()?.mode == .responsesWebSearch || trimmed.hasSuffix("/responses") {
+            return .openAIResponses
+        }
+        if trimmed.contains("anthropic.com") || trimmed.hasSuffix("/messages") {
+            return .anthropicMessages
+        }
+        return .openAIChatCompletions
     }
 
     var activeProfileIndex: Int? {
@@ -443,6 +510,7 @@ struct OpenAISettings: Codable, Equatable {
             copy.activeProfileId = profile.id
             copy.baseURL = profile.baseURL
             copy.apiKey = profile.apiKey
+            copy.protocolMode = profile.protocolMode
             copy.availableModels = profile.availableModels
             copy.enabledModels = profile.enabledModels
             copy.isWebSearchEnabled = profile.webSearchEnabled
@@ -470,6 +538,7 @@ struct OpenAISettings: Codable, Equatable {
                 copy.activeProfileId = matchedProfile.id
                 copy.baseURL = matchedProfile.baseURL
                 copy.apiKey = matchedProfile.apiKey
+                copy.protocolMode = matchedProfile.protocolMode
                 copy.availableModels = matchedProfile.availableModels
                 copy.enabledModels = matchedProfile.enabledModels
                 copy.isWebSearchEnabled = matchedProfile.webSearchEnabled
@@ -489,6 +558,7 @@ struct OpenAISettings: Codable, Equatable {
         activeProfileId = profile.id
         baseURL = profile.baseURL
         apiKey = profile.apiKey
+        protocolMode = profile.protocolMode
         availableModels = profile.availableModels
         enabledModels = profile.enabledModels
         isWebSearchEnabled = profile.webSearchEnabled
@@ -505,6 +575,7 @@ struct OpenAISettings: Codable, Equatable {
             activeProfileId = profile.id
             baseURL = profile.baseURL
             apiKey = profile.apiKey
+            protocolMode = profile.protocolMode
             availableModels = profile.availableModels
             enabledModels = profile.enabledModels
             isWebSearchEnabled = profile.webSearchEnabled
@@ -519,6 +590,7 @@ struct OpenAISettings: Codable, Equatable {
         guard let idx = activeProfileIndex else { return }
         providerProfiles[idx].baseURL = baseURL
         providerProfiles[idx].apiKey = apiKey
+        providerProfiles[idx].protocolMode = protocolMode
         providerProfiles[idx].availableModels = availableModels
         providerProfiles[idx].enabledModels = enabledModels
         providerProfiles[idx].webSearchEnabled = isWebSearchEnabled
@@ -533,6 +605,7 @@ struct OpenAISettings: Codable, Equatable {
                 name: "默认接口配置",
                 baseURL: baseURL,
                 apiKey: apiKey,
+                protocolMode: protocolMode,
                 availableModels: availableModels,
                 enabledModels: enabledModels,
                 webSearchEnabled: isWebSearchEnabled,
@@ -549,6 +622,7 @@ struct OpenAISettings: Codable, Equatable {
         activeProfileId = updated.id
         baseURL = updated.baseURL
         apiKey = updated.apiKey
+        protocolMode = updated.protocolMode
         availableModels = updated.availableModels
         enabledModels = updated.enabledModels
         isWebSearchEnabled = updated.webSearchEnabled
