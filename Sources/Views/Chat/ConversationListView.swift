@@ -9,6 +9,7 @@ struct ConversationListView: View {
     @State private var renameText: String = ""
     @State private var deletingConversation: Conversation? = nil
     @State private var clearingConversation: Conversation? = nil
+    @State private var shareExportFile: ShareableExportFile? = nil
     @ObservedObject private var activity = GenerationActivityTracker.shared
     @FocusState private var isSearchFocused: Bool
 
@@ -22,19 +23,29 @@ struct ConversationListView: View {
 
     private var filteredConversations: [Conversation] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return storage.conversations }
-        return storage.conversations.filter { conv in
-            if conv.title.lowercased().contains(query) { return true }
-            return conv.messages.contains { msg in
-                if msg.content.lowercased().contains(query) { return true }
-                if let atts = msg.attachments {
-                    return atts.contains {
-                        $0.fileName.lowercased().contains(query) || ($0.textContent?.lowercased().contains(query) == true)
+        let base: [Conversation]
+        if query.isEmpty {
+            base = storage.conversations
+        } else {
+            base = storage.conversations.filter { conv in
+                if conv.title.lowercased().contains(query) { return true }
+                return conv.messages.contains { msg in
+                    if msg.content.lowercased().contains(query) { return true }
+                    if let atts = msg.attachments {
+                        return atts.contains {
+                            $0.fileName.lowercased().contains(query) || ($0.textContent?.lowercased().contains(query) == true)
+                        }
                     }
+                    return false
                 }
-                return false
             }
         }
+        return base.enumerated().sorted { lhs, rhs in
+            if lhs.element.isPinned != rhs.element.isPinned {
+                return lhs.element.isPinned && !rhs.element.isPinned
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     private func resolveDisplayModelName(for conv: Conversation) -> String {
@@ -97,6 +108,16 @@ struct ConversationListView: View {
                                     }
                                     navigationPath.append(conv.id)
                                 },
+                                onTogglePin: {
+                                    storage.togglePinConversation(id: conv.id)
+                                },
+                                onExport: {
+                                    if let md = storage.exportConversationMarkdown(id: conv.id),
+                                       let data = md.data(using: .utf8),
+                                       let file = ShareableExportFile.makeTemporaryFile(named: "\(conv.title).md", content: data) {
+                                        shareExportFile = file
+                                    }
+                                },
                                 onRename: {
                                     renameText = conv.title
                                     renamingConversation = conv
@@ -111,6 +132,14 @@ struct ConversationListView: View {
                                 }
                             )
                             .equatable()
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button {
+                                    storage.togglePinConversation(id: conv.id)
+                                } label: {
+                                    Label(conv.isPinned ? "取消置顶" : "置顶", systemImage: conv.isPinned ? "pin.slash.fill" : "pin.fill")
+                                }
+                                .tint(theme.accent)
+                            }
                             .swipeActions(edge: .leading, allowsFullSwipe: false) {
                                 Button {
                                     withTransaction(Transaction(animation: nil)) {
@@ -205,6 +234,15 @@ struct ConversationListView: View {
                 }
             } message: {
                 Text("将清空「\(clearingConversation?.title ?? "该对话")」中的所有消息内容，但保留此对话。")
+            }
+            .sheet(item: $shareExportFile) { file in
+                ActivityShareSheet(activityItems: [file.url])
+            }
+            .onChange(of: storage.pendingOpenConversationId) { targetId in
+                guard let targetId, !targetId.isEmpty else { return }
+                storage.pendingOpenConversationId = nil
+                isSearchFocused = false
+                navigationPath = [targetId]
             }
         }
     }
@@ -366,6 +404,8 @@ private struct ConversationRowCardView: View, Equatable {
     let activityLabel: String?
     let theme: AppThemePalette
     let onOpen: () -> Void
+    let onTogglePin: () -> Void
+    let onExport: () -> Void
     let onRename: () -> Void
     let onClear: () -> Void
     let onDelete: () -> Void
@@ -373,6 +413,7 @@ private struct ConversationRowCardView: View, Equatable {
     static func == (lhs: ConversationRowCardView, rhs: ConversationRowCardView) -> Bool {
         lhs.conv.id == rhs.conv.id &&
         lhs.conv.title == rhs.conv.title &&
+        lhs.conv.isPinned == rhs.conv.isPinned &&
         lhs.conv.updatedAt == rhs.conv.updatedAt &&
         lhs.conv.selectedProfileId == rhs.conv.selectedProfileId &&
         lhs.conv.selectedModelName == rhs.conv.selectedModelName &&
@@ -433,10 +474,17 @@ private struct ConversationRowCardView: View, Equatable {
                         }
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(conv.title)
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(theme.primaryText)
-                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                if conv.isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(theme.accent)
+                                }
+                                Text(conv.title)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(theme.primaryText)
+                                    .lineLimit(1)
+                            }
 
                             HStack(spacing: 8) {
                                 Text(conv.updatedAt, format: .dateTime.month().day().hour().minute())
@@ -528,6 +576,14 @@ private struct ConversationRowCardView: View, Equatable {
             .buttonStyle(.plain)
 
             Menu {
+                Button(action: onTogglePin) {
+                    Label(conv.isPinned ? "取消置顶" : "置顶对话", systemImage: conv.isPinned ? "pin.slash" : "pin")
+                }
+
+                Button(action: onExport) {
+                    Label("导出 Markdown", systemImage: "square.and.arrow.up")
+                }
+
                 Button(action: onRename) {
                     Label("重命名", systemImage: "pencil")
                 }
