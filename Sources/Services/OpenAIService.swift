@@ -1338,9 +1338,9 @@ class OpenAIService {
     }
 
     private func applyWebSearchInjection(to payload: inout [String: Any], settings: OpenAISettings) -> String? {
-        guard settings.isWebSearchEnabled else { return nil }
+        guard let config = settings.resolvedWebSearchConfig() else { return nil }
 
-        switch settings.webSearchMode {
+        switch config.mode {
         case .enableSearch:
             payload["enable_search"] = true
             return "enable_search=true"
@@ -1380,7 +1380,7 @@ class OpenAIService {
             return "tools+={type: web_search}"
 
         case .customJSON:
-            let trimmed = settings.webSearchCustomJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = config.customJSON.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let data = trimmed.data(using: .utf8),
                   let customDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   !customDict.isEmpty else {
