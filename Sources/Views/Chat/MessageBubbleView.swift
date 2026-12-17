@@ -281,6 +281,7 @@ struct ActiveStreamingAssistantView: View {
                     liveStatusText: statusText,
                     didWebSearch: turn.didWebSearch,
                     webSearchSourceCount: turn.webSearchSourceCount,
+                    webSearchQueries: turn.webSearchQueries,
                     hasBodyText: !trimmedText.isEmpty,
                     totalDurationSeconds: nil,
                     startDate: thinkingStartTime ?? turn.createdAt,
