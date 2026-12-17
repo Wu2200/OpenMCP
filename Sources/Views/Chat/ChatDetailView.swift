@@ -1270,7 +1270,7 @@ private struct ContextTokenBadge: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("当前上下文 \(entry.count.formatted()) / \(entry.contextWindowTokens.formatted()) 个 Token")
+            .accessibilityLabel("当前上下文 \(ContextTokenStore.formatDetailWanCount(entry.count)) / \(ContextTokenStore.formatDetailWanCount(entry.contextWindowTokens))")
         }
     }
 }
@@ -1321,10 +1321,10 @@ private struct ContextTokenDetailSheet: View {
 
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .firstTextBaseline) {
-                                    Text("\(entry.count.formatted())")
+                                    Text(ContextTokenStore.formatDetailWanCount(entry.count))
                                         .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
                                         .foregroundColor(theme.primaryText)
-                                    Text("/ \(entry.contextWindowTokens.formatted()) tokens (\(percentText))")
+                                    Text("/ \(ContextTokenStore.formatDetailWanCount(entry.contextWindowTokens)) (\(percentText))")
                                         .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
                                         .foregroundColor(theme.secondaryText)
                                     Spacer()
@@ -1364,15 +1364,15 @@ private struct ContextTokenDetailSheet: View {
                             )
 
                             VStack(spacing: 10) {
-                                detailRow(title: "系统提示词与工具定义", value: "\(entry.systemAndToolsTokens.formatted()) tokens")
+                                detailRow(title: "系统提示词与工具定义", value: ContextTokenStore.formatDetailWanCount(entry.systemAndToolsTokens))
                                 if entry.toolSchemaTokens > 0 {
-                                    detailRow(title: "其中工具参数 Schema", value: "\(entry.toolSchemaTokens.formatted()) tokens", muted: true)
+                                    detailRow(title: "其中工具参数 Schema", value: ContextTokenStore.formatDetailWanCount(entry.toolSchemaTokens), muted: true)
                                 }
-                                detailRow(title: "对话历史与当前输出", value: "\(entry.historyTokens.formatted()) tokens")
+                                detailRow(title: "对话历史与当前输出", value: ContextTokenStore.formatDetailWanCount(entry.historyTokens))
                                 if entry.draftTokens > 0 {
-                                    detailRow(title: "当前输入草稿与附件", value: "\(entry.draftTokens.formatted()) tokens")
+                                    detailRow(title: "当前输入草稿与附件", value: ContextTokenStore.formatDetailWanCount(entry.draftTokens))
                                 }
-                                detailRow(title: "单次输入预算上限", value: "\(entry.inputBudgetTokens.formatted()) tokens", muted: true)
+                                detailRow(title: "单次输入预算上限", value: ContextTokenStore.formatDetailWanCount(entry.inputBudgetTokens), muted: true)
                             }
                             .padding(14)
                             .background(theme.cardBackground)
