@@ -34,6 +34,7 @@ struct MessageDisplayTurn: Identifiable, Equatable {
     var taskPlanSteps: [TaskPlanStep] = []
     var didWebSearch: Bool = false
     var webSearchSourceCount: Int = 0
+    var webSearchQueries: [String] = []
     var createdAt: Date
     var underlyingMessageIds: [String]
     var totalDurationSeconds: TimeInterval? = nil
@@ -95,6 +96,16 @@ final class ChatTurnProjectionStore: ObservableObject {
                 mix(UInt64(msg.attachments?.count ?? 0))
                 mix(msg.didWebSearch == true ? 1 : 0)
                 mix(UInt64(msg.webSearchSourceCount ?? 0))
+                let queryCount = msg.webSearchQueries?.count ?? 0
+                mix(UInt64(queryCount))
+                if let queries = msg.webSearchQueries {
+                    for q in queries {
+                        mix(UInt64(q.utf8.count))
+                        if let b = q.utf8.last {
+                            mix(UInt64(b))
+                        }
+                    }
+                }
                 if let duration = msg.generationDuration {
                     mix(UInt64(max(0, Int(round(duration * 10)))))
                 } else {
@@ -314,6 +325,11 @@ final class ChatTurnProjectionStore: ObservableObject {
                     if let srcCount = message.webSearchSourceCount, srcCount > turns[lastIndex].webSearchSourceCount {
                         turns[lastIndex].webSearchSourceCount = srcCount
                     }
+                    if let queries = message.webSearchQueries {
+                        for q in queries where !q.isEmpty && !turns[lastIndex].webSearchQueries.contains(q) {
+                            turns[lastIndex].webSearchQueries.append(q)
+                        }
+                    }
                     if let duration = message.generationDuration {
                         turns[lastIndex].totalDurationSeconds = duration
                     }
@@ -331,6 +347,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                             taskPlanSteps: latestPlanSteps,
                             didWebSearch: message.didWebSearch == true,
                             webSearchSourceCount: message.webSearchSourceCount ?? 0,
+                            webSearchQueries: message.webSearchQueries ?? [],
                             createdAt: message.createdAt,
                             underlyingMessageIds: [message.id],
                             totalDurationSeconds: message.generationDuration
