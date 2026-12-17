@@ -10,6 +10,7 @@ struct AddMCPServerView: View {
     @State private var name: String = ""
     @State private var url: String = ""
     @State private var token: String = ""
+    @State private var customHeaders: [MCPHeaderItem] = []
     @State private var showToken: Bool = false
     @State private var isTesting: Bool = false
     @State private var testResult: String? = nil
@@ -183,6 +184,57 @@ struct AddMCPServerView: View {
                                 .onTapGesture { focusedField = .token }
                             }
 
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("自定义请求头 (HTTP Headers，可选)")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(theme.secondaryText)
+                                    Spacer()
+                                    Button {
+                                        customHeaders.append(MCPHeaderItem(key: "", value: ""))
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "plus.circle.fill")
+                                            Text("添加")
+                                        }
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(theme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                ForEach($customHeaders) { $header in
+                                    HStack(spacing: 8) {
+                                        TextField("Header 名（如 X-API-Key）", text: $header.key)
+                                            .textInputAutocapitalization(.never)
+                                            .disableAutocorrection(true)
+                                            .font(.system(size: 12.5, design: .monospaced))
+                                            .foregroundColor(theme.primaryText)
+                                            .padding(9)
+                                            .background(theme.elevatedBackground)
+                                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                                        TextField("Value", text: $header.value)
+                                            .textInputAutocapitalization(.never)
+                                            .disableAutocorrection(true)
+                                            .font(.system(size: 12.5, design: .monospaced))
+                                            .foregroundColor(theme.primaryText)
+                                            .padding(9)
+                                            .background(theme.elevatedBackground)
+                                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                                        Button {
+                                            customHeaders.removeAll { $0.id == header.id }
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 12))
+                                                .foregroundColor(.red.opacity(0.8))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
                             Button(action: testAndFetch) {
                                 HStack(spacing: 8) {
                                     if isTesting {
@@ -287,6 +339,7 @@ struct AddMCPServerView: View {
                     name = s.name
                     url = s.url
                     token = s.token
+                    customHeaders = s.customHeaders
                     fetchedTools = s.tools
                     fetchedResources = s.resources
                     fetchedPrompts = s.prompts
@@ -304,7 +357,8 @@ struct AddMCPServerView: View {
         dismissKeyboard()
         isTesting = true
         testResult = nil
-        let target = MCPServer(name: name, url: url, token: token)
+        let sanitizedHeaders = customHeaders.filter { !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let target = MCPServer(name: name, url: url, token: token, customHeaders: sanitizedHeaders)
 
         Task {
             do {
@@ -340,6 +394,7 @@ struct AddMCPServerView: View {
         s.name = name
         s.url = url
         s.token = token
+        s.customHeaders = customHeaders.filter { !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !fetchedTools.isEmpty || !fetchedResources.isEmpty || !fetchedPrompts.isEmpty {
             s.tools = fetchedTools
             s.resources = fetchedResources
