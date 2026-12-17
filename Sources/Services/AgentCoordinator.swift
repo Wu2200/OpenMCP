@@ -498,13 +498,7 @@ class AgentCoordinator: ObservableObject {
     }
 
     private static func compactTokenDisplay(_ value: Int) -> String {
-        if value < 1_000 {
-            return "\(value)"
-        }
-        if value < 100_000 {
-            return String(format: "%.1fK", Double(value) / 1_000)
-        }
-        return String(format: "%.0fK", Double(value) / 1_000)
+        ContextTokenStore.formatCompactCount(value)
     }
 
     func startSendMessage(
