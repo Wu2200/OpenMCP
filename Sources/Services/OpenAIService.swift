@@ -1381,6 +1381,12 @@ class OpenAIService {
             if let queries = grounding["webSearchQueries"] as? [Any], !queries.isEmpty {
                 sawSignal = true
             }
+            if let supports = grounding["groundingSupports"] as? [Any], !supports.isEmpty {
+                sawSignal = true
+            }
+            if let entryPoint = grounding["searchEntryPoint"] as? [String: Any], !entryPoint.isEmpty {
+                sawSignal = true
+            }
             if let chunks = grounding["groundingChunks"] as? [[String: Any]], !chunks.isEmpty {
                 sawSignal = true
                 for chunk in chunks {
@@ -1388,6 +1394,36 @@ class OpenAIService {
                        let uri = web["uri"] as? String, !uri.isEmpty {
                         urls.insert(uri)
                     }
+                }
+            }
+        }
+
+        func collectSearchResults(_ raw: Any?) {
+            guard let list = raw as? [Any], !list.isEmpty else { return }
+            sawSignal = true
+            for item in list {
+                if let urlStr = item as? String, !urlStr.isEmpty {
+                    urls.insert(urlStr)
+                } else if let dict = item as? [String: Any] {
+                    let urlStr = (dict["url"] as? String) ?? (dict["link"] as? String) ?? ""
+                    if !urlStr.isEmpty {
+                        urls.insert(urlStr)
+                    }
+                }
+            }
+        }
+
+        func collectContainer(_ obj: [String: Any]) {
+            collectAnnotations(obj["annotations"])
+            collectGrounding(obj["grounding_metadata"] ?? obj["groundingMetadata"])
+            collectSearchResults(obj["search_results"] ?? obj["searchResults"])
+            if let searchInfo = obj["search_info"] as? [String: Any] {
+                collectSearchResults(searchInfo["search_results"] ?? searchInfo["searchResults"])
+            }
+            if let extra = obj["extra_content"] as? [String: Any] {
+                collectGrounding(extra["grounding_metadata"] ?? extra["groundingMetadata"])
+                if let google = extra["google"] as? [String: Any] {
+                    collectGrounding(google["grounding_metadata"] ?? google["groundingMetadata"])
                 }
             }
         }
@@ -1404,19 +1440,22 @@ class OpenAIService {
             }
         }
 
-        collectGrounding(json["grounding_metadata"] ?? json["groundingMetadata"])
+        collectContainer(json)
+
+        if let candidates = json["candidates"] as? [[String: Any]] {
+            for candidate in candidates {
+                collectContainer(candidate)
+            }
+        }
 
         if let choices = json["choices"] as? [[String: Any]] {
             for choice in choices {
-                collectAnnotations(choice["annotations"])
-                collectGrounding(choice["grounding_metadata"] ?? choice["groundingMetadata"])
+                collectContainer(choice)
                 if let delta = choice["delta"] as? [String: Any] {
-                    collectAnnotations(delta["annotations"])
-                    collectGrounding(delta["grounding_metadata"] ?? delta["groundingMetadata"])
+                    collectContainer(delta)
                 }
                 if let messageObj = choice["message"] as? [String: Any] {
-                    collectAnnotations(messageObj["annotations"])
-                    collectGrounding(messageObj["grounding_metadata"] ?? messageObj["groundingMetadata"])
+                    collectContainer(messageObj)
                 }
             }
         }
