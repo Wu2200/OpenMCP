@@ -7,6 +7,13 @@ struct MCPServersView: View {
     @State private var isRefreshingAll: Bool = false
     @State private var refreshingServerId: String? = nil
 
+    private static let syncRelativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
     private var theme: AppThemePalette {
         storage.settings.currentTheme
     }
@@ -200,6 +207,7 @@ struct MCPServersView: View {
                         Text(server.name)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(theme.primaryText)
+                            .lineLimit(1)
 
                         Text(server.isEnabled ? "已启用" : "已停用")
                             .font(.system(size: 10, weight: .semibold))
@@ -208,12 +216,14 @@ struct MCPServersView: View {
                             .padding(.vertical, 2)
                             .background(server.isEnabled ? theme.accent.opacity(0.12) : theme.elevatedBackground)
                             .clipShape(Capsule())
+                            .fixedSize()
                     }
 
                     Text(server.url)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundColor(theme.secondaryText)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
 
                 Spacer()
@@ -238,40 +248,67 @@ struct MCPServersView: View {
             Divider()
                 .overlay(theme.border)
 
+            NavigationLink(destination: MCPToolDetailView(server: server)) {
+                HStack(spacing: 8) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(theme.accent)
+
+                    Text(serverCapabilitySummary(for: server, enabledTools: enabledTools))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(theme.accent.opacity(0.75))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity)
+                .background(theme.accent.opacity(0.11))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
             HStack(spacing: 8) {
-                NavigationLink(destination: MCPToolDetailView(server: server)) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "list.bullet.rectangle")
-                        if server.resources.isEmpty && server.prompts.isEmpty {
-                            Text("管理 \(enabledTools)/\(server.tools.count) 个工具")
-                        } else {
-                            Text("工具 \(enabledTools)/\(server.tools.count) · 资源 \(server.resources.count) · 模板 \(server.prompts.count)")
-                        }
+                if let lastChecked = server.lastChecked {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 11))
+                        Text(formattedSyncTime(lastChecked))
+                            .font(.system(size: 11.5))
                     }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(theme.accent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(theme.accent.opacity(0.12))
-                    .clipShape(Capsule())
+                    .foregroundColor(theme.mutedText)
+                    .lineLimit(1)
+                } else {
+                    Text("尚未同步")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.mutedText)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 Button(action: { refreshSingleServer(server) }) {
-                    if refreshingServerId == server.id {
-                        ProgressView()
-                            .scaleEffect(0.75)
-                            .frame(width: 30, height: 30)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(theme.secondaryText)
-                            .frame(width: 32, height: 32)
-                            .background(theme.elevatedBackground)
-                            .clipShape(Circle())
+                    Group {
+                        if refreshingServerId == server.id {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(theme.accent)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(theme.secondaryText)
+                        }
                     }
+                    .frame(width: 32, height: 32)
+                    .background(theme.elevatedBackground)
+                    .clipShape(Circle())
                 }
+                .accessibilityLabel("同步服务")
 
                 Button(action: { serverToEdit = server }) {
                     Image(systemName: "pencil")
@@ -281,6 +318,7 @@ struct MCPServersView: View {
                         .background(theme.elevatedBackground)
                         .clipShape(Circle())
                 }
+                .accessibilityLabel("编辑服务")
 
                 Button(action: { storage.deleteServer(id: server.id) }) {
                     Image(systemName: "trash")
@@ -290,6 +328,7 @@ struct MCPServersView: View {
                         .background(Color.red.opacity(0.1))
                         .clipShape(Circle())
                 }
+                .accessibilityLabel("删除服务")
             }
         }
         .padding(16)
@@ -299,6 +338,27 @@ struct MCPServersView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+    }
+
+    private func serverCapabilitySummary(for server: MCPServer, enabledTools: Int) -> String {
+        guard !server.resources.isEmpty || !server.prompts.isEmpty else {
+            return "管理 \(enabledTools)/\(server.tools.count) 个工具"
+        }
+        var parts = ["工具 \(enabledTools)/\(server.tools.count)"]
+        if !server.resources.isEmpty {
+            parts.append("资源 \(server.resources.count)")
+        }
+        if !server.prompts.isEmpty {
+            parts.append("模板 \(server.prompts.count)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func formattedSyncTime(_ date: Date) -> String {
+        if Date().timeIntervalSince(date) < 60 {
+            return "刚刚同步"
+        }
+        return "同步于 \(Self.syncRelativeFormatter.localizedString(for: date, relativeTo: Date()))"
     }
 
     private func refreshSingleServer(_ server: MCPServer) {

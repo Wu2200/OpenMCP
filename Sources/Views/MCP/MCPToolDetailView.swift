@@ -47,7 +47,7 @@ struct MCPToolDetailView: View {
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundColor(theme.secondaryText)
                             }
-                            Spacer()
+                            Spacer(minLength: 8)
                             Text("\(server.tools.filter { $0.isEnabled }.count)/\(server.tools.count) 启用")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(theme.accent)
@@ -55,6 +55,7 @@ struct MCPToolDetailView: View {
                                 .padding(.vertical, 5)
                                 .background(theme.accent.opacity(0.12))
                                 .clipShape(Capsule())
+                                .fixedSize()
                         }
 
                         if !server.tools.isEmpty {
