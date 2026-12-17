@@ -161,6 +161,8 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
     var attachments: [ChatAttachment]? = nil
     var toolCalls: [ToolCallItem]?
     var toolCallId: String?
+    var didWebSearch: Bool? = nil
+    var webSearchSourceCount: Int? = nil
     var createdAt: Date = Date()
     var generationDuration: TimeInterval? = nil
 }
