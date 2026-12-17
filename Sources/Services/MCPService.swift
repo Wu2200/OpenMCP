@@ -1,6 +1,16 @@
 import Foundation
 import UIKit
 
+struct MCPExtractedImage: Equatable, Sendable {
+    let mimeType: String
+    let base64Data: String
+}
+
+struct MCPToolCallOutput: Equatable, Sendable {
+    let text: String
+    let images: [MCPExtractedImage]
+}
+
 actor MCPService {
     static let shared = MCPService()
 
@@ -373,6 +383,15 @@ actor MCPService {
     }
 
     func callTool(server: MCPServer, rawName: String, argumentsJSON: String) async throws -> String {
+        try await callToolDetailed(server: server, rawName: rawName, argumentsJSON: argumentsJSON).text
+    }
+
+    func callToolDetailed(
+        server: MCPServer,
+        rawName: String,
+        argumentsJSON: String,
+        onProgress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MCPToolCallOutput {
         guard let url = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw URLError(.badURL)
         }
@@ -393,14 +412,21 @@ actor MCPService {
             "method": "tools/call",
             "params": [
                 "name": rawName,
-                "arguments": parsedArgs
+                "arguments": parsedArgs,
+                "_meta": [
+                    "progressToken": requestId
+                ]
             ]
         ]
-        let request = try makeRequest(server: server, url: url, body: callPayload, session: activeSession, timeout: 60)
-        let data: Data
+        let request = try makeRequest(server: server, url: url, body: callPayload, session: activeSession, timeout: 90)
+        let parsedResult: (response: Any, toolsListChanged: Bool)
         do {
-            let (respData, _) = try await send(request, serverId: serverId)
-            data = respData
+            parsedResult = try await sendToolCallStreaming(
+                request,
+                serverId: serverId,
+                expectedID: requestId,
+                onProgress: onProgress
+            )
         } catch {
             // 若因服务端重启/Session 过期导致 404，后台触发一次工具目录检查以便下一轮使用最新定义
             if sessions[serverId] == nil {
@@ -411,7 +437,6 @@ actor MCPService {
             throw error
         }
 
-        let parsedResult = try parseResponse(data: data, expectedID: requestId)
         if parsedResult.toolsListChanged {
             Task { @MainActor in
                 _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: true)
@@ -424,7 +449,7 @@ actor MCPService {
 
         let parsedJSON = parsedResult.response
         guard let dict = parsedJSON as? [String: Any] else {
-            return String(data: data, encoding: .utf8) ?? "{}"
+            return MCPToolCallOutput(text: String(describing: parsedJSON), images: [])
         }
 
         if let error = dict["error"] as? [String: Any], let msg = error["message"] as? String {
@@ -438,7 +463,135 @@ actor MCPService {
         }
 
         let resultObj = dict["result"] ?? dict
-        return extractContent(from: resultObj)
+        return Self.extractToolOutput(from: resultObj)
+    }
+
+    private func sendToolCallStreaming(
+        _ request: URLRequest,
+        serverId: String,
+        expectedID: String,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws -> (response: Any, toolsListChanged: Bool) {
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            if httpResponse.statusCode == 404 {
+                sessions.removeValue(forKey: serverId)
+            }
+            var errorData = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                errorData.append(byte)
+                if errorData.count > 8192 { break }
+            }
+            let responseText = String(data: errorData, encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "MCPService",
+                code: httpResponse.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"]
+            )
+        }
+
+        let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if !contentType.contains("event-stream") {
+            var rawData = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                rawData.append(byte)
+            }
+            return try parseResponse(data: rawData, expectedID: expectedID)
+        }
+
+        var toolsListChanged = false
+        var dataLines: [String] = []
+        var lineBuffer = Data()
+        var matchedResponse: Any? = nil
+
+        func handleSSEObject(_ object: Any) {
+            if containsToolsListChangedNotification(object) {
+                toolsListChanged = true
+            }
+            if let progressLabel = extractProgressLabel(from: object) {
+                onProgress?(progressLabel)
+            }
+            if responseMatches(object, expectedID: expectedID) {
+                matchedResponse = object
+            }
+        }
+
+        func flushEvent() {
+            guard !dataLines.isEmpty else { return }
+            let payload = dataLines.joined(separator: "\n")
+            dataLines.removeAll(keepingCapacity: true)
+            guard payload != "[DONE]",
+                  let payloadData = payload.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: payloadData) else { return }
+            handleSSEObject(object)
+        }
+
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if byte == 0x0A {
+                if lineBuffer.last == 0x0D {
+                    lineBuffer.removeLast()
+                }
+                let line = String(decoding: lineBuffer, as: UTF8.self)
+                lineBuffer.removeAll(keepingCapacity: true)
+                if line.isEmpty {
+                    flushEvent()
+                    if matchedResponse != nil { break }
+                    continue
+                }
+                if line.hasPrefix(":") { continue }
+                if line.hasPrefix("data:") {
+                    var value = String(line.dropFirst(5))
+                    if value.first == " " { value.removeFirst() }
+                    dataLines.append(value)
+                }
+            } else {
+                lineBuffer.append(byte)
+            }
+        }
+        if !lineBuffer.isEmpty {
+            if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+            let line = String(decoding: lineBuffer, as: UTF8.self)
+            if line.hasPrefix("data:") {
+                var value = String(line.dropFirst(5))
+                if value.first == " " { value.removeFirst() }
+                dataLines.append(value)
+            }
+        }
+        flushEvent()
+
+        if let matchedResponse {
+            return (matchedResponse, toolsListChanged)
+        }
+        throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到与请求 ID 匹配的 MCP 响应"])
+    }
+
+    private func extractProgressLabel(from object: Any) -> String? {
+        guard let dict = object as? [String: Any],
+              (dict["method"] as? String) == "notifications/progress",
+              let params = dict["params"] as? [String: Any] else {
+            return nil
+        }
+        let message = (params["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let progress = (params["progress"] as? Double) ?? (params["progress"] as? NSNumber)?.doubleValue
+        let total = (params["total"] as? Double) ?? (params["total"] as? NSNumber)?.doubleValue
+
+        if let progress, let total, total > 0 {
+            let pct = Int(((progress / total) * 100.0).rounded())
+            return message.isEmpty ? "进度 \(pct)%" : "\(message) (\(pct)%)"
+        }
+        if !message.isEmpty {
+            return message
+        }
+        if let progress {
+            return "进度 \(Int(progress.rounded()))"
+        }
+        return nil
     }
 
     private func parseResponse(
@@ -516,41 +669,59 @@ actor MCPService {
         return responseID == expectedID
     }
 
-    private func extractContent(from object: Any) -> String {
+    nonisolated static func extractToolOutput(from object: Any) -> MCPToolCallOutput {
         if let dict = object as? [String: Any] {
             if let contentArray = dict["content"] as? [[String: Any]] {
                 var pieces: [String] = []
+                var images: [MCPExtractedImage] = []
                 for item in contentArray {
-                    if let text = item["text"] as? String {
+                    let itemType = (item["type"] as? String ?? "").lowercased()
+                    if itemType == "image",
+                       let data = item["data"] as? String,
+                       !data.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let mime = (item["mimeType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        images.append(MCPExtractedImage(mimeType: (mime?.isEmpty == false) ? mime! : "image/png", base64Data: data))
+                    } else if let text = item["text"] as? String {
                         pieces.append(text)
                     } else if let resource = item["resource"] as? [String: Any] {
                         if let resText = resource["text"] as? String {
                             pieces.append(resText)
-                        } else if let blob = resource["blob"] as? String,
-                                  let data = Data(base64Encoded: blob),
-                                  let decoded = String(data: data, encoding: .utf8) {
-                            pieces.append(decoded)
+                        } else if let blob = resource["blob"] as? String {
+                            let resMime = (resource["mimeType"] as? String ?? "").lowercased()
+                            if resMime.hasPrefix("image/") {
+                                images.append(MCPExtractedImage(mimeType: resMime, base64Data: blob))
+                            } else if let data = Data(base64Encoded: blob),
+                                      let decoded = String(data: data, encoding: .utf8) {
+                                pieces.append(decoded)
+                            }
                         }
                     }
                 }
-                if !pieces.isEmpty {
-                    return pieces.joined(separator: "\n\n")
+                if !pieces.isEmpty || !images.isEmpty {
+                    if pieces.isEmpty && !images.isEmpty {
+                        pieces.append("（MCP 工具返回了 \(images.count) 张图片输出，已附加到工具上下文）")
+                    }
+                    return MCPToolCallOutput(text: pieces.joined(separator: "\n\n"), images: images)
                 }
             }
             if let isError = dict["isError"] as? Bool, isError {
                 if let msg = dict["message"] as? String {
-                    return "执行失败: \(msg)"
+                    return MCPToolCallOutput(text: "执行失败: \(msg)", images: [])
                 }
             }
             if let data = try? JSONSerialization.data(withJSONObject: dict, options: .prettyPrinted),
                let str = String(data: data, encoding: .utf8) {
-                return str
+                return MCPToolCallOutput(text: str, images: [])
             }
         }
         if let str = object as? String {
-            return str
+            return MCPToolCallOutput(text: str, images: [])
         }
-        return String(describing: object)
+        return MCPToolCallOutput(text: String(describing: object), images: [])
+    }
+
+    private func extractContent(from object: Any) -> String {
+        Self.extractToolOutput(from: object).text
     }
 }
 
