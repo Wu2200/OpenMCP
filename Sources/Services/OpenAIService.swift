@@ -88,6 +88,7 @@ class OpenAIService {
         stepIndex: Int? = nil,
         onPartialUpdate: (@MainActor (String) -> Void)? = nil,
         onReasoningUpdate: (@MainActor (String) -> Void)? = nil,
+        onStatusUpdate: (@MainActor (String) -> Void)? = nil,
         onContextTokenEvent: (@MainActor (ContextTokenEvent) -> Void)? = nil
     ) async throws -> (content: String?, reasoning: String?, toolCalls: [ToolCallItem]?) {
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -332,6 +333,79 @@ class OpenAIService {
         var lastFlushedLength = 0
         var lastFlushedReasoningLength = 0
         var lineBuffer = Data()
+        var webSearchQueries: [String] = []
+        var webSearchCitations: [(title: String, url: String)] = []
+
+        func recordSearchQuery(_ rawQuery: String?) async {
+            guard let trimmed = rawQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return }
+            if !webSearchQueries.contains(trimmed) {
+                webSearchQueries.append(trimmed)
+                let noteLine = "[联网检索] \(trimmed)"
+                if !accumulatedReasoning.contains(noteLine) {
+                    if !accumulatedReasoning.isEmpty && !accumulatedReasoning.hasSuffix("\n") {
+                        accumulatedReasoning += "\n"
+                    }
+                    accumulatedReasoning += noteLine + "\n"
+                    lastFlushedReasoningLength = accumulatedReasoning.count
+                    await onReasoningUpdate?(accumulatedReasoning)
+                }
+            }
+            await onStatusUpdate?("联网搜索: \(trimmed)")
+        }
+
+        func recordCitation(title: String?, url: String?) {
+            guard let rawURL = url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  rawURL.hasPrefix("http://") || rawURL.hasPrefix("https://") else { return }
+            guard !webSearchCitations.contains(where: { $0.url == rawURL }) else { return }
+            let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayTitle: String
+            if !rawTitle.isEmpty {
+                displayTitle = rawTitle
+            } else if let host = URL(string: rawURL)?.host, !host.isEmpty {
+                displayTitle = host
+            } else {
+                displayTitle = rawURL
+            }
+            webSearchCitations.append((title: displayTitle, url: rawURL))
+        }
+
+        func collectAnnotations(from list: [[String: Any]]?) {
+            guard let list else { return }
+            for ann in list {
+                if let nested = ann["url_citation"] as? [String: Any] {
+                    recordCitation(
+                        title: nested["title"] as? String,
+                        url: nested["url"] as? String
+                    )
+                } else if (ann["type"] as? String) == "url_citation" || ann["url"] != nil {
+                    recordCitation(
+                        title: ann["title"] as? String,
+                        url: ann["url"] as? String
+                    )
+                }
+            }
+        }
+
+        func collectWebSearchAction(_ action: [String: Any]?) async {
+            guard let action else { return }
+            if let q = action["query"] as? String {
+                await recordSearchQuery(q)
+            }
+            if let qs = action["queries"] as? [String] {
+                for q in qs {
+                    await recordSearchQuery(q)
+                }
+            }
+            if let sources = action["sources"] as? [[String: Any]] {
+                for src in sources {
+                    recordCitation(
+                        title: src["title"] as? String,
+                        url: src["url"] as? String
+                    )
+                }
+            }
+        }
 
         func splitThinkTags(_ incoming: String, flushIncomplete: Bool) -> (content: String, reasoning: String) {
             pendingTagBuffer += incoming
@@ -479,6 +553,7 @@ class OpenAIService {
                     if let r = extracted.reasoning, !r.isEmpty {
                         reasoningPiece = r
                     }
+                    collectAnnotations(from: delta["annotations"] as? [[String: Any]])
 
                     if let rawToolCalls = delta["tool_calls"] as? [[String: Any]] {
                         for (idx, tc) in rawToolCalls.enumerated() {
@@ -507,6 +582,7 @@ class OpenAIService {
                         }
                     }
                 } else if let messageObj = firstChoice["message"] as? [String: Any] {
+                    collectAnnotations(from: messageObj["annotations"] as? [[String: Any]])
                     let extracted = extractTextAndReasoning(from: messageObj)
                     if let r = extracted.reasoning, !r.isEmpty {
                         accumulatedReasoning = r
@@ -558,21 +634,53 @@ class OpenAIService {
                     if !accumulatedReasoning.isEmpty && !accumulatedReasoning.hasSuffix("\n\n") {
                         reasoningPiece = "\n\n"
                     }
+                case "response.web_search_call.in_progress":
+                    await onStatusUpdate?("正在联网搜索...")
+                case "response.web_search_call.searching":
+                    if let q = json["query"] as? String {
+                        await recordSearchQuery(q)
+                    } else if let action = json["action"] as? [String: Any] {
+                        await collectWebSearchAction(action)
+                    } else if let item = json["item"] as? [String: Any],
+                              let action = item["action"] as? [String: Any] {
+                        await collectWebSearchAction(action)
+                    } else {
+                        await onStatusUpdate?("正在联网搜索...")
+                    }
+                case "response.web_search_call.completed":
+                    if let action = json["action"] as? [String: Any] {
+                        await collectWebSearchAction(action)
+                    }
+                    if let item = json["item"] as? [String: Any],
+                       let action = item["action"] as? [String: Any] {
+                        await collectWebSearchAction(action)
+                    }
+                case "response.output_text.annotation.added":
+                    if let ann = json["annotation"] as? [String: Any] {
+                        collectAnnotations(from: [ann])
+                    }
                 case "response.output_item.added":
                     if let item = json["item"] as? [String: Any],
-                       let itemType = item["type"] as? String,
-                       (itemType == "function_call" || itemType == "custom_tool_call") {
-                        let idx = (json["output_index"] as? Int) ?? toolCallsByIndex.count
-                        var entry = toolCallsByIndex[idx] ?? PartialToolCall()
-                        if let callId = item["call_id"] as? String, !callId.isEmpty {
-                            entry.id = callId
-                        } else if let id = item["id"] as? String, !id.isEmpty {
-                            entry.id = id
+                       let itemType = item["type"] as? String {
+                        if itemType == "web_search_call" {
+                            if let action = item["action"] as? [String: Any] {
+                                await collectWebSearchAction(action)
+                            } else {
+                                await onStatusUpdate?("正在联网搜索...")
+                            }
+                        } else if itemType == "function_call" || itemType == "custom_tool_call" {
+                            let idx = (json["output_index"] as? Int) ?? toolCallsByIndex.count
+                            var entry = toolCallsByIndex[idx] ?? PartialToolCall()
+                            if let callId = item["call_id"] as? String, !callId.isEmpty {
+                                entry.id = callId
+                            } else if let id = item["id"] as? String, !id.isEmpty {
+                                entry.id = id
+                            }
+                            if let name = item["name"] as? String, !name.isEmpty {
+                                entry.name = name
+                            }
+                            toolCallsByIndex[idx] = entry
                         }
-                        if let name = item["name"] as? String, !name.isEmpty {
-                            entry.name = name
-                        }
-                        toolCallsByIndex[idx] = entry
                     }
                 case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
                     if let d = json["delta"] as? String, !d.isEmpty {
@@ -583,24 +691,32 @@ class OpenAIService {
                     }
                 case "response.output_item.done":
                     if let item = json["item"] as? [String: Any],
-                       let itemType = item["type"] as? String,
-                       (itemType == "function_call" || itemType == "custom_tool_call") {
-                        let idx = (json["output_index"] as? Int) ?? max(0, toolCallsByIndex.count - 1)
-                        var entry = toolCallsByIndex[idx] ?? PartialToolCall()
-                        if entry.id.isEmpty {
-                            entry.id = (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(idx)"
-                        }
-                        if entry.name.isEmpty, let name = item["name"] as? String {
-                            entry.name = name
-                        }
-                        if entry.arguments.isEmpty {
-                            if let args = item["arguments"] as? String, !args.isEmpty {
-                                entry.arguments = args
-                            } else if let input = item["input"] as? String, !input.isEmpty {
-                                entry.arguments = input
+                       let itemType = item["type"] as? String {
+                        if itemType == "web_search_call" {
+                            await collectWebSearchAction(item["action"] as? [String: Any])
+                        } else if itemType == "message",
+                                  let contentArr = item["content"] as? [[String: Any]] {
+                            for block in contentArr {
+                                collectAnnotations(from: block["annotations"] as? [[String: Any]])
                             }
+                        } else if itemType == "function_call" || itemType == "custom_tool_call" {
+                            let idx = (json["output_index"] as? Int) ?? max(0, toolCallsByIndex.count - 1)
+                            var entry = toolCallsByIndex[idx] ?? PartialToolCall()
+                            if entry.id.isEmpty {
+                                entry.id = (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(idx)"
+                            }
+                            if entry.name.isEmpty, let name = item["name"] as? String {
+                                entry.name = name
+                            }
+                            if entry.arguments.isEmpty {
+                                if let args = item["arguments"] as? String, !args.isEmpty {
+                                    entry.arguments = args
+                                } else if let input = item["input"] as? String, !input.isEmpty {
+                                    entry.arguments = input
+                                }
+                            }
+                            toolCallsByIndex[idx] = entry
                         }
-                        toolCallsByIndex[idx] = entry
                     }
                 case "response.failed":
                     let msg = ((json["response"] as? [String: Any])?["error"] as? [String: Any])?["message"] as? String
@@ -623,13 +739,20 @@ class OpenAIService {
                         if let outputs = respObj["output"] as? [[String: Any]] {
                             for item in outputs {
                                 let itemType = item["type"] as? String ?? ""
-                                if itemType == "message", accumulatedContent.isEmpty,
-                                   let contentArr = item["content"] as? [[String: Any]] {
-                                    let texts = contentArr.compactMap { $0["text"] as? String }.joined()
-                                    if !texts.isEmpty {
-                                        accumulatedContent = texts
-                                        lastFlushedLength = accumulatedContent.count
-                                        await onPartialUpdate?(accumulatedContent)
+                                if itemType == "web_search_call" {
+                                    await collectWebSearchAction(item["action"] as? [String: Any])
+                                } else if itemType == "message",
+                                          let contentArr = item["content"] as? [[String: Any]] {
+                                    for block in contentArr {
+                                        collectAnnotations(from: block["annotations"] as? [[String: Any]])
+                                    }
+                                    if accumulatedContent.isEmpty {
+                                        let texts = contentArr.compactMap { $0["text"] as? String }.joined()
+                                        if !texts.isEmpty {
+                                            accumulatedContent = texts
+                                            lastFlushedLength = accumulatedContent.count
+                                            await onPartialUpdate?(accumulatedContent)
+                                        }
                                     }
                                 } else if itemType == "reasoning", accumulatedReasoning.isEmpty {
                                     var rParts: [String] = []
@@ -859,6 +982,21 @@ class OpenAIService {
                 summary: "耗时: \(elapsedStr) · 原因: \(fr) · [DONE]: \(receivedDoneMarker ? "是" : "否") · 正文: \(accumulatedContent.count) 字 · 帧数: \(sseChunkCount)\(summarySuffix)",
                 details: "\(diagnosisNote)\n\n--- 请求参数 ---\n\(requestHeaderDetails)\n\n--- 流式响应统计 ---\nSSE Frames: \(sseChunkCount)\nFinish Reason: \(fr)\nReceived [DONE]: \(receivedDoneMarker)\nUsage: \(usageSummary.isEmpty ? "未返回" : usageSummary)\nContent Length: \(accumulatedContent.count) chars\nReasoning Length: \(accumulatedReasoning.count) chars\nTool Calls: \(toolCallCountResult)\nContent Tail (最后160字):\n\(tailPreview)\n\nLast SSE Data Frame:\n\(lastRawDataLine)"
             )
+        }
+
+        if !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let unlinkedCitations = webSearchCitations.filter { !accumulatedContent.contains($0.url) }
+            if !unlinkedCitations.isEmpty {
+                let sourceLines = unlinkedCitations.enumerated().map { idx, item in
+                    let safeTitle = item.title
+                        .replacingOccurrences(of: "[", with: "(")
+                        .replacingOccurrences(of: "]", with: ")")
+                    return "\(idx + 1). [\(safeTitle)](\(item.url))"
+                }
+                accumulatedContent += "\n\n---\n**参考来源**\n" + sourceLines.joined(separator: "\n")
+                lastFlushedLength = accumulatedContent.count
+                await onPartialUpdate?(accumulatedContent)
+            }
         }
 
         let trimmedReasoning = accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
