@@ -976,6 +976,7 @@ private struct ChatRowHostedView: View {
     let onEditSave: (MessageDisplayTurn, String) -> Void
     let onEditAndResend: (MessageDisplayTurn, String) -> Void
     let onRetryTurn: (MessageDisplayTurn) -> Void
+    let onForkTurn: (MessageDisplayTurn) -> Void
     let onDeleteTurn: (MessageDisplayTurn) -> Void
     let onRetryLastFromError: () -> Void
     let onToggleProcess: (String) -> Void
@@ -1009,6 +1010,7 @@ private struct ChatRowHostedView: View {
                     onEditSave: { text in onEditSave(turn, text) },
                     onEditAndResend: { text in onEditAndResend(turn, text) },
                     onRetry: { onRetryTurn(turn) },
+                    onFork: { onForkTurn(turn) },
                     onDelete: { onDeleteTurn(turn) }
                 )
 
@@ -1121,6 +1123,7 @@ private struct ChatRowHostedView: View {
                     isGenerating: isGeneratingGlobal,
                     onRetry: { onRetryTurn(turn) },
                     onEdit: { onEditBegin(turn) },
+                    onFork: { onForkTurn(turn) },
                     onDelete: { onDeleteTurn(turn) }
                 )
                 .equatable()
@@ -1485,6 +1488,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onEditSave: (MessageDisplayTurn, String) -> Void
     let onEditAndResend: (MessageDisplayTurn, String) -> Void
     let onRetryTurn: (MessageDisplayTurn) -> Void
+    let onForkTurn: (MessageDisplayTurn) -> Void
     let onDeleteTurn: (MessageDisplayTurn) -> Void
     let onRetryLastFromError: () -> Void
     let onPreviewAttachment: (ChatAttachment) -> Void
@@ -1532,6 +1536,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onEditSave: ((MessageDisplayTurn, String) -> Void)?
     private var onEditAndResend: ((MessageDisplayTurn, String) -> Void)?
     private var onRetryTurn: ((MessageDisplayTurn) -> Void)?
+    private var onForkTurn: ((MessageDisplayTurn) -> Void)?
     private var onDeleteTurn: ((MessageDisplayTurn) -> Void)?
     private var onRetryLastFromError: (() -> Void)?
     private var onPreviewAttachment: ((ChatAttachment) -> Void)?
@@ -2161,6 +2166,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onEditSave = props.onEditSave
         self.onEditAndResend = props.onEditAndResend
         self.onRetryTurn = props.onRetryTurn
+        self.onForkTurn = props.onForkTurn
         self.onDeleteTurn = props.onDeleteTurn
         self.onRetryLastFromError = props.onRetryLastFromError
         self.onPreviewAttachment = props.onPreviewAttachment
@@ -2668,6 +2674,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             onEditSave: { [weak self] turn, text in self?.onEditSave?(turn, text) },
             onEditAndResend: { [weak self] turn, text in self?.onEditAndResend?(turn, text) },
             onRetryTurn: { [weak self] turn in self?.onRetryTurn?(turn) },
+            onForkTurn: { [weak self] turn in self?.onForkTurn?(turn) },
             onDeleteTurn: { [weak self] turn in self?.onDeleteTurn?(turn) },
             onRetryLastFromError: { [weak self] in self?.onRetryLastFromError?() },
             onToggleProcess: { [weak self] turnId in
