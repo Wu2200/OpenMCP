@@ -86,7 +86,8 @@ class OpenAIService {
         stepIndex: Int? = nil,
         onPartialUpdate: (@MainActor (String) -> Void)? = nil,
         onReasoningUpdate: (@MainActor (String) -> Void)? = nil,
-        onContextTokenEvent: (@MainActor (ContextTokenEvent) -> Void)? = nil
+        onContextTokenEvent: (@MainActor (ContextTokenEvent) -> Void)? = nil,
+        onWebSearchDetected: (@MainActor (Int) -> Void)? = nil
     ) async throws -> (content: String?, reasoning: String?, toolCalls: [ToolCallItem]?) {
         let startTime = CFAbsoluteTimeGetCurrent()
         var base = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -237,6 +238,9 @@ class OpenAIService {
             }
             if let json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
                 let parsed = try parseNonStreamingJSON(json)
+                if let detectedCount = extractWebSearchSourceCount(from: json) {
+                    await onWebSearchDetected?(detectedCount)
+                }
                 if let usage = json["usage"] as? [String: Any],
                    let count = contextInputTokenCount(from: usage) {
                     let completionCount = completionTokenCount(from: usage)
@@ -429,6 +433,9 @@ class OpenAIService {
             }
 
             let eventType = json["type"] as? String ?? ""
+            if let detectedCount = extractWebSearchSourceCount(from: json) {
+                await onWebSearchDetected?(detectedCount)
+            }
             var contentPiece: String? = nil
             var reasoningPiece: String? = nil
 
@@ -702,6 +709,9 @@ class OpenAIService {
             if let data = joined.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let parsed = try parseNonStreamingJSON(json)
+                if let detectedCount = extractWebSearchSourceCount(from: json) {
+                    await onWebSearchDetected?(detectedCount)
+                }
                 if let usage = json["usage"] as? [String: Any],
                    let count = contextInputTokenCount(from: usage) {
                     await onContextTokenEvent?(
@@ -1335,6 +1345,98 @@ class OpenAIService {
             return "number"
         }
         return "string"
+    }
+
+    private func extractWebSearchSourceCount(from json: [String: Any]) -> Int? {
+        if let eventType = json["type"] as? String,
+           eventType.hasPrefix("response.web_search_call.") {
+            return 0
+        }
+        if let item = json["item"] as? [String: Any],
+           (item["type"] as? String) == "web_search_call" {
+            return 0
+        }
+
+        var urls = Set<String>()
+        var sawSignal = false
+
+        func collectAnnotations(_ raw: Any?) {
+            guard let list = raw as? [[String: Any]], !list.isEmpty else { return }
+            for ann in list {
+                let annType = (ann["type"] as? String ?? "").lowercased()
+                if annType == "url_citation" || ann["url_citation"] != nil || ann["url"] != nil {
+                    sawSignal = true
+                    let url = ((ann["url_citation"] as? [String: Any])?["url"] as? String)
+                        ?? (ann["url"] as? String)
+                        ?? ""
+                    if !url.isEmpty {
+                        urls.insert(url)
+                    }
+                }
+            }
+        }
+
+        func collectGrounding(_ raw: Any?) {
+            guard let grounding = raw as? [String: Any] else { return }
+            if let queries = grounding["webSearchQueries"] as? [Any], !queries.isEmpty {
+                sawSignal = true
+            }
+            if let chunks = grounding["groundingChunks"] as? [[String: Any]], !chunks.isEmpty {
+                sawSignal = true
+                for chunk in chunks {
+                    if let web = chunk["web"] as? [String: Any],
+                       let uri = web["uri"] as? String, !uri.isEmpty {
+                        urls.insert(uri)
+                    }
+                }
+            }
+        }
+
+        if let citations = json["citations"] as? [Any], !citations.isEmpty {
+            sawSignal = true
+            for item in citations {
+                if let urlStr = item as? String, !urlStr.isEmpty {
+                    urls.insert(urlStr)
+                } else if let dict = item as? [String: Any],
+                          let urlStr = dict["url"] as? String, !urlStr.isEmpty {
+                    urls.insert(urlStr)
+                }
+            }
+        }
+
+        collectGrounding(json["grounding_metadata"] ?? json["groundingMetadata"])
+
+        if let choices = json["choices"] as? [[String: Any]] {
+            for choice in choices {
+                collectAnnotations(choice["annotations"])
+                collectGrounding(choice["grounding_metadata"] ?? choice["groundingMetadata"])
+                if let delta = choice["delta"] as? [String: Any] {
+                    collectAnnotations(delta["annotations"])
+                    collectGrounding(delta["grounding_metadata"] ?? delta["groundingMetadata"])
+                }
+                if let messageObj = choice["message"] as? [String: Any] {
+                    collectAnnotations(messageObj["annotations"])
+                    collectGrounding(messageObj["grounding_metadata"] ?? messageObj["groundingMetadata"])
+                }
+            }
+        }
+
+        if let respObj = json["response"] as? [String: Any],
+           let outputs = respObj["output"] as? [[String: Any]] {
+            for item in outputs {
+                if (item["type"] as? String) == "web_search_call" {
+                    sawSignal = true
+                }
+                if let contentArr = item["content"] as? [[String: Any]] {
+                    for part in contentArr {
+                        collectAnnotations(part["annotations"])
+                    }
+                }
+            }
+        }
+
+        guard sawSignal else { return nil }
+        return urls.count
     }
 
     private func applyWebSearchInjection(to payload: inout [String: Any], settings: OpenAISettings) -> String? {
