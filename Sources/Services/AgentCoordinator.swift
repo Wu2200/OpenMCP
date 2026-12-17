@@ -734,8 +734,7 @@ class AgentCoordinator: ObservableObject {
         errorMessage = nil
         isGenerating = true
         thinkingStartTime = turnStartDate
-        let hasWebSearchRule = (effectiveSettings.resolvedWebSearchConfig() != nil)
-        statusText = hasWebSearchRule ? "联网搜索与等待响应" : "等待响应"
+        statusText = "等待响应"
 
         LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
         MCPToolSyncManager.shared.scheduleSyncStaleServers()
@@ -860,7 +859,7 @@ class AgentCoordinator: ObservableObject {
                             }
                             DataStorage.shared.updateConversation(conversation, persistImmediately: false)
                         }
-                        if self.statusText == "等待响应" || self.statusText == "联网搜索与等待响应" {
+                        if self.statusText == "等待响应" {
                             self.statusText = "正在联网搜索"
                         }
                     }
@@ -875,9 +874,6 @@ class AgentCoordinator: ObservableObject {
 
                 conversation.messages[msgIndex].content = finalText
                 conversation.messages[msgIndex].reasoningContent = reasoning
-                if hasWebSearchRule && conversation.messages[msgIndex].didWebSearch != true {
-                    conversation.messages[msgIndex].didWebSearch = true
-                }
                 if let r = reasoning, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     conversation.messages[msgIndex].reasoningDuration = streamingState.currentStepReasoningDuration
                 }
@@ -1142,7 +1138,7 @@ class AgentCoordinator: ObservableObject {
                         currentRunGeneratedMessageIds.remove(placeholderMsg.id)
                     }
                     DataStorage.shared.updateConversation(conversation, persistImmediately: true)
-                    statusText = hasWebSearchRule ? "联网搜索与等待响应" : "等待响应"
+                    statusText = "等待响应"
                 } else {
                     if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && stepIndex > 1 {
                         statusText = "生成总结中"
