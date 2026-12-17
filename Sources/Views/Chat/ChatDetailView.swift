@@ -153,6 +153,7 @@ struct ChatDetailView: View {
     @State private var showingLayoutInspector: Bool = false
     @State private var layoutInspectorReport: String = ""
     @State private var showingContextSheet: Bool = false
+    @State private var isCompactionSummaryExpanded: Bool = false
     @State private var isComposerTaskPlanExpanded: Bool = false
     @State private var dismissedTaskPlanTurnId: String? = nil
     @State private var draftTokenTask: Task<Void, Never>? = nil
@@ -216,7 +217,9 @@ struct ChatDetailView: View {
             statusText: coordinator.statusText,
             thinkingStartTime: coordinator.thinkingStartTime,
             errorMessage: coordinator.errorMessage,
-            conversationId: conversationId
+            conversationId: conversationId,
+            compactionCheckpoint: turnProjection.compactionCheckpoint,
+            isCompactionExpanded: isCompactionSummaryExpanded
         )
     }
 
@@ -419,6 +422,9 @@ struct ChatDetailView: View {
             },
             onOpenWorkspaceFile: { path in
                 openWorkspaceFile(path)
+            },
+            onToggleCompactionExpanded: {
+                isCompactionSummaryExpanded.toggle()
             }
         )
     }
@@ -1287,12 +1293,16 @@ private struct ContextTokenDetailSheet: View {
 
     @State private var showingCompactConfirm = false
 
+    private var currentConversation: Conversation? {
+        storage.conversations.first(where: { $0.id == conversationId })
+    }
+
     private var currentMessages: [ChatMessage] {
-        storage.conversations.first(where: { $0.id == conversationId })?.messages ?? []
+        currentConversation?.messages ?? []
     }
 
     private var canCompact: Bool {
-        AgentCoordinator.canCompactConversation(currentMessages)
+        AgentCoordinator.canCompactConversation(currentMessages, checkpoint: currentConversation?.compactionCheckpoint)
     }
 
     private var compactDisabledReason: String? {
@@ -1300,6 +1310,9 @@ private struct ContextTokenDetailSheet: View {
             return "正在输出回复，请等待当前生成完成后再进行大总结。"
         }
         if !canCompact {
+            if let cp = currentConversation?.compactionCheckpoint {
+                return "当前前 \(cp.compactedMessageCount) 条消息已总结，暂无足够新增对话需要继续压缩。"
+            }
             return currentMessages.count < 2
                 ? "当前对话内容较少，暂不需要大总结。"
                 : "当前对话已是压缩摘要状态，暂无新增对话内容。"
@@ -1409,7 +1422,7 @@ private struct ContextTokenDetailSheet: View {
                                     .foregroundColor(theme.mutedText)
                             }
 
-                            Text("调用当前模型将历史对话提炼为结构化摘要，保留核心结论与上下文并大幅减少 Token 占用。")
+                            Text("调用当前模型将早期对话提炼为 5 段结构化交接摘要并保留最近数轮原文；原始聊天记录仍完整保留在本地可随时查看。")
                                 .font(.system(size: 12))
                                 .foregroundColor(theme.secondaryText)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1452,7 +1465,7 @@ private struct ContextTokenDetailSheet: View {
                                         ProgressView()
                                             .controlSize(.small)
                                             .tint(.white)
-                                        Text("正在压缩总结")
+                                        Text(coordinator.compactionProgressText ?? "正在压缩总结")
                                             .font(.system(size: 13.5, weight: .semibold))
                                             .foregroundColor(.white)
                                     }
@@ -1533,7 +1546,7 @@ private struct ContextTokenDetailSheet: View {
                     )
                 }
             } message: {
-                Text("将使用当前模型把较早对话总结为结构化摘要并替换原记录，以释放上下文空间。")
+                Text("将使用当前模型把早期对话总结为结构化交接摘要并设置上下文锚点，最近几轮与完整原始记录不会被删除。")
             }
         }
         .presentationDetents([.fraction(0.68), .large])
