@@ -25,6 +25,22 @@ enum ContextTokenEvent {
 final class ContextTokenStore: ObservableObject {
     static let shared = ContextTokenStore()
 
+    /// Formats a token count compactly using `K` below 10k and `万` from 10k upward.
+    static func formatCompactCount(_ value: Int) -> String {
+        let clamped = max(0, value)
+        if clamped < 1_000 {
+            return "\(clamped)"
+        }
+        if clamped < 10_000 {
+            let rounded = min(9.9, (Double(clamped) / 1_000.0 * 10.0).rounded() / 10.0)
+            return String(format: "%.1fK", rounded)
+        }
+        if clamped < 999_500 {
+            return String(format: "%.1f万", Double(clamped) / 10_000.0)
+        }
+        return String(format: "%.0f万", Double(clamped) / 10_000.0)
+    }
+
     struct Entry: Codable, Equatable {
         var count: Int
         var contextWindowTokens: Int
