@@ -1474,6 +1474,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let isGenerating: Bool
     let autoFollowOutput: Bool
     let editingTurnId: String?
+    let isKeyboardActive: Bool
     let scrollToBottomTrigger: Int
     let streamingState: StreamingTurnState
     let inspectorBridge: ChatTableInspectorBridge
@@ -1489,6 +1490,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onOpenWorkspaceFile: (String) -> Void
     let onToggleCompactionExpanded: () -> Void
+    let onDismissKeyboard: () -> Void
 
     func makeUIViewController(context: Context) -> ChatMessagesTableViewController {
         let vc = ChatMessagesTableViewController()
@@ -1504,7 +1506,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
 }
 
 @MainActor
-final class ChatMessagesTableViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITableViewDataSourcePrefetching {
+final class ChatMessagesTableViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITableViewDataSourcePrefetching, UIGestureRecognizerDelegate {
     private static let markdownPrewarmQueue = DispatchQueue(label: "openmcp.markdown.prewarm", qos: .utility)
 
     private let tableView = UITableView(frame: .zero, style: .plain)
@@ -1516,6 +1518,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var isGenerating: Bool = false
     private var autoFollowOutput: Bool = false
     private var editingTurnId: String? = nil
+    private var isKeyboardActive: Bool = false
+    private var isKeyboardVisible: Bool = false
     private var lastScrollToBottomTrigger: Int = 0
     private var streamingState: StreamingTurnState?
     private var foldStatesByConversation: [String: [String: TurnFoldState]] = [:]
@@ -1533,6 +1537,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onPreviewAttachment: ((ChatAttachment) -> Void)?
     private var onOpenWorkspaceFile: ((String) -> Void)?
     private var onToggleCompactionExpanded: (() -> Void)?
+    private var onDismissKeyboard: (() -> Void)?
 
     private var didPerformInitialPlacement: Bool = false
     private var initialAutoFollowRequested: Bool = false
@@ -1596,13 +1601,31 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
+        let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTableViewTap(_:)))
+        tapRecognizer.cancelsTouchesInView = false
+        tapRecognizer.delaysTouchesBegan = false
+        tapRecognizer.delaysTouchesEnded = false
+        tapRecognizer.delegate = self
+        tableView.addGestureRecognizer(tapRecognizer)
+
         let nc = NotificationCenter.default
+        let willShowObs = nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isKeyboardVisible = true
+            }
+        }
         let showObs = nc.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.isKeyboardVisible = true
                 self?.handleKeyboardDidShow()
             }
         }
-        keyboardObservers = [showObs]
+        let willHideObs = nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isKeyboardVisible = false
+            }
+        }
+        keyboardObservers = [willShowObs, showObs, willHideObs]
     }
 
     deinit {
@@ -2125,6 +2148,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             self.autoFollowOutput = props.autoFollowOutput
         }
         self.editingTurnId = props.editingTurnId
+        self.isKeyboardActive = props.isKeyboardActive
         self.lastScrollToBottomTrigger = props.scrollToBottomTrigger
         self.streamingState = props.streamingState
         bindStreamingStateIfNeeded(props.streamingState)
@@ -2142,6 +2166,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onPreviewAttachment = props.onPreviewAttachment
         self.onOpenWorkspaceFile = props.onOpenWorkspaceFile
         self.onToggleCompactionExpanded = props.onToggleCompactionExpanded
+        self.onDismissKeyboard = props.onDismissKeyboard
 
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
@@ -2908,6 +2933,38 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             hasPendingDeferredHeightRefresh = false
             scheduleCellHeightPass(forceImmediate: false)
         }
+    }
+
+    // MARK: - 点击消息区收起键盘
+
+    @objc private func handleTableViewTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        onDismissKeyboard?()
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard isKeyboardActive || isKeyboardVisible else { return false }
+        var current: UIView? = touch.view
+        while let v = current {
+            if v is UIControl || v is UITextField {
+                return false
+            }
+            if let tv = v as? UITextView, tv.isEditable {
+                return false
+            }
+            if v === tableView {
+                break
+            }
+            current = v.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 
     // MARK: - 诊断报告生成
