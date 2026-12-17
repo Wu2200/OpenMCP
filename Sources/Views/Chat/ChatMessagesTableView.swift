@@ -41,7 +41,8 @@ enum ChatListRowItem: Identifiable, Equatable {
         createdAt: Date,
         totalDurationSeconds: TimeInterval?,
         didWebSearch: Bool,
-        webSearchSourceCount: Int
+        webSearchSourceCount: Int,
+        webSearchQueries: [String]
     )
     case assistantProse(
         id: String,
@@ -98,7 +99,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return "sproc_\(turn.id)"
         case .editingAssistantTurn(let turn):
             return "edit_\(turn.id)"
-        case .assistantProcess(let turnId, _, _, _, _, _, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _, _, _, _, _, _):
             return "proc_\(turnId)"
         case .assistantProse(let id, _, _, _, _, _):
             return id
@@ -127,7 +128,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return turn.id
         case .editingAssistantTurn(let turn):
             return turn.id
-        case .assistantProcess(let turnId, _, _, _, _, _, _, _, _):
+        case .assistantProcess(let turnId, _, _, _, _, _, _, _, _, _):
             return turnId
         case .assistantProse(_, let turnId, _, _, _, _):
             return turnId
@@ -213,7 +214,8 @@ enum ChatListRowBuilder {
                         createdAt: turn.createdAt,
                         totalDurationSeconds: turn.totalDurationSeconds,
                         didWebSearch: turn.didWebSearch,
-                        webSearchSourceCount: turn.webSearchSourceCount
+                        webSearchSourceCount: turn.webSearchSourceCount,
+                        webSearchQueries: turn.webSearchQueries
                     )
                 )
             }
@@ -426,7 +428,7 @@ private final class ChatRowHeightCache {
         case .editingAssistantTurn:
             return 180
 
-        case .assistantProcess(_, let toolCalls, let reasoningContent, let steps, _, _, _, let didWebSearch, _):
+        case .assistantProcess(_, let toolCalls, let reasoningContent, let steps, _, _, _, let didWebSearch, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let nonPlanCount = toolCalls.filter { !TaskPlanTools.isTaskPlanTool($0.name) }.count
             if nonPlanCount == 0 && !hasReasoning && !didWebSearch {
@@ -1018,6 +1020,7 @@ private struct ChatRowHostedView: View {
                         liveStatusText: statusText,
                         didWebSearch: turn.didWebSearch,
                         webSearchSourceCount: turn.webSearchSourceCount,
+                        webSearchQueries: turn.webSearchQueries,
                         hasBodyText: hasBodyText,
                         totalDurationSeconds: nil,
                         startDate: thinkingStartTime ?? turn.createdAt,
@@ -1052,7 +1055,7 @@ private struct ChatRowHostedView: View {
                 .frame(width: innerAssistantWidth)
                 .frame(width: rowAvailableWidth, alignment: .leading)
 
-            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let steps, let hasBodyText, let createdAt, let totalDurationSeconds, let didWebSearch, let webSearchSourceCount):
+            case .assistantProcess(let turnId, let toolCalls, let reasoningContent, let steps, let hasBodyText, let createdAt, let totalDurationSeconds, let didWebSearch, let webSearchSourceCount, let webSearchQueries):
                 AssistantProcessFoldView(
                     toolCalls: toolCalls,
                     reasoningText: reasoningContent,
@@ -1061,6 +1064,7 @@ private struct ChatRowHostedView: View {
                     isLiveGenerating: false,
                     didWebSearch: didWebSearch,
                     webSearchSourceCount: webSearchSourceCount,
+                    webSearchQueries: webSearchQueries,
                     hasBodyText: hasBodyText,
                     totalDurationSeconds: totalDurationSeconds,
                     startDate: createdAt,
@@ -1872,12 +1876,12 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         case .streamingProcess(let turn, let statusText, _, let hasBodyText, let liveReasoning, let isStreamingReasoning, _, _):
             let durBucket = turn.steps.compactMap(\.reasoningDurationSeconds).map { Int(round($0 * 10)) }.reduce(0, +)
             let nonPlanCount = turn.toolCalls.filter { !TaskPlanTools.isTaskPlanTool($0.name) }.count
-            return "\(foldState(for: turn.id).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(isStreamingReasoning ? 1 : 0)|\(liveReasoning.utf8.count)|\(nonPlanCount)|\(durBucket)|\(statusText)|\(turn.didWebSearch ? 1 : 0)|\(turn.webSearchSourceCount)"
+            return "\(foldState(for: turn.id).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(isStreamingReasoning ? 1 : 0)|\(liveReasoning.utf8.count)|\(nonPlanCount)|\(durBucket)|\(statusText)|\(turn.didWebSearch ? 1 : 0)|\(turn.webSearchSourceCount)|\(turn.webSearchQueries.joined(separator: ","))"
         case .editingAssistantTurn:
             return "edit"
-        case .assistantProcess(let turnId, _, _, _, let hasBodyText, _, let totalDurationSeconds, let didWebSearch, let webSearchSourceCount):
+        case .assistantProcess(let turnId, _, _, _, let hasBodyText, _, let totalDurationSeconds, let didWebSearch, let webSearchSourceCount, let webSearchQueries):
             let dur = totalDurationSeconds.map { Int(round($0 * 10)) } ?? -1
-            return "\(foldState(for: turnId).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(dur)|\(didWebSearch ? 1 : 0)|\(webSearchSourceCount)"
+            return "\(foldState(for: turnId).cacheFingerprint)|\(hasBodyText ? 1 : 0)|\(dur)|\(didWebSearch ? 1 : 0)|\(webSearchSourceCount)|\(webSearchQueries.joined(separator: ","))"
         case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
             return "\(text.key)|\(Int(topInset))|\(Int(bottomInset))"
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
@@ -1925,7 +1929,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         guard let rowIndex = rows.firstIndex(where: { row in
             switch row {
-            case .assistantProcess(let tid, _, _, _, _, _, _, _, _): return tid == turnId
+            case .assistantProcess(let tid, _, _, _, _, _, _, _, _, _): return tid == turnId
             case .streamingProcess(let turn, _, _, _, _, _, _, _): return turn.id == turnId
             default: return false
             }
@@ -2456,7 +2460,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return 1 + topInset + bottomInset + 4
         case .assistantActions:
             return 34
-        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _, let didWebSearch, _):
+        case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _, let didWebSearch, _, _):
             let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let hasNonPlanTools = toolCalls.contains { !TaskPlanTools.isTaskPlanTool($0.name) }
             if !hasNonPlanTools && !hasReasoning && !didWebSearch {
@@ -2675,7 +2679,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
             if case .assistantActions = item { return 34 }
-            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _, let didWebSearch, _) = item {
+            if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _, let didWebSearch, _, _) = item {
                 let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let hasNonPlanTools = toolCalls.contains { !TaskPlanTools.isTaskPlanTool($0.name) }
                 if !hasNonPlanTools && !hasReasoning && !didWebSearch {
