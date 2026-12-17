@@ -23,6 +23,7 @@ struct TurnActionButtonsView: View, Equatable {
     let isGenerating: Bool
     let onRetry: () -> Void
     let onEdit: () -> Void
+    let onFork: () -> Void
     let onDelete: () -> Void
 
     @State private var isCopied: Bool = false
@@ -91,6 +92,17 @@ struct TurnActionButtonsView: View, Equatable {
             ) {
                 triggerHaptic()
                 onEdit()
+            }
+
+            actionIconButton(
+                systemName: "arrow.triangle.branch",
+                accessibilityLabel: "从此处分叉新对话",
+                tint: isGenerating ? theme.mutedText.opacity(0.42) : theme.secondaryText.opacity(0.82),
+                highlightColor: theme.accent,
+                isDisabled: isGenerating
+            ) {
+                triggerHaptic()
+                onFork()
             }
 
             actionIconButton(
@@ -444,6 +456,7 @@ struct UserMessageRowView: View {
     let onEditSave: (String) -> Void
     let onEditAndResend: (String) -> Void
     let onRetry: () -> Void
+    let onFork: () -> Void
     let onDelete: () -> Void
 
     @Environment(\.chatAttachmentPreviewer) private var previewAttachment
@@ -552,6 +565,7 @@ struct UserMessageRowView: View {
                         isGenerating: isGenerating,
                         onRetry: onRetry,
                         onEdit: onEditBegin,
+                        onFork: onFork,
                         onDelete: onDelete
                     )
                     .equatable()
