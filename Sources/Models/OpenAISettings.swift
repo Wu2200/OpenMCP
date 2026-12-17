@@ -190,6 +190,35 @@ struct AIProviderProfile: Identifiable, Codable, Equatable {
     }
 }
 
+struct SystemPromptPreset: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var name: String
+    var prompt: String
+
+    static let builtInDefaults: [SystemPromptPreset] = [
+        SystemPromptPreset(
+            id: "preset_general",
+            name: "通用高效助手",
+            prompt: "You are a helpful assistant with tool calling capabilities. Be concise, accurate, and clear."
+        ),
+        SystemPromptPreset(
+            id: "preset_coder",
+            name: "代码架构与排障",
+            prompt: "你是一位严谨的资深软件工程师。优先定位根因，给出精确的文件路径、符号名称与最小可验证改动；不了解或未核实的代码细节不要臆测。"
+        ),
+        SystemPromptPreset(
+            id: "preset_translator",
+            name: "信达雅翻译",
+            prompt: "你是一位精通中英文技术与日常表达的翻译专家。准确传达原意，保持术语一致性与自然流畅的语序。"
+        ),
+        SystemPromptPreset(
+            id: "preset_research",
+            name: "深度调研分析",
+            prompt: "你是一位系统化的研究分析助手。先给出清晰结论，再列出关键依据、边界条件与对比维度；不确定的信息明确标出。"
+        )
+    ]
+}
+
 struct OpenAISettings: Codable, Equatable {
     var baseURL: String = "https://api.openai.com/v1"
     var apiKey: String = ""
@@ -199,6 +228,7 @@ struct OpenAISettings: Codable, Equatable {
     var providerProfiles: [AIProviderProfile] = []
     var activeProfileId: String = ""
     var systemPrompt: String = "You are a helpful assistant with tool calling capabilities."
+    var promptPresets: [SystemPromptPreset] = SystemPromptPreset.builtInDefaults
     var contextWindowTokens: Int = 1_000_000
     private var contextWindowTokensMigrationVersion: Int = 1
     var autoCompactionEnabled: Bool = true
@@ -221,6 +251,7 @@ struct OpenAISettings: Codable, Equatable {
         providerProfiles: [AIProviderProfile] = [],
         activeProfileId: String = "",
         systemPrompt: String = "You are a helpful assistant with tool calling capabilities.",
+        promptPresets: [SystemPromptPreset] = SystemPromptPreset.builtInDefaults,
         contextWindowTokens: Int = 1_000_000,
         autoCompactionEnabled: Bool = true,
         temperature: Double = 0.7,
@@ -235,6 +266,7 @@ struct OpenAISettings: Codable, Equatable {
         self.availableModels = availableModels
         self.enabledModels = enabledModels
         self.systemPrompt = systemPrompt
+        self.promptPresets = promptPresets
         self.contextWindowTokens = max(4_096, contextWindowTokens)
         self.contextWindowTokensMigrationVersion = 1
         self.autoCompactionEnabled = autoCompactionEnabled
@@ -277,6 +309,7 @@ struct OpenAISettings: Codable, Equatable {
         self.availableModels = decodedAvailable
         self.enabledModels = decodedEnabled
         self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? "You are a helpful assistant with tool calling capabilities."
+        self.promptPresets = try container.decodeIfPresent([SystemPromptPreset].self, forKey: .promptPresets) ?? SystemPromptPreset.builtInDefaults
         let decodedContextWindowTokens = try container.decodeIfPresent(Int.self, forKey: .contextWindowTokens) ?? 1_000_000
         let decodedContextWindowTokensMigrationVersion = try container.decodeIfPresent(Int.self, forKey: .contextWindowTokensMigrationVersion) ?? 0
         self.contextWindowTokens = max(
@@ -394,6 +427,11 @@ struct OpenAISettings: Codable, Equatable {
     func resolvedSettings(for conversation: Conversation?) -> OpenAISettings {
         guard let conv = conversation else { return self }
         var copy = self
+
+        if let customPrompt = conv.customSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customPrompt.isEmpty {
+            copy.systemPrompt = customPrompt
+        }
 
         if let pid = conv.selectedProfileId,
            let profile = providerProfiles.first(where: { $0.id == pid }) {
