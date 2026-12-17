@@ -69,6 +69,8 @@ struct AssistantProcessFoldView: View, Equatable {
     var liveReasoningStartDate: Date? = nil
     var isLiveGenerating: Bool = false
     var liveStatusText: String = ""
+    var didWebSearch: Bool = false
+    var webSearchSourceCount: Int = 0
     var hasBodyText: Bool = true
     var totalDurationSeconds: TimeInterval? = nil
     let startDate: Date
@@ -95,6 +97,8 @@ struct AssistantProcessFoldView: View, Equatable {
         lhs.liveReasoningStartDate == rhs.liveReasoningStartDate &&
         lhs.isLiveGenerating == rhs.isLiveGenerating &&
         lhs.liveStatusText == rhs.liveStatusText &&
+        lhs.didWebSearch == rhs.didWebSearch &&
+        lhs.webSearchSourceCount == rhs.webSearchSourceCount &&
         lhs.hasBodyText == rhs.hasBodyText &&
         lhs.totalDurationSeconds == rhs.totalDurationSeconds &&
         lhs.startDate == rhs.startDate &&
@@ -161,12 +165,17 @@ struct AssistantProcessFoldView: View, Equatable {
     private var statusIconName: String {
         if anyExecuting { return "wrench.and.screwdriver.fill" }
         if isStreamingReasoning { return "brain.head.profile" }
-        if isWaitingNextStep { return "sparkles" }
-        if isLiveGenerating && !hasTools && !hasReasoning { return "sparkles" }
+        if isWaitingNextStep {
+            return (didWebSearch || liveStatusText.contains("联网")) ? "globe" : "sparkles"
+        }
+        if isLiveGenerating && !hasTools && !hasReasoning {
+            return (didWebSearch || liveStatusText.contains("联网")) ? "globe" : "sparkles"
+        }
         if shouldShowHeaderError { return "exclamationmark.triangle.fill" }
         if hasTools && hasReasoning { return "sparkles" }
         if hasTools { return "wrench.and.screwdriver" }
         if hasReasoning { return "brain.head.profile" }
+        if didWebSearch { return "globe" }
         return "sparkles"
     }
 
@@ -180,23 +189,33 @@ struct AssistantProcessFoldView: View, Equatable {
         }
         if isWaitingNextStep {
             let trimmed = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "等待响应" : trimmed
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+            return didWebSearch ? "正在联网搜索" : "等待响应"
         }
         if isLiveGenerating && !hasTools && !hasReasoning {
-            return "回复中"
+            return didWebSearch ? "已联网搜索 · 回复中" : "回复中"
         }
+        let webSuffix = didWebSearch ? " · 已联网" : ""
         if let latest = latestCall {
             let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
             if shouldShowHeaderError {
                 return nonPlanToolCalls.count == 1 ? "调用异常 · \(cleanName)" : "工具调用异常 · \(nonPlanToolCalls.count) 次"
             }
             if hasReasoning {
-                return "已思考 · 调用 \(nonPlanToolCalls.count) 次工具"
+                return "已思考 · 调用 \(nonPlanToolCalls.count) 次工具\(webSuffix)"
             }
             if nonPlanToolCalls.count == 1 {
-                return "已调用 \(cleanName)"
+                return "已调用 \(cleanName)\(webSuffix)"
             }
-            return "已调用 \(nonPlanToolCalls.count) 次工具"
+            return "已调用 \(nonPlanToolCalls.count) 次工具\(webSuffix)"
+        }
+        if hasReasoning {
+            return "已深度思考\(webSuffix)"
+        }
+        if didWebSearch {
+            return webSearchSourceCount > 0 ? "已联网搜索 · \(webSearchSourceCount) 处来源" : "已联网搜索"
         }
         return "已深度思考"
     }
@@ -615,7 +634,7 @@ struct AssistantProcessFoldView: View, Equatable {
     private func headerRow(entries: [ProcessTimelineEntry]) -> some View {
         let animateHeader = shouldAnimateHeaderRow(in: entries)
         return HStack(spacing: 6) {
-            if hasExpandableContent || isLiveGenerating {
+            if hasExpandableContent || isLiveGenerating || didWebSearch {
                 Image(systemName: statusIconName)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(statusColor)
@@ -666,7 +685,7 @@ struct AssistantProcessFoldView: View, Equatable {
                 .layoutPriority(2)
             }
         }
-        .frame(height: hasExpandableContent || isLiveGenerating ? 24 : 18)
+        .frame(height: hasExpandableContent || isLiveGenerating || didWebSearch ? 24 : 18)
         .contentShape(Rectangle())
     }
 }
