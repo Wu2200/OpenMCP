@@ -138,4 +138,62 @@ final class OpenMCPCoreTests: XCTestCase {
         XCTAssertEqual(blocks[2].diagnosticType, "code")
         XCTAssertEqual(blocks[3].diagnosticType, "divider")
     }
+
+    func testMCPServiceProtocolVersionNegotiationSupport() {
+        XCTAssertTrue(MCPService.isSupportedProtocolVersion("2025-11-25"))
+        XCTAssertTrue(MCPService.isSupportedProtocolVersion("2025-06-18"))
+        XCTAssertTrue(MCPService.isSupportedProtocolVersion("2025-03-26"))
+        XCTAssertTrue(MCPService.isSupportedProtocolVersion("2024-11-05"))
+        XCTAssertFalse(MCPService.isSupportedProtocolVersion("2023-01-01"))
+    }
+
+    func testCanonicalToolSignatureNormalizesJSONKeys() {
+        let sig1 = AgentCoordinator.canonicalToolSignature(
+            name: "mcp__search",
+            argumentsJSON: #"{"b":2,"a":1,"nested":{"y":true,"x":false}}"#
+        )
+        let sig2 = AgentCoordinator.canonicalToolSignature(
+            name: "mcp__search",
+            argumentsJSON: #"{"nested": {"x": false, "y": true}, "a": 1, "b": 2}"#
+        )
+        let sig3 = AgentCoordinator.canonicalToolSignature(
+            name: "mcp__search",
+            argumentsJSON: #"{"a":2,"b":1}"#
+        )
+        XCTAssertEqual(sig1, sig2)
+        XCTAssertNotEqual(sig1, sig3)
+    }
+
+    func testSpilloverThresholdAndPreviewFormatting() {
+        XCTAssertEqual(AgentCoordinator.spilloverThresholdCharacters(forInputBudgetTokens: 20_000), 12_000)
+        XCTAssertEqual(AgentCoordinator.spilloverThresholdCharacters(forInputBudgetTokens: 100_000), 20_000)
+        XCTAssertEqual(AgentCoordinator.spilloverThresholdCharacters(forInputBudgetTokens: 400_000), 40_000)
+
+        let raw = String(repeating: "A", count: 7_000) + "\nMIDDLE\n" + String(repeating: "Z", count: 3_000)
+        let formatted = AgentCoordinator.formatSpilloverToolMessage(
+            savedPath: "tool_outputs/sample.txt",
+            rawOutput: raw,
+            lineCount: 3
+        )
+        XCTAssertTrue(formatted.contains("tool_outputs/sample.txt"))
+        XCTAssertTrue(formatted.contains("3 行"))
+        XCTAssertTrue(formatted.contains("AAAAAA"))
+        XCTAssertTrue(formatted.contains("ZZZZZZ"))
+        XCTAssertFalse(formatted.contains("MIDDLE"))
+    }
+
+    func testOpenAISettingsMaxAgentStepsClamping() throws {
+        let low = OpenAISettings(maxAgentSteps: 2)
+        XCTAssertEqual(low.maxAgentSteps, 10)
+
+        let high = OpenAISettings(maxAgentSteps: 999)
+        XCTAssertEqual(high.maxAgentSteps, 100)
+
+        let mid = OpenAISettings(maxAgentSteps: 65)
+        XCTAssertEqual(mid.maxAgentSteps, 65)
+
+        let legacyJSON = Data(#"{"baseURL":"https://api.openai.com/v1","apiKey":"sk-test","model":"gpt-4o"}"#.utf8)
+        let decoded = try JSONDecoder().decode(OpenAISettings.self, from: legacyJSON)
+        XCTAssertEqual(decoded.maxAgentSteps, 50)
+    }
 }

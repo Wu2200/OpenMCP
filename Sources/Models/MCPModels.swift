@@ -1,10 +1,17 @@
 import Foundation
 
+struct MCPHeaderItem: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var key: String
+    var value: String
+}
+
 struct MCPServer: Identifiable, Codable, Equatable, Hashable {
     var id: String = UUID().uuidString
     var name: String
     var url: String
     var token: String = ""
+    var customHeaders: [MCPHeaderItem] = []
     var isEnabled: Bool = true
     var tools: [MCPTool] = []
     var resources: [MCPResource] = []
@@ -17,6 +24,7 @@ struct MCPServer: Identifiable, Codable, Equatable, Hashable {
         name: String,
         url: String,
         token: String = "",
+        customHeaders: [MCPHeaderItem] = [],
         isEnabled: Bool = true,
         tools: [MCPTool] = [],
         resources: [MCPResource] = [],
@@ -28,6 +36,7 @@ struct MCPServer: Identifiable, Codable, Equatable, Hashable {
         self.name = name
         self.url = url
         self.token = token
+        self.customHeaders = customHeaders
         self.isEnabled = isEnabled
         self.tools = tools
         self.resources = resources
@@ -42,6 +51,7 @@ struct MCPServer: Identifiable, Codable, Equatable, Hashable {
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
         self.url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
         self.token = try container.decodeIfPresent(String.self, forKey: .token) ?? ""
+        self.customHeaders = try container.decodeIfPresent([MCPHeaderItem].self, forKey: .customHeaders) ?? []
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         self.tools = try container.decodeIfPresent([MCPTool].self, forKey: .tools) ?? []
         self.resources = try container.decodeIfPresent([MCPResource].self, forKey: .resources) ?? []
