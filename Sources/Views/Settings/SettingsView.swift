@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject var storage: DataStorage
@@ -16,6 +17,11 @@ struct SettingsView: View {
     @State private var isThemeSectionExpanded: Bool = false
     @State private var isWebSearchSectionExpanded: Bool = false
     @State private var showingLogViewerSheet: Bool = false
+    @State private var showingPromptPresetsSheet: Bool = false
+    @State private var showingBackupExportOptions: Bool = false
+    @State private var showingBackupImporter: Bool = false
+    @State private var backupShareFile: ShareableExportFile? = nil
+    @State private var backupStatusMessage: String? = nil
     @ObservedObject private var logger = AppLogManager.shared
 
     private enum SettingsField: Hashable {
@@ -201,6 +207,8 @@ struct SettingsView: View {
 
                         diagnosticLogCard
 
+                        configurationBackupCard
+
                         appVersionFooter
                     }
                     .padding(.horizontal, 16)
@@ -243,6 +251,40 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showingLogViewerSheet) {
                 LogViewerSheet(theme: theme)
+            }
+            .sheet(isPresented: $showingPromptPresetsSheet) {
+                SystemPromptPresetManagerSheet(theme: theme)
+            }
+            .sheet(item: $backupShareFile) { file in
+                ActivityShareSheet(activityItems: [file.url])
+            }
+            .confirmationDialog("导出配置备份", isPresented: $showingBackupExportOptions, titleVisibility: .visible) {
+                Button("脱敏导出（不含 API Key 与 Token）") {
+                    exportBackup(includeSecrets: false)
+                }
+                Button("完整导出（含 API Key 与 Token）") {
+                    exportBackup(includeSecrets: true)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("导出内容包含接口配置、模型列表、系统提示词预设、联网规则及 MCP 服务列表。")
+            }
+            .fileImporter(
+                isPresented: $showingBackupImporter,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                handleBackupImport(result)
+            }
+            .alert("配置备份", isPresented: Binding(
+                get: { backupStatusMessage != nil },
+                set: { if !$0 { backupStatusMessage = nil } }
+            )) {
+                Button("好", role: .cancel) {
+                    backupStatusMessage = nil
+                }
+            } message: {
+                Text(backupStatusMessage ?? "")
             }
             .alert("新建接口配置", isPresented: $showingAddProfileAlert) {
                 TextField("配置名称，如 OpenAI / DeepSeek / 反代", text: $newProfileName)
@@ -1272,6 +1314,16 @@ struct SettingsView: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.secondaryText)
                     Spacer()
+                    Button(action: {
+                        dismissKeyboard()
+                        showingPromptPresetsSheet = true
+                    }) {
+                        Text("管理预设")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(theme.accent)
+                    }
+                    .buttonStyle(.plain)
+
                     if !storage.settings.systemPrompt.isEmpty && focusedField == .systemPrompt {
                         Button(action: { storage.settings.systemPrompt = "" }) {
                             Text("清空")
@@ -1280,6 +1332,30 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+
+                if !storage.settings.promptPresets.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(storage.settings.promptPresets) { preset in
+                                let isActive = storage.settings.systemPrompt == preset.prompt
+                                Button {
+                                    dismissKeyboard()
+                                    storage.settings.systemPrompt = preset.prompt
+                                } label: {
+                                    Text(preset.name)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(isActive ? .white : theme.accent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(isActive ? theme.accent : theme.accent.opacity(0.12))
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.bottom, 2)
                 }
 
                 TextField("输入全局系统提示词...", text: $storage.settings.systemPrompt, axis: .vertical)
@@ -1395,6 +1471,105 @@ struct SettingsView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+    }
+
+    private var configurationBackupCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("配置备份与迁移")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(theme.primaryText)
+                    Text("一键导出或导入接口配置、模型列表、系统提示词预设与 MCP 服务目录，支持脱敏导出与同设备密钥自动保留")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.secondaryText)
+                }
+                Spacer()
+                Image(systemName: "externaldrive.badge.icloud")
+                    .font(.system(size: 18))
+                    .foregroundColor(theme.accent)
+            }
+
+            HStack(spacing: 10) {
+                Button(action: {
+                    dismissKeyboard()
+                    showingBackupExportOptions = true
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.up")
+                        Text("导出配置")
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(theme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    dismissKeyboard()
+                    showingBackupImporter = true
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.down")
+                        Text("导入配置")
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(theme.accent.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
+    }
+
+    private func exportBackup(includeSecrets: Bool) {
+        guard let data = storage.exportConfigurationBackupData(includeSecrets: includeSecrets) else {
+            backupStatusMessage = "生成备份文件失败。"
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmm"
+        let suffix = includeSecrets ? "full" : "redacted"
+        let fileName = "OpenMCP_Backup_\(formatter.string(from: Date()))_\(suffix).json"
+        if let file = ShareableExportFile.makeTemporaryFile(named: fileName, content: data) {
+            backupShareFile = file
+        } else {
+            backupStatusMessage = "写入临时导出文件失败。"
+        }
+    }
+
+    private func handleBackupImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            backupStatusMessage = "读取备份文件失败：\(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let summary = try storage.importConfigurationBackupData(data)
+                contextWindowInput = formattedContextWindowWan(storage.settings.contextWindowTokens)
+                backupStatusMessage = "导入成功：已恢复 \(summary.profilesCount) 个接口配置、\(summary.serversCount) 个 MCP 服务与 \(summary.presetsCount) 个提示词预设。"
+            } catch {
+                backupStatusMessage = "导入失败，请确认这是有效的 OpenMCP JSON 备份文件：\(error.localizedDescription)"
+            }
+        }
     }
 
     private var modelManagerSheet: some View {
@@ -1675,5 +1850,138 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct SystemPromptPresetManagerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var storage = DataStorage.shared
+    let theme: AppThemePalette
+
+    @State private var newName: String = ""
+    @State private var newPrompt: String = ""
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("新增提示词预设")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(theme.primaryText)
+
+                            TextField("预设名称（如 代码审查 / 英文翻译）", text: $newName)
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.primaryText)
+                                .padding(10)
+                                .background(theme.elevatedBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            TextField("输入系统提示词内容...", text: $newPrompt, axis: .vertical)
+                                .lineLimit(3...8)
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.primaryText)
+                                .padding(10)
+                                .background(theme.elevatedBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            Button {
+                                let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let prompt = newPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !name.isEmpty, !prompt.isEmpty else { return }
+                                storage.settings.promptPresets.append(
+                                    SystemPromptPreset(name: name, prompt: prompt)
+                                )
+                                newName = ""
+                                newPrompt = ""
+                            } label: {
+                                Text("添加到预设库")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        (newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                         || newPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                            ? theme.mutedText
+                                            : theme.accent
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(
+                                newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || newPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+                        }
+                        .padding(14)
+                        .background(theme.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(theme.border, lineWidth: 1)
+                        )
+
+                        ForEach(storage.settings.promptPresets) { preset in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(preset.name)
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(theme.primaryText)
+                                    Spacer()
+                                    Button("设为全局") {
+                                        storage.settings.systemPrompt = preset.prompt
+                                    }
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(theme.accent)
+
+                                    if storage.settings.promptPresets.count > 1 {
+                                        Button(role: .destructive) {
+                                            storage.settings.promptPresets.removeAll { $0.id == preset.id }
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 12))
+                                                .foregroundColor(.red.opacity(0.85))
+                                        }
+                                        .padding(.leading, 6)
+                                    }
+                                }
+                                Text(preset.prompt)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(theme.secondaryText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(theme.cardBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(theme.border, lineWidth: 1)
+                            )
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("系统提示词预设库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("恢复默认") {
+                        for def in SystemPromptPreset.builtInDefaults where !storage.settings.promptPresets.contains(where: { $0.id == def.id }) {
+                            storage.settings.promptPresets.append(def)
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
