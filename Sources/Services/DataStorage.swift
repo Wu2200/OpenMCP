@@ -334,6 +334,7 @@ class DataStorage: ObservableObject {
     func clearConversationMessages(id: String) {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[idx].messages.removeAll()
+        conversations[idx].compactionCheckpoint = nil
         Task { @MainActor in
             ContextTokenStore.shared.remove(id)
         }
@@ -344,6 +345,16 @@ class DataStorage: ObservableObject {
     func deleteMessageTurn(conversationId: String, messageIds: [String]) {
         guard let idx = conversations.firstIndex(where: { $0.id == conversationId }) else { return }
         let idSet = Set(messageIds)
+        if let cp = conversations[idx].compactionCheckpoint {
+            if let cpIdx = conversations[idx].messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
+                let deletedAffectsCompacted = conversations[idx].messages[0...cpIdx].contains { idSet.contains($0.id) }
+                if deletedAffectsCompacted {
+                    conversations[idx].compactionCheckpoint = nil
+                }
+            } else {
+                conversations[idx].compactionCheckpoint = nil
+            }
+        }
         conversations[idx].messages.removeAll { idSet.contains($0.id) }
         conversations[idx].updatedAt = Date()
         saveConversations()
@@ -368,6 +379,15 @@ class DataStorage: ObservableObject {
             }
         } else {
             conversations[cIdx].messages[mIdx].content = trimmed
+        }
+        if let cp = conversations[cIdx].compactionCheckpoint {
+            if let cpIdx = conversations[cIdx].messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
+                if mIdx <= cpIdx {
+                    conversations[cIdx].compactionCheckpoint = nil
+                }
+            } else {
+                conversations[cIdx].compactionCheckpoint = nil
+            }
         }
         conversations[cIdx].updatedAt = Date()
         saveConversations()
