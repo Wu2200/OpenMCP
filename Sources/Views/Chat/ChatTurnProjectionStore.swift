@@ -53,6 +53,7 @@ final class ChatTurnProjectionStore: ObservableObject {
     @Published private(set) var selectedProfileId: String?
     @Published private(set) var selectedModelName: String?
     @Published private(set) var rawMessageCount: Int
+    @Published private(set) var compactionCheckpoint: CompactionCheckpoint?
 
     private struct QuickStamp: Equatable {
         let title: String
@@ -61,6 +62,9 @@ final class ChatTurnProjectionStore: ObservableObject {
         let messageCount: Int
         let firstMessageId: String?
         let lastMessageId: String?
+        let checkpointId: String?
+        let checkpointThroughMessageId: String?
+        let checkpointCount: Int
         let contentChecksum: UInt64
 
         init(_ conversation: Conversation) {
@@ -70,6 +74,9 @@ final class ChatTurnProjectionStore: ObservableObject {
             self.messageCount = conversation.messages.count
             self.firstMessageId = conversation.messages.first?.id
             self.lastMessageId = conversation.messages.last?.id
+            self.checkpointId = conversation.compactionCheckpoint?.id
+            self.checkpointThroughMessageId = conversation.compactionCheckpoint?.compactedThroughMessageId
+            self.checkpointCount = conversation.compactionCheckpoint?.compactedMessageCount ?? 0
 
             var hash: UInt64 = 14695981039346656037
             func mix(_ value: UInt64) {
@@ -132,6 +139,7 @@ final class ChatTurnProjectionStore: ObservableObject {
         self.selectedProfileId = initialConv?.selectedProfileId
         self.selectedModelName = initialConv?.selectedModelName
         self.rawMessageCount = initialConv?.messages.count ?? 0
+        self.compactionCheckpoint = initialConv?.compactionCheckpoint
 
         if let initialConv {
             let stamp = QuickStamp(initialConv)
@@ -172,9 +180,10 @@ final class ChatTurnProjectionStore: ObservableObject {
     private func ingest(_ conversations: [Conversation]) {
         guard let conv = conversations.first(where: { $0.id == conversationId }) else {
             Self.projectionCache.removeValue(forKey: conversationId)
-            if !turns.isEmpty || rawMessageCount != 0 {
+            if !turns.isEmpty || rawMessageCount != 0 || compactionCheckpoint != nil {
                 lastStamp = nil
                 rawMessageCount = 0
+                compactionCheckpoint = nil
                 turns = []
             }
             return
@@ -206,6 +215,9 @@ final class ChatTurnProjectionStore: ObservableObject {
             }
             if rawMessageCount != conv.messages.count {
                 rawMessageCount = conv.messages.count
+            }
+            if compactionCheckpoint != conv.compactionCheckpoint {
+                compactionCheckpoint = conv.compactionCheckpoint
             }
             if turns != projectedTurns {
                 turns = projectedTurns
