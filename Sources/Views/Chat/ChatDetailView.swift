@@ -1034,10 +1034,6 @@ struct ChatDetailView: View {
                 )
 
                 Spacer(minLength: 4)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleBackgroundTap()
-                    }
 
                 Menu {
                     let profilesWithModels = workspace.settings.providerProfiles.filter { !$0.enabledModels.isEmpty }
@@ -1106,7 +1102,13 @@ struct ChatDetailView: View {
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 10)
-        .background(theme.cardBackground)
+        .background(
+            theme.cardBackground
+                .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .onTapGesture {
+                    isInputFocused = true
+                }
+        )
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -1122,7 +1124,7 @@ struct ChatDetailView: View {
             theme.background
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    handleBackgroundTap()
+                    isInputFocused = true
                 }
         )
     }
