@@ -189,21 +189,44 @@ class DataStorage: ObservableObject {
     }
 
     private static func saveServerCredentials(_ value: inout [MCPServer]) {
+        let encoder = JSONEncoder()
         for index in value.indices {
             let key = "server.\(value[index].id).token"
             if SecureStore.save(value[index].token, key: key) {
                 value[index].token = ""
             }
+            let headerKey = "server.\(value[index].id).customHeaders"
+            if value[index].customHeaders.isEmpty {
+                SecureStore.remove(key: headerKey)
+            } else if let data = try? encoder.encode(value[index].customHeaders),
+                      let json = String(data: data, encoding: .utf8),
+                      SecureStore.save(json, key: headerKey) {
+                value[index].customHeaders = []
+            }
         }
     }
 
     private static func migrateServerCredentials(_ value: inout [MCPServer]) {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         for index in value.indices {
             let key = "server.\(value[index].id).token"
             if let saved = SecureStore.load(key: key) {
                 value[index].token = saved
             } else if !value[index].token.isEmpty {
                 SecureStore.save(value[index].token, key: key)
+            }
+
+            let headerKey = "server.\(value[index].id).customHeaders"
+            if !value[index].customHeaders.isEmpty {
+                if let data = try? encoder.encode(value[index].customHeaders),
+                   let json = String(data: data, encoding: .utf8) {
+                    SecureStore.save(json, key: headerKey)
+                }
+            } else if let savedJSON = SecureStore.load(key: headerKey),
+                      let data = savedJSON.data(using: .utf8),
+                      let decodedHeaders = try? decoder.decode([MCPHeaderItem].self, from: data) {
+                value[index].customHeaders = decodedHeaders
             }
         }
     }
@@ -320,9 +343,43 @@ class DataStorage: ObservableObject {
         for conv in snapshot {
             currentIds.insert(conv.id)
             if lastPersistedById[conv.id] != conv {
+                var diskConv = conv
+                for mIdx in diskConv.messages.indices {
+                    if var atts = diskConv.messages[mIdx].attachments {
+                        var didMigrate = false
+                        for aIdx in atts.indices {
+                            if MediaStorageManager.shared.externalizeAttachment(&atts[aIdx], conversationId: conv.id) {
+                                didMigrate = true
+                            }
+                        }
+                        if didMigrate {
+                            diskConv.messages[mIdx].attachments = atts
+                        }
+                    }
+                    if var calls = diskConv.messages[mIdx].toolCalls {
+                        var didMigrateCalls = false
+                        for cIdx in calls.indices {
+                            if var callImgs = calls[cIdx].resultImages {
+                                var changedImgs = false
+                                for imgIdx in callImgs.indices {
+                                    if MediaStorageManager.shared.externalizeAttachment(&callImgs[imgIdx], conversationId: conv.id) {
+                                        changedImgs = true
+                                    }
+                                }
+                                if changedImgs {
+                                    calls[cIdx].resultImages = callImgs
+                                    didMigrateCalls = true
+                                }
+                            }
+                        }
+                        if didMigrateCalls {
+                            diskConv.messages[mIdx].toolCalls = calls
+                        }
+                    }
+                }
                 let fileURL = dirURL.appendingPathComponent("\(sanitizeConversationFileName(conv.id)).json", isDirectory: false)
                 do {
-                    let data = try encoder.encode(conv)
+                    let data = try encoder.encode(diskConv)
                     try data.write(to: fileURL, options: .atomic)
                     lastPersistedById[conv.id] = conv
                 } catch {
@@ -439,6 +496,7 @@ class DataStorage: ObservableObject {
 
     func deleteConversation(id: String) {
         conversations.removeAll { $0.id == id }
+        MediaStorageManager.shared.deleteMediaForConversation(id)
         Task { @MainActor in
             ContextTokenStore.shared.remove(id)
             LocalWorkspaceManager.shared.deleteWorkspace(for: id)
@@ -469,6 +527,7 @@ class DataStorage: ObservableObject {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[idx].messages.removeAll()
         conversations[idx].compactionCheckpoint = nil
+        MediaStorageManager.shared.deleteMediaForConversation(id)
         Task { @MainActor in
             ContextTokenStore.shared.remove(id)
         }
@@ -688,6 +747,9 @@ class DataStorage: ObservableObject {
             }
             for idx in exportedServers.indices {
                 exportedServers[idx].token = ""
+                exportedServers[idx].customHeaders = exportedServers[idx].customHeaders.map {
+                    MCPHeaderItem(id: $0.id, key: $0.key, value: "")
+                }
             }
         }
         let payload = OpenMCPBackupPayload(
@@ -728,11 +790,28 @@ class DataStorage: ObservableObject {
             let existingTokensByServerId = Dictionary(
                 uniqueKeysWithValues: servers.map { ($0.id, $0.token) }
             )
+            let existingHeadersByServerId = Dictionary(
+                uniqueKeysWithValues: servers.map { ($0.id, $0.customHeaders) }
+            )
             for idx in importedServers.indices {
                 if importedServers[idx].token.isEmpty,
                    let prevToken = existingTokensByServerId[importedServers[idx].id],
                    !prevToken.isEmpty {
                     importedServers[idx].token = prevToken
+                }
+                if let prevHeaders = existingHeadersByServerId[importedServers[idx].id],
+                   !prevHeaders.isEmpty {
+                    let prevValuesByKey = Dictionary(
+                        uniqueKeysWithValues: prevHeaders.map { ($0.key.lowercased(), $0.value) }
+                    )
+                    importedServers[idx].customHeaders = importedServers[idx].customHeaders.map { header in
+                        if header.value.isEmpty,
+                           let prevVal = prevValuesByKey[header.key.lowercased()],
+                           !prevVal.isEmpty {
+                            return MCPHeaderItem(id: header.id, key: header.key, value: prevVal)
+                        }
+                        return header
+                    }
                 }
             }
         }
@@ -763,5 +842,7 @@ class DataStorage: ObservableObject {
 
     func deleteServer(id: String) {
         servers.removeAll { $0.id == id }
+        SecureStore.remove(key: "server.\(id).token")
+        SecureStore.remove(key: "server.\(id).customHeaders")
     }
 }
