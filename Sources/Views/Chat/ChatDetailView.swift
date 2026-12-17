@@ -1130,8 +1130,7 @@ struct ChatDetailView: View {
     private func stagedAttachmentChip(_ att: ChatAttachment) -> some View {
         HStack(spacing: 7) {
             if att.kind == .image,
-               let b64 = att.imageDataBase64,
-               let data = Data(base64Encoded: b64),
+               let data = att.resolvedMediaData(),
                let img = UIImage(data: data) {
                 Image(uiImage: img)
                     .resizable()
