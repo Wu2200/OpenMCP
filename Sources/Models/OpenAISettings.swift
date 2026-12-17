@@ -201,6 +201,7 @@ struct OpenAISettings: Codable, Equatable {
     var systemPrompt: String = "You are a helpful assistant with tool calling capabilities."
     var contextWindowTokens: Int = 1_000_000
     private var contextWindowTokensMigrationVersion: Int = 1
+    var autoCompactionEnabled: Bool = true
     var temperature: Double = 0.7
     var themePreset: String = SoftThemePreset.warmOat.rawValue
     var useCustomBackground: Bool = false
@@ -221,6 +222,7 @@ struct OpenAISettings: Codable, Equatable {
         activeProfileId: String = "",
         systemPrompt: String = "You are a helpful assistant with tool calling capabilities.",
         contextWindowTokens: Int = 1_000_000,
+        autoCompactionEnabled: Bool = true,
         temperature: Double = 0.7,
         themePreset: String = SoftThemePreset.warmOat.rawValue,
         useCustomBackground: Bool = false,
@@ -235,6 +237,7 @@ struct OpenAISettings: Codable, Equatable {
         self.systemPrompt = systemPrompt
         self.contextWindowTokens = max(4_096, contextWindowTokens)
         self.contextWindowTokensMigrationVersion = 1
+        self.autoCompactionEnabled = autoCompactionEnabled
         self.temperature = temperature
         self.themePreset = themePreset
         self.useCustomBackground = useCustomBackground
@@ -283,6 +286,7 @@ struct OpenAISettings: Codable, Equatable {
                 : decodedContextWindowTokens
         )
         self.contextWindowTokensMigrationVersion = 1
+        self.autoCompactionEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoCompactionEnabled) ?? true
         self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.7
         self.themePreset = try container.decodeIfPresent(String.self, forKey: .themePreset) ?? SoftThemePreset.warmOat.rawValue
         self.useCustomBackground = try container.decodeIfPresent(Bool.self, forKey: .useCustomBackground) ?? false
