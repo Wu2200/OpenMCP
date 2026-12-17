@@ -268,13 +268,43 @@ struct SettingsView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    private func formattedContextWindowWan(_ tokens: Int) -> String {
+        ContextTokenStore.formatWanNumber(tokens, fractionDigits: 2)
+    }
+
+    private func sanitizeDecimalInput(_ raw: String) -> String {
+        var result = ""
+        var hasDot = false
+        for ch in raw {
+            if ch >= "0" && ch <= "9" {
+                result.append(ch)
+            } else if ch == "." && !hasDot {
+                if result.isEmpty {
+                    result.append("0")
+                }
+                result.append(ch)
+                hasDot = true
+            }
+        }
+        return result
+    }
+
     private func commitContextWindowInput() {
-        guard let value = Int(contextWindowInput), value >= 4_096 else {
-            contextWindowInput = String(storage.settings.contextWindowTokens)
+        let currentDisplay = formattedContextWindowWan(storage.settings.contextWindowTokens)
+        if contextWindowInput == currentDisplay {
             return
         }
-        storage.settings.contextWindowTokens = value
-        contextWindowInput = String(value)
+        guard let wanValue = Double(contextWindowInput) else {
+            contextWindowInput = currentDisplay
+            return
+        }
+        let tokens = Int((wanValue * 10_000.0).rounded())
+        guard tokens >= 4_096 else {
+            contextWindowInput = currentDisplay
+            return
+        }
+        storage.settings.contextWindowTokens = tokens
+        contextWindowInput = formattedContextWindowWan(tokens)
     }
 
     private var currentThemeSummaryName: String {
@@ -1184,20 +1214,25 @@ struct SettingsView: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.secondaryText)
                     Spacer(minLength: 4)
-                    TextField("1000000", text: $contextWindowInput)
+                    TextField("100", text: $contextWindowInput)
                         .focused($focusedField, equals: .contextWindow)
-                        .keyboardType(.numberPad)
+                        .keyboardType(.decimalPad)
                         .multilineTextAlignment(.trailing)
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundColor(theme.accent)
-                        .frame(width: 140)
+                        .frame(width: 110)
                         .onAppear {
-                            contextWindowInput = String(storage.settings.contextWindowTokens)
+                            contextWindowInput = formattedContextWindowWan(storage.settings.contextWindowTokens)
+                        }
+                        .onChange(of: storage.settings.contextWindowTokens) { newTokens in
+                            if focusedField != .contextWindow {
+                                contextWindowInput = formattedContextWindowWan(newTokens)
+                            }
                         }
                         .onChange(of: contextWindowInput) { newValue in
-                            let digits = String(newValue.filter { $0 >= "0" && $0 <= "9" })
-                            if digits != newValue {
-                                contextWindowInput = digits
+                            let cleaned = sanitizeDecimalInput(newValue)
+                            if cleaned != newValue {
+                                contextWindowInput = cleaned
                             }
                         }
                         .onSubmit(dismissKeyboard)
@@ -1206,11 +1241,11 @@ struct SettingsView: View {
                                 commitContextWindowInput()
                             }
                         }
-                    Text("tokens")
+                    Text("万 tokens")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(theme.mutedText)
                 }
-                Text("默认 1,000,000。输入后收起键盘保存，最小值为 4,096；本设置用于本地估算和裁剪，不会改变模型服务端的实际上下文能力。系统提示词、工具定义、消息和附件都会计入预算，历史超出预算时只裁剪本次请求，完整记录保留在本地。Token 数为估算值。")
+                Text("默认 100 万。输入后收起键盘保存，最小值为 0.41 万（4,096 tokens）；本设置用于本地估算和裁剪，不会改变模型服务端的实际上下文能力。系统提示词、工具定义、消息和附件都会计入预算，历史超出预算时只裁剪本次请求，完整记录保留在本地。Token 数为估算值。")
                     .font(.system(size: 11))
                     .foregroundColor(theme.mutedText)
             }
