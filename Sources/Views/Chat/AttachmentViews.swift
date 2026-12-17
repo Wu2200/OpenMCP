@@ -870,3 +870,37 @@ extension String.Encoding {
         )
     )
 }
+
+struct ShareableExportFile: Identifiable {
+    let id = UUID().uuidString
+    let url: URL
+
+    static func makeTemporaryFile(named rawName: String, content: Data) -> ShareableExportFile? {
+        let invalidChars = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let safeBase = rawName
+            .components(separatedBy: invalidChars)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = safeBase.isEmpty ? "OpenMCP_Export.txt" : safeBase
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OpenMCPExports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let targetURL = dir.appendingPathComponent(finalName)
+        do {
+            try content.write(to: targetURL, options: .atomic)
+            return ShareableExportFile(url: targetURL)
+        } catch {
+            return nil
+        }
+    }
+}
+
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
