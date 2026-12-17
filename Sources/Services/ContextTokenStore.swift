@@ -182,11 +182,12 @@ final class ContextTokenStore: ObservableObject {
             )
         }()
 
+        let modelMessages = conversation.effectiveModelMessages
         let workingMessages: [ChatMessage] = {
             guard let liveId = liveAssistantMessageId, !liveAssistantText.isEmpty else {
-                return conversation.messages
+                return modelMessages
             }
-            return conversation.messages.map { msg in
+            return modelMessages.map { msg in
                 if msg.id == liveId && msg.content.count < liveAssistantText.count {
                     var updated = msg
                     updated.content = liveAssistantText
@@ -422,7 +423,7 @@ final class ContextTokenStore: ObservableObject {
 
         if let conversation {
             exactAnchors[conversationId] = ExactAnchor(
-                messageFingerprint: messagesFingerprint(conversation.messages),
+                messageFingerprint: messagesFingerprint(conversation.effectiveModelMessages),
                 modelKey: mKey,
                 systemPromptHash: settings.systemPrompt.hashValue,
                 serversFingerprint: serversFingerprint(servers),
@@ -469,7 +470,7 @@ final class ContextTokenStore: ObservableObject {
             return
         }
         exactAnchors[conversation.id] = ExactAnchor(
-            messageFingerprint: messagesFingerprint(conversation.messages),
+            messageFingerprint: messagesFingerprint(conversation.effectiveModelMessages),
             modelKey: existing.modelKey,
             systemPromptHash: existing.systemPromptHash,
             serversFingerprint: existing.serversFingerprint,
