@@ -270,6 +270,13 @@ struct ChatDetailView: View {
                                     }
                             }
                             .frame(width: viewportWidth)
+                            .background(
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        handleBackgroundTap()
+                                    }
+                            )
                             .scrollDismissesKeyboard(.interactively)
                         } else {
                             chatTableView(turns: turns)
@@ -319,7 +326,13 @@ struct ChatDetailView: View {
                         .padding(.horizontal, 10)
                         .padding(.top, 4)
                         .frame(width: viewportWidth)
-                        .background(theme.background)
+                        .background(
+                            theme.background
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    handleBackgroundTap()
+                                }
+                        )
                     }
 
                     composerDock(viewportWidth: viewportWidth)
@@ -351,6 +364,7 @@ struct ChatDetailView: View {
             isGenerating: coordinator.isGenerating,
             autoFollowOutput: scrollFollowState.isAutoFollowing,
             editingTurnId: editingTurnId,
+            isKeyboardActive: isInputFocused || editingTurnId != nil,
             scrollToBottomTrigger: scrollToBottomTrigger,
             streamingState: coordinator.streamingState,
             inspectorBridge: inspectorBridge,
@@ -425,6 +439,9 @@ struct ChatDetailView: View {
             },
             onToggleCompactionExpanded: {
                 isCompactionSummaryExpanded.toggle()
+            },
+            onDismissKeyboard: {
+                dismissKeyboard()
             }
         )
     }
@@ -1168,7 +1185,7 @@ struct ChatDetailView: View {
     }
 
     private func handleBackgroundTap() {
-        if isInputFocused {
+        if isInputFocused || editingTurnId != nil {
             dismissKeyboard()
         }
     }
