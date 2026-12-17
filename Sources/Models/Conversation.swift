@@ -1,5 +1,13 @@
 import Foundation
 
+struct CompactionCheckpoint: Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var compactedThroughMessageId: String
+    var compactedMessageCount: Int
+    var summaryContent: String
+    var createdAt: Date = Date()
+}
+
 struct Conversation: Identifiable, Codable, Equatable, Hashable {
     var id: String = UUID().uuidString
     var title: String
@@ -9,6 +17,11 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
     var selectedProfileId: String? = nil
     var selectedModelName: String? = nil
     var isWebSearchEnabled: Bool = false
+    var compactionCheckpoint: CompactionCheckpoint? = nil
+
+    var effectiveModelMessages: [ChatMessage] {
+        ContextPruner.effectiveMessages(from: messages, checkpoint: compactionCheckpoint)
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -18,7 +31,8 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
         updatedAt: Date = Date(),
         selectedProfileId: String? = nil,
         selectedModelName: String? = nil,
-        isWebSearchEnabled: Bool = false
+        isWebSearchEnabled: Bool = false,
+        compactionCheckpoint: CompactionCheckpoint? = nil
     ) {
         self.id = id
         self.title = title
@@ -28,6 +42,7 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
         self.selectedProfileId = selectedProfileId
         self.selectedModelName = selectedModelName
         self.isWebSearchEnabled = isWebSearchEnabled
+        self.compactionCheckpoint = compactionCheckpoint
     }
 
     init(from decoder: Decoder) throws {
@@ -40,5 +55,6 @@ struct Conversation: Identifiable, Codable, Equatable, Hashable {
         self.selectedProfileId = try container.decodeIfPresent(String.self, forKey: .selectedProfileId)
         self.selectedModelName = try container.decodeIfPresent(String.self, forKey: .selectedModelName)
         self.isWebSearchEnabled = try container.decodeIfPresent(Bool.self, forKey: .isWebSearchEnabled) ?? false
+        self.compactionCheckpoint = try container.decodeIfPresent(CompactionCheckpoint.self, forKey: .compactionCheckpoint)
     }
 }
