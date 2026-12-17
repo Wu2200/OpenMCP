@@ -87,6 +87,17 @@ struct SettingsView: View {
         )
     }
 
+    private var activeProtocolModeBinding: Binding<APIProtocolMode> {
+        Binding(
+            get: { storage.settings.protocolMode },
+            set: { newMode in
+                storage.settings.updateActiveProfile { profile in
+                    profile.protocolMode = newMode
+                }
+            }
+        )
+    }
+
     private var activeWebSearchEnabledBinding: Binding<Bool> {
         Binding(
             get: { storage.settings.isWebSearchEnabled },
@@ -716,6 +727,34 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("接口协议模式")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.secondaryText)
+                    Spacer()
+                    Picker("接口协议模式", selection: activeProtocolModeBinding) {
+                        ForEach(APIProtocolMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(theme.accent)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(theme.elevatedBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(theme.border.opacity(0.6), lineWidth: 1)
+                )
+
+                Text("支持 OpenAI Chat Completions、OpenAI Responses API 与 Anthropic Messages API（含系统提示词与工具前缀缓存）")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.mutedText)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
                 Text("接口密钥 (API Key)")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.secondaryText)
@@ -1248,6 +1287,25 @@ struct SettingsView: View {
                 }
                 Slider(value: $storage.settings.temperature, in: 0.0...2.0, step: 0.05)
                     .tint(theme.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("推理深度 (Reasoning Effort)")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.secondaryText)
+                    Spacer()
+                    Picker("推理深度", selection: $storage.settings.reasoningEffort) {
+                        ForEach(ReasoningEffortMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 210)
+                }
+                Text("设为“自动”时不额外覆盖服务端默认值；选择低/中/高后会向支持推理的模型透传思考强度。")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.mutedText)
             }
 
             VStack(alignment: .leading, spacing: 8) {
