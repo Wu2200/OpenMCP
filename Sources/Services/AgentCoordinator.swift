@@ -1418,9 +1418,8 @@ class AgentCoordinator: ObservableObject {
                             requestResultsByCallId[call.id] = toolMsg
                             DataStorage.shared.updateConversation(conversation, persistImmediately: false)
                         }
-                    }
 
-                    let nextToolsPreview = OpenAIService.shared.buildRequestTools(
+                        let nextToolsPreview = OpenAIService.shared.buildRequestTools(
                             selectedMCPTools: selectedMCPTools,
                             includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
                             includeLocalWorkspaceTools: true
