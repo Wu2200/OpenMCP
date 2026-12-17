@@ -849,19 +849,9 @@ class AgentCoordinator: ObservableObject {
                             )
                         }
                     },
-                    onWebSearchDetected: { [weak self] sourceCount in
+                    onWebSearchEvent: { [weak self] event in
                         guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
-                        if msgIndex < conversation.messages.count {
-                            conversation.messages[msgIndex].didWebSearch = true
-                            let existing = conversation.messages[msgIndex].webSearchSourceCount ?? 0
-                            if sourceCount > existing {
-                                conversation.messages[msgIndex].webSearchSourceCount = sourceCount
-                            }
-                            DataStorage.shared.updateConversation(conversation, persistImmediately: false)
-                        }
-                        if self.statusText == "等待响应" {
-                            self.statusText = "正在联网搜索"
-                        }
+                        self.applyWebSearchEvent(event, to: &conversation, messageIndex: msgIndex)
                     }
                 )
 
@@ -1214,16 +1204,9 @@ class AgentCoordinator: ObservableObject {
                                     )
                                 }
                             },
-                            onWebSearchDetected: { [weak self] sourceCount in
+                            onWebSearchEvent: { [weak self] event in
                                 guard let self = self, !self.isCancelledByUser, !Task.isCancelled else { return }
-                                if msgIndex < conversation.messages.count {
-                                    conversation.messages[msgIndex].didWebSearch = true
-                                    let existing = conversation.messages[msgIndex].webSearchSourceCount ?? 0
-                                    if sourceCount > existing {
-                                        conversation.messages[msgIndex].webSearchSourceCount = sourceCount
-                                    }
-                                    DataStorage.shared.updateConversation(conversation, persistImmediately: false)
-                                }
+                                self.applyWebSearchEvent(event, to: &conversation, messageIndex: msgIndex)
                             }
                         ), let recText = recovered.content, !recText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             let combinedReasoning = recovered.reasoning ?? reasoning
@@ -1283,6 +1266,50 @@ class AgentCoordinator: ObservableObject {
             activeConversationId = nil
             activeTurnId = nil
             activeTurnPrompt = nil
+        }
+    }
+
+    private func applyWebSearchEvent(
+        _ event: WebSearchStreamEvent,
+        to conversation: inout Conversation,
+        messageIndex msgIndex: Int
+    ) {
+        if msgIndex < conversation.messages.count {
+            conversation.messages[msgIndex].didWebSearch = true
+            let incomingQuery: String?
+            switch event {
+            case .searching(let q):
+                incomingQuery = q
+            case .completed(let q, let sourceCount):
+                incomingQuery = q
+                let existing = conversation.messages[msgIndex].webSearchSourceCount ?? 0
+                if sourceCount > existing {
+                    conversation.messages[msgIndex].webSearchSourceCount = sourceCount
+                }
+            }
+            if let q = incomingQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                var queries = conversation.messages[msgIndex].webSearchQueries ?? []
+                if !queries.contains(q) {
+                    queries.append(q)
+                    conversation.messages[msgIndex].webSearchQueries = queries
+                }
+            }
+            DataStorage.shared.updateConversation(conversation, persistImmediately: false)
+        }
+
+        switch event {
+        case .searching(let q):
+            let clean = q?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let clean, !clean.isEmpty {
+                self.statusText = "正在联网搜索：\(clean)"
+            } else {
+                self.statusText = "正在联网搜索"
+            }
+        case .completed:
+            if self.statusText.hasPrefix("正在联网搜索") {
+                let hasLiveText = !self.streamingState.displayedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                self.statusText = hasLiveText ? "输出中" : "等待响应"
+            }
         }
     }
 }
