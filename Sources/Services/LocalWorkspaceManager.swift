@@ -1085,7 +1085,7 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": readFileName,
-                "description": "读取本地工作区中的指定文本或脚本文件内容，支持按行号范围分段读取。",
+                "description": "读取本地工作区中的指定文本或脚本文件内容，支持按 start_line/end_line 局部读取。修改大文件前请先用 workspace_search_files 定位行号，禁止对同一文件连续翻页通读。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -1110,7 +1110,7 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": searchFilesName,
-                "description": "在本地工作区文件或指定文件中搜索关键词并返回所在行号与片段。",
+                "description": "在本地工作区文件或指定文件中搜索关键词并返回所在行号及前后上下文片段（修改文件前优先使用此工具直接定位，避免多次分段读取）。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -1121,6 +1121,10 @@ enum LocalWorkspaceTools {
                         "path": [
                             "type": "string",
                             "description": "可选，限定搜索的相对文件路径；省略则搜索全部工作区文件"
+                        ],
+                        "context_lines": [
+                            "type": "integer",
+                            "description": "可选，每条匹配前后附带的上下文行数（默认 2，范围 0-8）"
                         ]
                     ],
                     "required": ["query"]
