@@ -1286,67 +1286,20 @@ class AgentCoordinator: ObservableObject {
                                     isRemoteMCP: false
                                 )
                             } else {
-                                if call.name == LocalWorkspaceTools.readFileName,
-                                   let pathKey = Self.workspacePathKey(from: call.arguments) {
-                                    workspaceReadsSinceEditByPath[pathKey, default: 0] += 1
-                                    workspaceTotalReadsByPath[pathKey, default: 0] += 1
-                                    let sinceEdit = workspaceReadsSinceEditByPath[pathKey] ?? 1
-                                    let totalReads = workspaceTotalReadsByPath[pathKey] ?? 1
-                                    if sinceEdit > 6 || totalReads > 12 {
-                                        if sinceEdit >= 9 || totalReads >= 15 {
-                                            shouldForceFinalizeNextStep = true
-                                        }
-                                        let guardMsg = "已触发单文件过度读取保护：本轮对 \(pathKey) 的读取已达上限（连续未修改读取 \(sinceEdit) 次 / 累计 \(totalReads) 次）。禁止继续逐页通读全文件；请改用 \(LocalWorkspaceTools.searchFilesName)(path=\"\(pathKey)\", query=...) 搜索关键词定位行号，或直接基于已掌握内容调用 \(LocalWorkspaceTools.editFileName) 修改后回复。"
-                                        outcomes[i] = ToolOutcome(
-                                            output: "Error: \(guardMsg)",
-                                            images: [],
-                                            error: guardMsg,
-                                            duration: CFAbsoluteTimeGetCurrent() - callStart,
-                                            serverName: "本地工作区",
-                                            displayToolName: LocalWorkspaceTools.readableName(call.name),
-                                            isRemoteMCP: false
-                                        )
-                                        continue
-                                    }
-                                    let execResult = LocalWorkspaceTools.execute(
-                                        name: call.name,
-                                        argumentsJSON: call.arguments,
-                                        conversationId: conversationId
-                                    )
-                                    var finalOutput = execResult.output
-                                    if execResult.error == nil && sinceEdit >= 4 {
-                                        finalOutput += "\n\n[系统提醒：本轮已连续读取 \(pathKey) 第 \(sinceEdit) 次。请改用 \(LocalWorkspaceTools.searchFilesName)(path=\"\(pathKey)\", query=...) 精准定位行号，避免继续分段翻页。]"
-                                    }
-                                    outcomes[i] = ToolOutcome(
-                                        output: finalOutput,
-                                        images: [],
-                                        error: execResult.error,
-                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
-                                        serverName: "本地工作区",
-                                        displayToolName: LocalWorkspaceTools.readableName(call.name),
-                                        isRemoteMCP: false
-                                    )
-                                } else {
-                                    let execResult = LocalWorkspaceTools.execute(
-                                        name: call.name,
-                                        argumentsJSON: call.arguments,
-                                        conversationId: conversationId
-                                    )
-                                    if execResult.error == nil,
-                                       (call.name == LocalWorkspaceTools.editFileName || call.name == LocalWorkspaceTools.writeFileName),
-                                       let pathKey = Self.workspacePathKey(from: call.arguments) {
-                                        workspaceReadsSinceEditByPath[pathKey] = 0
-                                    }
-                                    outcomes[i] = ToolOutcome(
-                                        output: execResult.output,
-                                        images: [],
-                                        error: execResult.error,
-                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
-                                        serverName: "本地工作区",
-                                        displayToolName: LocalWorkspaceTools.readableName(call.name),
-                                        isRemoteMCP: false
-                                    )
-                                }
+                                let execResult = LocalWorkspaceTools.execute(
+                                    name: call.name,
+                                    argumentsJSON: call.arguments,
+                                    conversationId: conversationId
+                                )
+                                outcomes[i] = ToolOutcome(
+                                    output: execResult.output,
+                                    images: [],
+                                    error: execResult.error,
+                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                    serverName: "本地工作区",
+                                    displayToolName: LocalWorkspaceTools.readableName(call.name),
+                                    isRemoteMCP: false
+                                )
                             }
                         }
 
