@@ -10,10 +10,10 @@ enum APIProtocolMode: String, Codable, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .auto: return "自动识别 (按 URL / 搜索规则)"
-        case .openAIChatCompletions: return "OpenAI Chat Completions (/chat/completions)"
-        case .openAIResponses: return "OpenAI Responses API (/responses)"
-        case .anthropicMessages: return "Anthropic Messages API (/v1/messages)"
+        case .auto: return "自动识别"
+        case .openAIChatCompletions: return "OpenAI Chat"
+        case .openAIResponses: return "OpenAI Responses"
+        case .anthropicMessages: return "Anthropic Messages"
         }
     }
 }
@@ -51,21 +51,21 @@ enum WebSearchInjectionMode: String, Codable, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .enableSearch:
-            return "enable_search (百炼 / Qwen / 常见中转)"
+            return "enable_search"
         case .webSearchFlag:
-            return "web_search (通用布尔开关)"
+            return "web_search"
         case .webSearchOptions:
-            return "web_search_options (OpenAI / AIStudio2API)"
+            return "web_search_options"
         case .openRouterPlugin:
-            return "plugins: [web] (OpenRouter 插件)"
+            return "plugins: [web]"
         case .onlineModelSuffix:
-            return "模型后缀 :online (OpenRouter / 反代)"
+            return ":online 模型后缀"
         case .googleSearchTool:
-            return "web_search 工具 (AIStudio2API / Gemini)"
+            return "web_search 工具"
         case .responsesWebSearch:
-            return "Responses 实时搜索 (AIStudio2API / OpenAI)"
+            return "Responses 实时搜索"
         case .customJSON:
-            return "自定义 JSON 参数注入"
+            return "自定义 JSON"
         }
     }
 
