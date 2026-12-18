@@ -154,8 +154,6 @@ struct ChatDetailView: View {
     @State private var layoutInspectorReport: String = ""
     @State private var showingContextSheet: Bool = false
     @State private var showingPromptConfigSheet: Bool = false
-    @State private var showingMCPResourceSheet: Bool = false
-    @State private var showingMCPPromptSheet: Bool = false
     @State private var shareExportFile: ShareableExportFile? = nil
     @State private var isCompactionSummaryExpanded: Bool = false
     @State private var isComposerTaskPlanExpanded: Bool = false
