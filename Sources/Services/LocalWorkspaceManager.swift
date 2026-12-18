@@ -1059,8 +1059,8 @@ final class LocalWorkspaceManager: ObservableObject {
         你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用为当前对话独立分配了持久化本地文件工作区（默认与其他对话隔离，仅包含本对话文件及用户手动引入的文件；用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
         """
 
-        // 自动将当前对话中非溢出、可读且在预算范围内的本地文件全文注入上下文，免去无意义的反复读文件工具调用
-        let autoInjectBudgetChars = min(150_000, max(16_000, inputBudgetTokens / 3))
+        // 自动将当前对话中非溢出、可读且不超出上下文总预算的本地文件全文注入上下文
+        let autoInjectBudgetChars = max(16_000, inputBudgetTokens * 2)
         var injectedCharTotal = 0
         var injectedPaths: Set<String> = []
         var injectedBlocks: [String] = []
