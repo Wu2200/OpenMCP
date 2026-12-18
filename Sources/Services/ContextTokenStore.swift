@@ -86,6 +86,7 @@ final class ContextTokenStore: ObservableObject {
         let modelKey: String
         let systemPromptHash: Int
         let serversFingerprint: String
+        let workspaceVersion: Int
         let promptTokens: Int
         let postStepDeltaTokens: Int
         let systemAndToolsTokens: Int
