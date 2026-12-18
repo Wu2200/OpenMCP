@@ -902,31 +902,22 @@ final class LocalWorkspaceManager: ObservableObject {
         return header + "\n" + outputChunks.joined(separator: "\n\n")
     }
 
-    func editFile(
-        relativePath: String,
-        oldText: String?,
-        newText: String,
-        startLine: Int?,
-        endLine: Int?,
-        replaceAll: Bool,
-        conversationId: String? = nil
+    struct EditOperation {
+        let oldText: String?
+        let newText: String
+        let startLine: Int?
+        let endLine: Int?
+        let replaceAll: Bool
+    }
+
+    private static func applyEditOperation(
+        _ op: EditOperation,
+        to updated: inout String,
+        normalizedPath: String
     ) throws -> String {
-        let normalizedId = Self.normalizedConversationId(conversationId)
-        let normalized = try normalizeRelativePath(relativePath)
-        guard let original = readRawText(relativePath: normalized, conversationId: normalizedId) else {
-            throw NSError(
-                domain: "LocalWorkspace",
-                code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "当前对话工作区中不存在可编辑文本文件: \(normalized)"]
-            )
-        }
+        let normalizedNew = op.newText.replacingOccurrences(of: "\r\n", with: "\n")
 
-        let normalizedSource = original.replacingOccurrences(of: "\r\n", with: "\n")
-        let normalizedNew = newText.replacingOccurrences(of: "\r\n", with: "\n")
-        var updated = normalizedSource
-        var editSummary = ""
-
-        if let oldRaw = oldText, !oldRaw.isEmpty {
+        if let oldRaw = op.oldText, !oldRaw.isEmpty {
             let normalizedOld = oldRaw.replacingOccurrences(of: "\r\n", with: "\n")
             var matchCount = 0
             var searchStart = updated.startIndex
@@ -939,37 +930,39 @@ final class LocalWorkspaceManager: ObservableObject {
                 throw NSError(
                     domain: "LocalWorkspace",
                     code: 9,
-                    userInfo: [NSLocalizedDescriptionKey: "在 \(normalized) 中未找到要替换的精确文本片段。请先使用 workspace_read_file 确认最新内容。"]
+                    userInfo: [NSLocalizedDescriptionKey: "在 \(normalizedPath) 中未找到要替换的精确文本片段。请确认最新内容后再匹配。"]
                 )
             }
-            if matchCount > 1 && !replaceAll {
+            if matchCount > 1 && !op.replaceAll {
                 throw NSError(
                     domain: "LocalWorkspace",
                     code: 10,
-                    userInfo: [NSLocalizedDescriptionKey: "在 \(normalized) 中找到 \(matchCount) 处匹配；请补充更多上下文使其唯一，或设置 replace_all=true。"]
+                    userInfo: [NSLocalizedDescriptionKey: "在 \(normalizedPath) 中找到 \(matchCount) 处匹配；请补充更多上下文使其唯一，或设置 replace_all=true。"]
                 )
             }
 
-            if replaceAll {
+            if op.replaceAll {
                 updated = updated.replacingOccurrences(of: normalizedOld, with: normalizedNew)
-                editSummary = "替换全部 \(matchCount) 处匹配"
+                return "替换全部 \(matchCount) 处匹配"
             } else if let range = updated.range(of: normalizedOld) {
                 let prefixLines = updated[..<range.lowerBound].filter { $0 == "\n" }.count + 1
                 updated.replaceSubrange(range, with: normalizedNew)
                 let oldLineCount = Self.countLines(in: normalizedOld)
                 let newLineCount = normalizedNew.isEmpty ? 0 : Self.countLines(in: normalizedNew)
-                editSummary = "第 \(prefixLines) 行附近（原 \(oldLineCount) 行 -> 新 \(newLineCount) 行）"
+                return "第 \(prefixLines) 行附近（原 \(oldLineCount) 行 -> 新 \(newLineCount) 行）"
             }
-        } else if let sLine = startLine {
-            var lines = normalizedSource.components(separatedBy: "\n")
+            return ""
+        } else if let sLine = op.startLine {
+            var lines = updated.components(separatedBy: "\n")
             let total = lines.count
             let clampedStart = max(1, min(sLine, total + 1))
-            let effectiveEnd = endLine ?? clampedStart
+            let effectiveEnd = op.endLine ?? clampedStart
+            let summary: String
 
             if effectiveEnd == clampedStart - 1 {
                 let insertLines = normalizedNew.isEmpty ? [] : normalizedNew.components(separatedBy: "\n")
                 lines.insert(contentsOf: insertLines, at: clampedStart - 1)
-                editSummary = "在第 \(clampedStart) 行前插入 \(insertLines.count) 行"
+                summary = "在第 \(clampedStart) 行前插入 \(insertLines.count) 行"
             } else {
                 guard clampedStart <= total, effectiveEnd >= clampedStart, effectiveEnd <= total else {
                     throw NSError(
@@ -980,9 +973,10 @@ final class LocalWorkspaceManager: ObservableObject {
                 }
                 let replacementLines = normalizedNew.isEmpty ? [] : normalizedNew.components(separatedBy: "\n")
                 lines.replaceSubrange((clampedStart - 1)..<effectiveEnd, with: replacementLines)
-                editSummary = "替换第 \(clampedStart)-\(effectiveEnd) 行（新 \(replacementLines.count) 行）"
+                summary = "替换第 \(clampedStart)-\(effectiveEnd) 行（新 \(replacementLines.count) 行）"
             }
             updated = lines.joined(separator: "\n")
+            return summary
         } else {
             throw NSError(
                 domain: "LocalWorkspace",
@@ -990,12 +984,73 @@ final class LocalWorkspaceManager: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "请提供 old_text 或 start_line/end_line 指定要修改的位置。"]
             )
         }
-
-        let saved = try saveFile(relativePath: normalized, content: updated, conversationId: normalizedId)
-        return "已原地修改 \(saved.relativePath)：\(editSummary)。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
     }
 
-    func catalogNotice(for conversationId: String? = nil) -> String? {
+    func editFile(
+        relativePath: String,
+        oldText: String?,
+        newText: String,
+        startLine: Int?,
+        endLine: Int?,
+        replaceAll: Bool,
+        edits: [EditOperation]? = nil,
+        conversationId: String? = nil
+    ) throws -> String {
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        let normalized = try normalizeRelativePath(relativePath)
+        guard let original = readRawText(relativePath: normalized, conversationId: normalizedId) else {
+            throw NSError(
+                domain: "LocalWorkspace",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "当前对话工作区中不存在可编辑文本文件: \(normalized)"]
+            )
+        }
+
+        let operations: [EditOperation]
+        if let edits, !edits.isEmpty {
+            operations = edits
+        } else {
+            operations = [
+                EditOperation(
+                    oldText: oldText,
+                    newText: newText,
+                    startLine: startLine,
+                    endLine: endLine,
+                    replaceAll: replaceAll
+                )
+            ]
+        }
+
+        var updated = original.replacingOccurrences(of: "\r\n", with: "\n")
+        var summaries: [String] = []
+        summaries.reserveCapacity(operations.count)
+
+        for (idx, op) in operations.enumerated() {
+            do {
+                let summary = try Self.applyEditOperation(op, to: &updated, normalizedPath: normalized)
+                if !summary.isEmpty {
+                    summaries.append(summary)
+                }
+            } catch {
+                if operations.count > 1 {
+                    throw NSError(
+                        domain: "LocalWorkspace",
+                        code: (error as NSError).code,
+                        userInfo: [NSLocalizedDescriptionKey: "批量修改第 \(idx + 1)/\(operations.count) 处失败（整文件未改动）：\(error.localizedDescription)"]
+                    )
+                }
+                throw error
+            }
+        }
+
+        let saved = try saveFile(relativePath: normalized, content: updated, conversationId: normalizedId)
+        if operations.count > 1 {
+            return "已批量原地修改 \(saved.relativePath)（共 \(operations.count) 处：\(summaries.joined(separator: "；"))）。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
+        }
+        return "已原地修改 \(saved.relativePath)：\(summaries.first ?? "")。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
+    }
+
+    func catalogNotice(for conversationId: String? = nil, inputBudgetTokens: Int = 128_000) -> String? {
         let normalizedId = Self.normalizedConversationId(conversationId)
         Self.ensureCachePopulated(for: normalizedId)
         let scopedFiles = files(for: normalizedId)
@@ -1005,12 +1060,57 @@ final class LocalWorkspaceManager: ObservableObject {
         你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用为当前对话独立分配了持久化本地文件工作区（默认与其他对话隔离，仅包含本对话文件及用户手动引入的文件；用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
         """
 
+        // 自动将当前对话中非溢出、可读且在预算范围内的本地文件全文注入上下文，免去无意义的反复读文件工具调用
+        let autoInjectBudgetChars = min(150_000, max(16_000, inputBudgetTokens / 3))
+        var injectedCharTotal = 0
+        var injectedPaths: Set<String> = []
+        var injectedBlocks: [String] = []
+
+        let candidateFiles = scopedFiles
+            .filter { !$0.relativePath.hasPrefix("tool_outputs/") }
+            .sorted { $0.updatedAt > $1.updatedAt }
+
+        for file in candidateFiles {
+            guard file.fileSize <= autoInjectBudgetChars * 3,
+                  let rawText = readRawText(relativePath: file.relativePath, conversationId: normalizedId) else {
+                continue
+            }
+            let normalizedText = rawText.replacingOccurrences(of: "\r\n", with: "\n")
+            let lines = normalizedText.components(separatedBy: "\n")
+            var numberedLines: [String] = []
+            numberedLines.reserveCapacity(lines.count)
+            for (idx, line) in lines.enumerated() {
+                numberedLines.append("L\(idx + 1): \(line)")
+            }
+            let body = numberedLines.joined(separator: "\n")
+            let block = """
+            === 文件: \(file.relativePath) (共 \(file.lineCount) 行, \(file.formattedByteSize)) ===
+            \(body)
+            === 文件结束: \(file.relativePath) ===
+            """
+            guard block.count <= autoInjectBudgetChars,
+                  injectedCharTotal + block.count <= autoInjectBudgetChars else {
+                continue
+            }
+            injectedPaths.insert(file.relativePath)
+            injectedBlocks.append(block)
+            injectedCharTotal += block.count
+        }
+
         let filesSection: String
         if scopedFiles.isEmpty {
             filesSection = "当前对话工作区状态：暂无文件。"
         } else {
             let listed = scopedFiles.prefix(40).map { file in
-                "- \(file.relativePath) (\(file.lineCount) 行, \(file.formattedByteSize))"
+                let tag: String
+                if injectedPaths.contains(file.relativePath) {
+                    tag = " [全文已直接注入下文]"
+                } else if file.relativePath.hasPrefix("tool_outputs/") {
+                    tag = " [溢出结果，按需搜索/分段读取]"
+                } else {
+                    tag = " [未全文注入，按需搜索/局部读取]"
+                }
+                return "- \(file.relativePath) (\(file.lineCount) 行, \(file.formattedByteSize))\(tag)"
             }
             let extra = scopedFiles.count > 40 ? "\n- ... 另有 \(scopedFiles.count - 40) 个文件可通过 workspace_list_files 查看" : ""
             filesSection = "当前对话工作区文件（\(scopedFiles.count) 个）：\n\(listed.joined(separator: "\n"))\(extra)"
@@ -1019,11 +1119,16 @@ final class LocalWorkspaceManager: ObservableObject {
         let rules = """
         自主文件协作规范：
         1. 当你需要为用户编写脚本、配置文件、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并注入到当前对话工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
-        2. 当用户上传、引用或要求修改已有本地文件时，严禁从头到尾逐段翻页通读整个大文件！请先调用 workspace_search_files 搜索关键符号或文本所在行号及上下文，仅在必要时用 workspace_read_file 读取目标行号附近局部片段，再调用 workspace_edit_file 原地局部修改，完成后只输出简短修改摘要（改动位置、行数、原因）；
-        3. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
+        2. 对于下方「当前对话工作区文件全文」中已完整注入的文件，你已直接拥有最新完整内容与行号——严禁再调用 workspace_read_file 重复读取！请直接分析或调用 workspace_edit_file 原地局部修改；若同一文件需修改多处位置，务必优先在单次 workspace_edit_file 调用中通过 edits 数组批量提交全部改动，不要拆成几十次零碎调用；
+        3. 仅当目标文件未全文注入（如超大文件或 tool_outputs/ 溢出文件）时，先用 workspace_search_files 定位关键行号后再按需局部读取；
+        4. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
         """
 
-        return [header, filesSection, rules].joined(separator: "\n")
+        var sections = [header, filesSection, rules]
+        if !injectedBlocks.isEmpty {
+            sections.append("[当前对话工作区文件全文（实时最新内容）]\n" + injectedBlocks.joined(separator: "\n\n"))
+        }
+        return sections.joined(separator: "\n")
     }
 
     func urlForFile(relativePath: String, conversationId: String? = nil) -> URL? {
