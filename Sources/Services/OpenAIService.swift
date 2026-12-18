@@ -897,6 +897,8 @@ class OpenAIService {
                             }
                         }
                     }
+                    receivedDoneMarker = true
+                    return true
                 case "content_block_start":
                     if let block = json["content_block"] as? [String: Any],
                        (block["type"] as? String) == "tool_use" {
@@ -952,7 +954,7 @@ class OpenAIService {
                 accumulatedReasoning += rPiece
                 let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = now - lastReasoningYieldTime
-                if wasEmpty || elapsed >= 0.03 {
+                if wasEmpty || elapsed >= 0.03 || lastFinishReason != nil {
                     lastReasoningYieldTime = now
                     lastFlushedReasoningLength = accumulatedReasoning.count
                     await onReasoningUpdate?(accumulatedReasoning)
@@ -964,7 +966,7 @@ class OpenAIService {
                 accumulatedContent += piece
                 let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = now - lastYieldTime
-                if wasEmpty || elapsed >= 0.03 {
+                if wasEmpty || elapsed >= 0.03 || lastFinishReason != nil {
                     lastYieldTime = now
                     lastFlushedLength = accumulatedContent.count
                     await onPartialUpdate?(accumulatedContent)
