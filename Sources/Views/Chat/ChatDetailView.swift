@@ -160,6 +160,8 @@ struct ChatDetailView: View {
     @State private var isCompactionSummaryExpanded: Bool = false
     @State private var isComposerTaskPlanExpanded: Bool = false
     @State private var dismissedTaskPlanTurnId: String? = nil
+    @State private var liveCompletedTaskPlanTurnId: String? = nil
+    @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
     @State private var draftTokenTask: Task<Void, Never>? = nil
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
@@ -208,6 +210,9 @@ struct ChatDetailView: View {
         guard let lastTurn = displayTurns.last,
               lastTurn.role == .assistant,
               !lastTurn.taskPlanSteps.isEmpty else {
+            return nil
+        }
+        guard coordinator.isGenerating || liveCompletedTaskPlanTurnId == lastTurn.id else {
             return nil
         }
         return (lastTurn.id, lastTurn.taskPlanSteps)
@@ -322,8 +327,18 @@ struct ChatDetailView: View {
                             isExpanded: isComposerTaskPlanExpanded,
                             onToggleExpanded: {
                                 isComposerTaskPlanExpanded.toggle()
+                                if isComposerTaskPlanExpanded {
+                                    taskPlanAutoDismissTask?.cancel()
+                                    taskPlanAutoDismissTask = nil
+                                } else if !coordinator.isGenerating {
+                                    scheduleTaskPlanAutoDismiss(turnId: activePlan.turnId, delayNanoseconds: 400_000_000)
+                                }
                             },
                             onDismiss: coordinator.isGenerating ? nil : {
+                                taskPlanAutoDismissTask?.cancel()
+                                taskPlanAutoDismissTask = nil
+                                liveCompletedTaskPlanTurnId = nil
+                                isComposerTaskPlanExpanded = false
                                 dismissedTaskPlanTurnId = activePlan.turnId
                             }
                         )
@@ -469,6 +484,9 @@ struct ChatDetailView: View {
             }
             .onDisappear {
                 draftTokenTask?.cancel()
+                taskPlanAutoDismissTask?.cancel()
+                taskPlanAutoDismissTask = nil
+                liveCompletedTaskPlanTurnId = nil
                 coordinator.streamingState.setUserScrolling(false)
             }
             .onChange(of: turnProjection.turns) { _ in
@@ -508,6 +526,21 @@ struct ChatDetailView: View {
             }
             .onChange(of: activeComposerTaskPlan?.turnId) { _ in
                 isComposerTaskPlanExpanded = false
+            }
+            .onChange(of: coordinator.isGenerating) { isGenerating in
+                if isGenerating {
+                    taskPlanAutoDismissTask?.cancel()
+                    taskPlanAutoDismissTask = nil
+                    liveCompletedTaskPlanTurnId = nil
+                } else if let lastTurn = displayTurns.last,
+                          lastTurn.role == .assistant,
+                          !lastTurn.taskPlanSteps.isEmpty,
+                          dismissedTaskPlanTurnId != lastTurn.id {
+                    liveCompletedTaskPlanTurnId = lastTurn.id
+                    if !isComposerTaskPlanExpanded {
+                        scheduleTaskPlanAutoDismiss(turnId: lastTurn.id, delayNanoseconds: 1_500_000_000)
+                    }
+                }
             }
     }
 
@@ -1270,6 +1303,23 @@ struct ChatDetailView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func scheduleTaskPlanAutoDismiss(turnId: String, delayNanoseconds: UInt64) {
+        taskPlanAutoDismissTask?.cancel()
+        taskPlanAutoDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled,
+                  !coordinator.isGenerating,
+                  !isComposerTaskPlanExpanded else {
+                return
+            }
+            if liveCompletedTaskPlanTurnId == turnId {
+                liveCompletedTaskPlanTurnId = nil
+            }
+            dismissedTaskPlanTurnId = turnId
+            taskPlanAutoDismissTask = nil
+        }
     }
 
     private func handleBackgroundTap() {
