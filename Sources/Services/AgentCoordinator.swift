@@ -982,6 +982,8 @@ class AgentCoordinator: ObservableObject {
         var lastStepBatchSignature: String? = nil
         var consecutiveRepeatCount = 0
         var shouldForceFinalizeNextStep = false
+        var workspaceReadsSinceEditByPath: [String: Int] = [:]
+        var workspaceTotalReadsByPath: [String: Int] = [:]
         let spilloverThreshold = Self.spilloverThresholdCharacters(forInputBudgetTokens: inputBudget)
 
         while true {
