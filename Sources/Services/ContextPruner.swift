@@ -71,6 +71,9 @@ enum ContextPruner {
         var prepared = messages
         var didPrune = false
 
+        // 常态折叠过时或较早的本地工作区读/搜结果，避免单文件分段读取或跨轮次占用大量上下文
+        foldStaleLocalWorkspaceResults(&prepared)
+
         func totalTokens(_ items: [ChatMessage]) -> Int {
             baseInstructionTokens
                 + estimatedMessageTokens(items)
