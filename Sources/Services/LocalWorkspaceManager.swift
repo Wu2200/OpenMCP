@@ -766,8 +766,7 @@ final class LocalWorkspaceManager: ObservableObject {
         let lines = text.components(separatedBy: "\n")
         let total = lines.count
         let reqStart = max(1, startLine ?? 1)
-        let defaultSpan = 500
-        let reqEnd = min(total, max(reqStart, endLine ?? (reqStart + defaultSpan - 1)))
+        let reqEnd = min(total, max(reqStart, endLine ?? total))
 
         guard reqStart <= total else {
             return "文件 \(normalized) 共 \(total) 行，请求的起始行 \(reqStart) 超出范围。"
@@ -775,7 +774,7 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var outputLines: [String] = []
         var totalChars = 0
-        let maxChars = 36_000
+        let maxChars = 250_000
         var actualEnd = reqStart - 1
 
         for lineNo in reqStart...reqEnd {
@@ -790,7 +789,7 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var header = "文件: \(normalized) (第 \(reqStart)-\(actualEnd) 行 / 共 \(total) 行)"
         if actualEnd < total {
-            header += " — 后续还有 \(total - actualEnd) 行。请勿从头逐段翻页通读全文件；若需定位特定内容或行号，请优先调用 \(LocalWorkspaceTools.searchFilesName)(path=\"\(normalized)\", query=...)。"
+            header += " — 后续还有 \(total - actualEnd) 行，可继续传入 start_line=\(actualEnd + 1) 读取剩余内容。"
         }
         return header + "\n" + outputLines.joined(separator: "\n")
     }
