@@ -947,7 +947,7 @@ class AgentCoordinator: ObservableObject {
             )
             let initialNotice = Self.combineExtraSystemNotices(
                 staticSystemNotice,
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
             )
             let preflight = ContextPruner.prepare(
                 settings: effectiveSettings,
