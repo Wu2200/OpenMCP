@@ -202,7 +202,7 @@ final class ContextTokenStore: ObservableObject {
         let hasDraft = !trimmedDraft.isEmpty || !draftAttachments.isEmpty
         let msgFP = messagesFingerprint(workingMessages)
 
-        let workspaceVersion = LocalWorkspaceManager.shared.metadataVersion(for: conversation.id)
+        let workspaceVersion = LocalWorkspaceManager.workspaceVersion(for: conversation.id)
         if overrideTools == nil,
            let anchor = exactAnchors[conversation.id],
            anchor.messageFingerprint == msgFP,
@@ -430,7 +430,7 @@ final class ContextTokenStore: ObservableObject {
                 modelKey: mKey,
                 systemPromptHash: settings.systemPrompt.hashValue,
                 serversFingerprint: serversFingerprint(servers),
-                workspaceVersion: LocalWorkspaceManager.shared.metadataVersion(for: conversationId),
+                workspaceVersion: LocalWorkspaceManager.workspaceVersion(for: conversationId),
                 promptTokens: promptTokens,
                 postStepDeltaTokens: postStepDelta,
                 systemAndToolsTokens: systemTokens,
@@ -478,7 +478,7 @@ final class ContextTokenStore: ObservableObject {
             modelKey: existing.modelKey,
             systemPromptHash: existing.systemPromptHash,
             serversFingerprint: existing.serversFingerprint,
-            workspaceVersion: LocalWorkspaceManager.shared.metadataVersion(for: conversation.id),
+            workspaceVersion: LocalWorkspaceManager.workspaceVersion(for: conversation.id),
             promptTokens: existing.promptTokens,
             postStepDeltaTokens: existing.postStepDeltaTokens,
             systemAndToolsTokens: existing.systemAndToolsTokens,
