@@ -1000,20 +1000,6 @@ struct ChatDetailView: View {
 
                     Button(action: {
                         dismissKeyboard()
-                        showingMCPResourceSheet = true
-                    }) {
-                        Label("引用 MCP 资源", systemImage: "tray.full")
-                    }
-
-                    Button(action: {
-                        dismissKeyboard()
-                        showingMCPPromptSheet = true
-                    }) {
-                        Label("使用 MCP 提示词模板", systemImage: "text.badge.star")
-                    }
-
-                    Button(action: {
-                        dismissKeyboard()
                         showingCameraPicker = true
                     }) {
                         Label("拍照上传", systemImage: "camera")
