@@ -40,7 +40,7 @@ enum TaskPlanTools {
         "type": "function",
         "function": [
             "name": updateStepsName,
-            "description": "仅在调研或分析清楚、已经明确需要 3 个及以上清晰步骤的复杂任务计划后，才调用此工具向用户展示并持续更新进度（每次传入全量有序步骤列表，当前正在执行的一步设为 in_progress；推进时将完成项设为 completed、下一项设为 in_progress；全部完成后全部设为 completed）。1～2 步简单操作、纯问答，以及尚在摸索了解情况、还无法准确列出具体步骤的探索阶段不要调用，也不要为凑数而提前编造步骤。",
+            "description": "当任务需要 3 个及以上步骤（例如多工具项目/仓库分析、多轮检索、多步骤修改与验证）时，在开始执行（可与首个工具调用并行）时调用此工具列出 3～6 个清晰步骤，并随进度持续更新（每次传入全量有序列表：当前步骤设为 in_progress，已完成设为 completed，全部完成后全部设为 completed）。纯问答或 1～2 步简单操作无需调用。",
             "parameters": [
                 "type": "object",
                 "properties": [
@@ -71,7 +71,7 @@ enum TaskPlanTools {
 
     static let systemNotice: String = """
     [任务进度清单规范]
-    仅当任务需要 3 步及以上、且你已经明确后续具体执行步骤时，才调用 task_update_steps 列出有序清单并随进度更新（进行中设为 in_progress，已完成设为 completed）；尚在了解上下文的探索阶段、纯问答或 1～2 步简单请求无需调用，也不要提前硬编空泛步骤。
+    面对需要 3 步及以上的任务（如分析项目/仓库、多工具联动调研、分阶段排查或修改）时，请在开始执行时（与首批工具调用同步）主动调用 task_update_steps 列出 3～6 步简洁有序清单，将当前步骤设为 in_progress，每推进完一步及时更新状态，并在最终回复前将全部步骤标记为 completed；纯问答或 1～2 步简单操作无需调用。
     """
 
     static func isTaskPlanTool(_ name: String) -> Bool {
