@@ -1436,6 +1436,15 @@ enum LocalWorkspaceTools {
                 let startLine = intValue(args["start_line"])
                 let endLine = intValue(args["end_line"])
                 let replaceAll = (args["replace_all"] as? Bool) ?? false
+                let batchEdits: [LocalWorkspaceManager.EditOperation]? = (args["edits"] as? [[String: Any]])?.map { item in
+                    LocalWorkspaceManager.EditOperation(
+                        oldText: item["old_text"] as? String,
+                        newText: (item["new_text"] as? String) ?? "",
+                        startLine: intValue(item["start_line"]),
+                        endLine: intValue(item["end_line"]),
+                        replaceAll: (item["replace_all"] as? Bool) ?? false
+                    )
+                }
                 let result = try manager.editFile(
                     relativePath: path,
                     oldText: oldText,
@@ -1443,6 +1452,7 @@ enum LocalWorkspaceTools {
                     startLine: startLine,
                     endLine: endLine,
                     replaceAll: replaceAll,
+                    edits: batchEdits,
                     conversationId: scopeId
                 )
                 return (result, nil)
