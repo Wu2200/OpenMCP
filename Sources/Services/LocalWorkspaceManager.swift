@@ -766,7 +766,7 @@ final class LocalWorkspaceManager: ObservableObject {
         let lines = text.components(separatedBy: "\n")
         let total = lines.count
         let reqStart = max(1, startLine ?? 1)
-        let defaultSpan = 300
+        let defaultSpan = 500
         let reqEnd = min(total, max(reqStart, endLine ?? (reqStart + defaultSpan - 1)))
 
         guard reqStart <= total else {
@@ -775,7 +775,7 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var outputLines: [String] = []
         var totalChars = 0
-        let maxChars = 24_000
+        let maxChars = 36_000
         var actualEnd = reqStart - 1
 
         for lineNo in reqStart...reqEnd {
@@ -790,7 +790,7 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var header = "文件: \(normalized) (第 \(reqStart)-\(actualEnd) 行 / 共 \(total) 行)"
         if actualEnd < total {
-            header += " — 后续还有 \(total - actualEnd) 行，可继续传入 start_line=\(actualEnd + 1) 分段读取"
+            header += " — 后续还有 \(total - actualEnd) 行。请勿从头逐段翻页通读全文件；若需定位特定内容或行号，请优先调用 \(LocalWorkspaceTools.searchFilesName)(path=\"\(normalized)\", query=...)。"
         }
         return header + "\n" + outputLines.joined(separator: "\n")
     }
@@ -798,6 +798,7 @@ final class LocalWorkspaceManager: ObservableObject {
     func searchFiles(
         query: String,
         relativePath: String?,
+        contextLines: Int = 2,
         conversationId: String? = nil
     ) throws -> String {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -814,6 +815,7 @@ final class LocalWorkspaceManager: ObservableObject {
         let scopedFiles = files(for: normalizedId)
 
         let targets: [WorkspaceFileItem]
+        let isSingleFileScope: Bool
         if let relativePath, !relativePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let normalized = try normalizeRelativePath(relativePath)
             guard let item = scopedFiles.first(where: { $0.relativePath == normalized }) else {
@@ -824,29 +826,80 @@ final class LocalWorkspaceManager: ObservableObject {
                 )
             }
             targets = [item]
+            isSingleFileScope = true
         } else {
             targets = scopedFiles
+            isSingleFileScope = false
         }
 
-        var matches: [String] = []
+        let clampedContext = max(0, min(8, contextLines))
+        let maxLinePreviewChars = isSingleFileScope ? 500 : 280
+        let maxTotalChars = 16_000
+        let maxMatchBlocks = 40
+
+        var matchBlockCount = 0
+        var totalMatchLines = 0
+        var outputChunks: [String] = []
+        var accumulatedChars = 0
+        var truncatedByBudget = false
+
         for file in targets {
             guard let text = readRawText(relativePath: file.relativePath, conversationId: normalizedId) else { continue }
             let lines = text.components(separatedBy: "\n")
-            for (idx, line) in lines.enumerated() {
-                if line.localizedCaseInsensitiveContains(trimmedQuery) {
-                    let preview = line.count > 200 ? String(line.prefix(200)) + "…" : line
-                    matches.append("\(file.relativePath):L\(idx + 1): \(preview)")
-                    if matches.count >= 60 {
-                        return "匹配到前 60 条结果：\n" + matches.joined(separator: "\n")
-                    }
+            var hitIndices: [Int] = []
+            for (idx, line) in lines.enumerated() where line.localizedCaseInsensitiveContains(trimmedQuery) {
+                hitIndices.append(idx)
+            }
+            guard !hitIndices.isEmpty else { continue }
+            totalMatchLines += hitIndices.count
+
+            // 合并相邻或重叠的上下文窗口，避免重复输出同一片段
+            var windows: [ClosedRange<Int>] = []
+            for idx in hitIndices {
+                let low = max(0, idx - clampedContext)
+                let high = min(lines.count - 1, idx + clampedContext)
+                if let last = windows.last, low <= last.upperBound + 1 {
+                    windows[windows.count - 1] = last.lowerBound...max(last.upperBound, high)
+                } else {
+                    windows.append(low...high)
                 }
+            }
+
+            for window in windows {
+                if matchBlockCount >= maxMatchBlocks || accumulatedChars >= maxTotalChars {
+                    truncatedByBudget = true
+                    break
+                }
+                var windowLines: [String] = ["[\(file.relativePath) L\(window.lowerBound + 1)-\(window.upperBound + 1)]"]
+                for idx in window {
+                    let rawLine = lines[idx]
+                    let preview = rawLine.count > maxLinePreviewChars
+                        ? String(rawLine.prefix(maxLinePreviewChars)) + "…"
+                        : rawLine
+                    windowLines.append("L\(idx + 1): \(preview)")
+                }
+                let block = windowLines.joined(separator: "\n")
+                if accumulatedChars + block.count > maxTotalChars && !outputChunks.isEmpty {
+                    truncatedByBudget = true
+                    break
+                }
+                outputChunks.append(block)
+                accumulatedChars += block.count + 2
+                matchBlockCount += 1
+            }
+
+            if truncatedByBudget {
+                break
             }
         }
 
-        if matches.isEmpty {
+        if outputChunks.isEmpty {
             return "未在当前对话工作区文件中找到「\(trimmedQuery)」。"
         }
-        return "共找到 \(matches.count) 条匹配：\n" + matches.joined(separator: "\n")
+        let header = truncatedByBudget
+            ? "共找到 \(totalMatchLines) 行匹配（已展示前 \(matchBlockCount) 处片段，建议缩小搜索关键词）："
+            : "共找到 \(totalMatchLines) 行匹配（\(matchBlockCount) 处片段）："
+        return header + "\n" + outputChunks.joined(separator: "\n\n")
     }
 
     func editFile(
