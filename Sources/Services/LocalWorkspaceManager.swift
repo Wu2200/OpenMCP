@@ -1265,7 +1265,7 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": editFileName,
-                "description": "原地局部修改本地工作区中的现有文件，优先使用 old_text + new_text 精确替换，或使用 start_line + end_line + new_text 按行范围修改。",
+                "description": "原地局部修改本地工作区中的现有文件。单处修改可传 old_text + new_text（或 start_line + end_line + new_text）；若需修改同一文件的多处位置，请传入 edits 数组在单次调用中批量完成，避免拆成多次调用。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -1273,13 +1273,43 @@ enum LocalWorkspaceTools {
                             "type": "string",
                             "description": "要修改的本地工作区文件相对路径"
                         ],
+                        "edits": [
+                            "type": "array",
+                            "description": "可选，批量修改列表；单次调用可按顺序执行多处局部替换（优先使用 old_text + new_text；若使用 start_line/end_line 建议按行号从大到小排列）",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "old_text": [
+                                        "type": "string",
+                                        "description": "原文件中需要替换的精确文本片段"
+                                    ],
+                                    "new_text": [
+                                        "type": "string",
+                                        "description": "替换后的新文本（传空字符串可删除目标内容）"
+                                    ],
+                                    "start_line": [
+                                        "type": "integer",
+                                        "description": "可选，按行范围修改时的起始行号（1 起始）"
+                                    ],
+                                    "end_line": [
+                                        "type": "integer",
+                                        "description": "可选，按行范围修改时的结束行号（设为 start_line - 1 可在 start_line 前插入）"
+                                    ],
+                                    "replace_all": [
+                                        "type": "boolean",
+                                        "description": "可选，为 true 时替换全部匹配的 old_text"
+                                    ]
+                                ],
+                                "required": ["new_text"]
+                            ]
+                        ],
                         "old_text": [
                             "type": "string",
-                            "description": "原文件中需要替换的精确文本片段（建议包含前后几行保证唯一）"
+                            "description": "单处修改时：原文件中需要替换的精确文本片段（建议包含前后几行保证唯一）"
                         ],
                         "new_text": [
                             "type": "string",
-                            "description": "替换后的新文本（传空字符串可删除目标内容）"
+                            "description": "单处修改时：替换后的新文本（传空字符串可删除目标内容）"
                         ],
                         "start_line": [
                             "type": "integer",
@@ -1294,7 +1324,7 @@ enum LocalWorkspaceTools {
                             "description": "可选，为 true 时替换全部匹配的 old_text"
                         ]
                     ],
-                    "required": ["path", "new_text"]
+                    "required": ["path"]
                 ]
             ]
         ],
