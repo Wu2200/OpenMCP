@@ -202,12 +202,14 @@ final class ContextTokenStore: ObservableObject {
         let hasDraft = !trimmedDraft.isEmpty || !draftAttachments.isEmpty
         let msgFP = messagesFingerprint(workingMessages)
 
+        let workspaceVersion = LocalWorkspaceManager.shared.metadataVersion(for: conversation.id)
         if overrideTools == nil,
            let anchor = exactAnchors[conversation.id],
            anchor.messageFingerprint == msgFP,
            anchor.modelKey == mKey,
            anchor.systemPromptHash == effectiveSettings.systemPrompt.hashValue,
            anchor.serversFingerprint == serversFP,
+           anchor.workspaceVersion == workspaceVersion,
            anchor.contextWindowTokens == contextLimit {
             let draftTokens: Int
             if hasDraft {
