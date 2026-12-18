@@ -1011,7 +1011,7 @@ class AgentCoordinator: ObservableObject {
                 return nil
             }()
             let dynamicTurnReminder = Self.combineExtraSystemNotices(
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId),
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget),
                 wrapUpNotice
             )
             let placeholderMsg = ChatMessage(
