@@ -673,19 +673,6 @@ struct ChatDetailView: View {
                     theme: theme
                 )
             }
-            .sheet(isPresented: $showingMCPResourceSheet) {
-                MCPResourcePickerSheet(theme: theme) { attachment in
-                    appendPendingAttachment(attachment)
-                }
-            }
-            .sheet(isPresented: $showingMCPPromptSheet) {
-                MCPPromptPickerSheet(theme: theme) { resolvedPrompt in
-                    let trimmedExisting = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    inputText = trimmedExisting.isEmpty
-                        ? resolvedPrompt
-                        : "\(inputText)\n\n\(resolvedPrompt)"
-                }
-            }
             .sheet(item: $shareExportFile) { file in
                 ActivityShareSheet(activityItems: [file.url])
             }
