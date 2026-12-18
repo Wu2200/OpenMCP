@@ -558,7 +558,10 @@ private final class StreamingTextRevealDriver: NSObject {
         let newLen = newStr.length
         if keyChanged {
             let oldLen = previousPlain.length
-            if oldLen == 0 && newLen > 0 {
+            if newLen > 1_200 {
+                spans.removeAll()
+                dirtyStart = Int.max
+            } else if oldLen == 0 && newLen > 0 {
                 if newLen <= 80 {
                     appendSpans(from: max(0, newLen - min(24, newLen)), to: newLen)
                 }
@@ -1650,7 +1653,6 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             streaming.$displayedText.dropFirst().map { _ in () },
             streaming.$displayedReasoning.dropFirst().map { _ in () }
         )
-        .receive(on: DispatchQueue.main)
         .sink { [weak self] in
             self?.scheduleStreamingAutoFollowPass()
         }
@@ -1686,10 +1688,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let gap = targetY - currentY
         guard gap > 0.5 else { return }
 
-        if gap > 520 {
-            setContentOffsetProgrammatically(targetY - 220)
+        if gap > 800 {
+            setContentOffsetProgrammatically(targetY - 140)
         } else {
-            let step = min(gap, max(1.5, gap * 0.24))
+            let step = min(gap, max(2.0, gap * 0.34))
             setContentOffsetProgrammatically(currentY + step)
         }
     }
