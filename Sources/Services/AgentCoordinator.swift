@@ -1596,7 +1596,7 @@ class AgentCoordinator: ObservableObject {
                         )
                         let nextExtraNotice = Self.combineExtraSystemNotices(
                             staticSystemNotice,
-                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
+                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
                         )
                         ContextTokenStore.shared.refreshBaseline(
                             conversation: conversation,
