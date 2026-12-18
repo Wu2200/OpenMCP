@@ -1270,7 +1270,13 @@ enum LocalWorkspaceTools {
             case searchFilesName:
                 let query = (args["query"] as? String) ?? ""
                 let path = args["path"] as? String
-                let result = try manager.searchFiles(query: query, relativePath: path, conversationId: scopeId)
+                let contextLines = intValue(args["context_lines"]) ?? 2
+                let result = try manager.searchFiles(
+                    query: query,
+                    relativePath: path,
+                    contextLines: contextLines,
+                    conversationId: scopeId
+                )
                 return (result, nil)
 
             case writeFileName:
