@@ -1019,7 +1019,7 @@ final class LocalWorkspaceManager: ObservableObject {
         let rules = """
         自主文件协作规范：
         1. 当你需要为用户编写脚本、配置文件、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并注入到当前对话工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
-        2. 当用户上传、引用或要求修改已有本地文件时，先通过 workspace_read_file 按需读取相关片段，再调用 workspace_edit_file 原地局部修改，完成后只输出简短修改摘要（改动位置、行数、原因）；
+        2. 当用户上传、引用或要求修改已有本地文件时，严禁从头到尾逐段翻页通读整个大文件！请先调用 workspace_search_files 搜索关键符号或文本所在行号及上下文，仅在必要时用 workspace_read_file 读取目标行号附近局部片段，再调用 workspace_edit_file 原地局部修改，完成后只输出简短修改摘要（改动位置、行数、原因）；
         3. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
         """
 
