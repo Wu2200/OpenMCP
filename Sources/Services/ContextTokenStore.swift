@@ -430,6 +430,7 @@ final class ContextTokenStore: ObservableObject {
                 modelKey: mKey,
                 systemPromptHash: settings.systemPrompt.hashValue,
                 serversFingerprint: serversFingerprint(servers),
+                workspaceVersion: LocalWorkspaceManager.shared.metadataVersion(for: conversationId),
                 promptTokens: promptTokens,
                 postStepDeltaTokens: postStepDelta,
                 systemAndToolsTokens: systemTokens,
