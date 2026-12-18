@@ -971,8 +971,6 @@ class AgentCoordinator: ObservableObject {
         var lastStepBatchSignature: String? = nil
         var consecutiveRepeatCount = 0
         var shouldForceFinalizeNextStep = false
-        var workspaceReadsSinceEditByPath: [String: Int] = [:]
-        var workspaceTotalReadsByPath: [String: Int] = [:]
         let spilloverThreshold = Self.spilloverThresholdCharacters(forInputBudgetTokens: inputBudget)
 
         while true {
@@ -999,9 +997,10 @@ class AgentCoordinator: ObservableObject {
                 }
                 return nil
             }()
-            let dynamicTurnReminder = Self.combineExtraSystemNotices(
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget),
-                wrapUpNotice
+            // 将工作区文件目录与全文放入稳定的系统级前置上下文，有利于命中服务端 Prefix/Prompt Cache，同时每次编辑后原地刷新为最新单份
+            let stepSystemNotice = Self.combineExtraSystemNotices(
+                staticSystemNotice,
+                LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
             )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
@@ -1021,8 +1020,8 @@ class AgentCoordinator: ObservableObject {
                     settings: effectiveSettings,
                     messages: contextMessages,
                     tools: requestTools,
-                    extraSystemNotice: staticSystemNotice,
-                    dynamicReminder: dynamicTurnReminder,
+                    extraSystemNotice: stepSystemNotice,
+                    dynamicReminder: wrapUpNotice,
                     conversationId: conversationId,
                     conversationTitle: conversation.title,
                     turnId: turnId,
