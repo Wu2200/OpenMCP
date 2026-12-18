@@ -99,7 +99,7 @@ struct AddMCPServerView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("接口地址 (Endpoint URL)")
+                                Text("接口地址")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(theme.secondaryText)
 
@@ -134,7 +134,7 @@ struct AddMCPServerView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("认证令牌 (Bearer Token，可选)")
+                                Text("认证令牌")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(theme.secondaryText)
 
@@ -186,7 +186,7 @@ struct AddMCPServerView: View {
 
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text("自定义请求头 (HTTP Headers，可选)")
+                                    Text("自定义请求头")
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundColor(theme.secondaryText)
                                     Spacer()
