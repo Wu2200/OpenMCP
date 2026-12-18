@@ -111,14 +111,12 @@ struct SettingsView: View {
 
     private var webSearchSectionSummaryText: String {
         guard storage.settings.isWebSearchEnabled else {
-            return isWebSearchSectionExpanded
-                ? "在设置中按接口或模型规则（如 gemini*）自动注入请求参数"
-                : "已关闭 · 点击展开配置规则"
+            return isWebSearchSectionExpanded ? "已关闭" : "已关闭 · 点击展开"
         }
         let rules = storage.settings.webSearchRules
         let actionText = isWebSearchSectionExpanded ? "点击收起" : "点击展开"
         if rules.isEmpty {
-            return "已开启 · 全部模型 (\(storage.settings.webSearchMode.shortLabel)) · \(actionText)"
+            return "已开启 · 全部模型 · \(storage.settings.webSearchMode.shortLabel) · \(actionText)"
         }
         let enabledRules = rules.filter(\.isEnabled)
         let activeModels = storage.settings.enabledModels
@@ -362,7 +360,7 @@ struct SettingsView: View {
 
     private var currentThemeSummaryName: String {
         if storage.settings.useCustomBackground {
-            return "自定义 (#\(storage.settings.customBackgroundHex))"
+            return "自定义"
         }
         return (SoftThemePreset(rawValue: storage.settings.themePreset) ?? .warmOat).displayName
     }
@@ -380,7 +378,7 @@ struct SettingsView: View {
                         Text("全局柔和背景色")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(theme.primaryText)
-                        Text(isThemeSectionExpanded ? "选择柔和护眼配色或自由调色，实时应用于全站所有页面" : "当前配色：\(currentThemeSummaryName) · 点击展开切换")
+                        Text("当前配色：\(currentThemeSummaryName)")
                             .font(.system(size: 12))
                             .foregroundColor(theme.secondaryText)
                     }
@@ -472,14 +470,9 @@ struct SettingsView: View {
                     .overlay(theme.border)
 
                 Toggle(isOn: $storage.settings.useCustomBackground) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("启用自定义全局柔和背景色")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(theme.primaryText)
-                        Text("自由选择任意柔和背景色与主题强调色")
-                            .font(.system(size: 11))
-                            .foregroundColor(theme.secondaryText)
-                    }
+                    Text("启用自定义全局柔和背景色")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(theme.primaryText)
                 }
                 .tint(theme.accent)
 
@@ -562,14 +555,9 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("AI 接口与模型管理")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(theme.primaryText)
-                    Text("支持保存多套接口配置、独立命名并勾选启用对话模型")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(theme.secondaryText)
-                }
+                Text("AI 接口与模型管理")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(theme.primaryText)
                 Spacer()
                 Button(action: {
                     dismissKeyboard()
@@ -690,7 +678,7 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("接口地址 (Base URL)")
+                Text("接口地址")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.secondaryText)
 
@@ -726,36 +714,53 @@ struct SettingsView: View {
                 .onTapGesture { focusedField = .baseURL }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("接口协议模式")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(theme.secondaryText)
-                    Spacer()
-                    Picker("接口协议模式", selection: activeProtocolModeBinding) {
-                        ForEach(APIProtocolMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
+            HStack(spacing: 8) {
+                Text("接口协议模式")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.secondaryText)
+                    .fixedSize()
+                Spacer(minLength: 8)
+                Menu {
+                    ForEach(APIProtocolMode.allCases) { mode in
+                        Button(action: {
+                            dismissKeyboard()
+                            activeProtocolModeBinding.wrappedValue = mode
+                        }) {
+                            HStack {
+                                Text(mode.displayName)
+                                if activeProtocolModeBinding.wrappedValue == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
                         }
                     }
-                    .pickerStyle(.menu)
-                    .tint(theme.accent)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(activeProtocolModeBinding.wrappedValue.displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(theme.accent)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(theme.accent)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.accent.opacity(0.12))
+                    .clipShape(Capsule())
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(theme.elevatedBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(theme.border.opacity(0.6), lineWidth: 1)
-                )
-
-                Text("支持 OpenAI Chat Completions、OpenAI Responses API 与 Anthropic Messages API（含系统提示词与工具前缀缓存）")
-                    .font(.system(size: 11))
-                    .foregroundColor(theme.mutedText)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(theme.elevatedBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(theme.border.opacity(0.6), lineWidth: 1)
+            )
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("接口密钥 (API Key)")
+                Text("接口密钥")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.secondaryText)
 
@@ -865,7 +870,7 @@ struct SettingsView: View {
 
                 if !storage.settings.enabledModels.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("此配置已勾选模型（点击可设为当前默认对话模型）：")
+                        Text("此配置已勾选模型")
                             .font(.system(size: 11))
                             .foregroundColor(theme.mutedText)
 
@@ -961,15 +966,9 @@ struct SettingsView: View {
                         .tint(theme.accent)
                 }
 
-                if isWebSearchSectionExpanded {
-                    if !storage.settings.isWebSearchEnabled {
-                        Text("开启右侧开关后，可按接口默认方式或模型规则（如 gemini*）自动注入联网搜索参数。")
-                            .font(.system(size: 11))
-                            .foregroundColor(theme.mutedText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        let rules = storage.settings.webSearchRules
-                        let activeModels = storage.settings.enabledModels
+                if isWebSearchSectionExpanded && storage.settings.isWebSearchEnabled {
+                    let rules = storage.settings.webSearchRules
+                    let activeModels = storage.settings.enabledModels
 
                     if rules.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1007,11 +1006,6 @@ struct SettingsView: View {
                                     .clipShape(Capsule())
                                 }
                             }
-
-                            Text("\(storage.settings.webSearchMode.previewDescription)。未添加模型规则时对本接口全部模型生效；添加规则后将仅对匹配规则的模型注入。")
-                                .font(.system(size: 11))
-                                .foregroundColor(theme.mutedText)
-                                .fixedSize(horizontal: false, vertical: true)
 
                             if storage.settings.webSearchMode == .customJSON {
                                 let valid = isValidWebSearchJSON(storage.settings.webSearchCustomJSON)
@@ -1054,7 +1048,7 @@ struct SettingsView: View {
                             Button(action: { addWebSearchRule(defaultPattern: "gemini*") }) {
                                 HStack(spacing: 5) {
                                     Image(systemName: "plus.circle.fill")
-                                    Text("添加模型匹配规则（如 gemini*）")
+                                    Text("添加模型匹配规则")
                                 }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(theme.accent)
@@ -1065,7 +1059,7 @@ struct SettingsView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text("模型匹配规则（按顺序优先匹配，逗号分隔多规则）")
+                                Text("模型匹配规则")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(theme.secondaryText)
                                 Spacer()
@@ -1206,12 +1200,7 @@ struct SettingsView: View {
                                     if !matched.isEmpty {
                                         let previewList = matched.prefix(3).joined(separator: ", ")
                                         let suffix = matched.count > 3 ? " 等 \(matched.count) 个" : ""
-                                        Text("\(rule.mode.previewDescription) · 命中：\(previewList)\(suffix)")
-                                            .font(.system(size: 10.5))
-                                            .foregroundColor(theme.mutedText)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    } else {
-                                        Text(rule.mode.previewDescription)
+                                        Text("命中：\(previewList)\(suffix)")
                                             .font(.system(size: 10.5))
                                             .foregroundColor(theme.mutedText)
                                             .fixedSize(horizontal: false, vertical: true)
@@ -1237,7 +1226,6 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                    }
                     }
                 }
             }
@@ -1277,7 +1265,7 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("采样温度 (Temperature)")
+                    Text("采样温度")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.secondaryText)
                     Spacer()
@@ -1289,107 +1277,85 @@ struct SettingsView: View {
                     .tint(theme.accent)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("推理深度 (Reasoning Effort)")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(theme.secondaryText)
-                    Spacer()
-                    Picker("推理深度", selection: $storage.settings.reasoningEffort) {
-                        ForEach(ReasoningEffortMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
+            HStack {
+                Text("推理深度")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.secondaryText)
+                Spacer()
+                Picker("推理深度", selection: $storage.settings.reasoningEffort) {
+                    ForEach(ReasoningEffortMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 210)
                 }
-                Text("设为“自动”时不额外覆盖服务端默认值；选择低/中/高后会向支持推理的模型透传思考强度。")
-                    .font(.system(size: 11))
-                    .foregroundColor(theme.mutedText)
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 210)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("上下文窗口上限")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(theme.secondaryText)
-                    Spacer(minLength: 4)
-                    TextField("100", text: $contextWindowInput)
-                        .focused($focusedField, equals: .contextWindow)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundColor(theme.accent)
-                        .frame(width: 110)
-                        .onAppear {
-                            contextWindowInput = formattedContextWindowWan(storage.settings.contextWindowTokens)
+            HStack(spacing: 8) {
+                Text("上下文窗口上限")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.secondaryText)
+                Spacer(minLength: 4)
+                TextField("100", text: $contextWindowInput)
+                    .focused($focusedField, equals: .contextWindow)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(theme.accent)
+                    .frame(width: 110)
+                    .onAppear {
+                        contextWindowInput = formattedContextWindowWan(storage.settings.contextWindowTokens)
+                    }
+                    .onChange(of: storage.settings.contextWindowTokens) { newTokens in
+                        if focusedField != .contextWindow {
+                            contextWindowInput = formattedContextWindowWan(newTokens)
                         }
-                        .onChange(of: storage.settings.contextWindowTokens) { newTokens in
-                            if focusedField != .contextWindow {
-                                contextWindowInput = formattedContextWindowWan(newTokens)
-                            }
+                    }
+                    .onChange(of: contextWindowInput) { newValue in
+                        let cleaned = sanitizeDecimalInput(newValue)
+                        if cleaned != newValue {
+                            contextWindowInput = cleaned
                         }
-                        .onChange(of: contextWindowInput) { newValue in
-                            let cleaned = sanitizeDecimalInput(newValue)
-                            if cleaned != newValue {
-                                contextWindowInput = cleaned
-                            }
+                    }
+                    .onSubmit(dismissKeyboard)
+                    .onChange(of: focusedField) { newValue in
+                        if newValue != .contextWindow {
+                            commitContextWindowInput()
                         }
-                        .onSubmit(dismissKeyboard)
-                        .onChange(of: focusedField) { newValue in
-                            if newValue != .contextWindow {
-                                commitContextWindowInput()
-                            }
-                        }
-                    Text("万 tokens")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(theme.mutedText)
-                }
-                Text("默认 100 万。输入后收起键盘保存，最小值为 0.41 万（4,096 tokens）；本设置用于本地估算和裁剪，不会改变模型服务端的实际上下文能力。系统提示词、工具定义、消息和附件都会计入预算，历史超出预算时只裁剪本次请求，完整记录保留在本地。Token 数为估算值。")
-                    .font(.system(size: 11))
+                    }
+                Text("万 tokens")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundColor(theme.mutedText)
             }
 
             Divider()
                 .overlay(theme.border)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Stepper(value: $storage.settings.maxAgentSteps, in: 10...100, step: 5) {
-                    HStack {
-                        Text("单轮 Agent 最大步数")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(theme.primaryText)
-                        Spacer()
-                        Text("\(storage.settings.maxAgentSteps) 步")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(theme.accent)
-                    }
+            Stepper(value: $storage.settings.maxAgentSteps, in: 10...100, step: 5) {
+                HStack {
+                    Text("单轮 Agent 最大步数")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(theme.primaryText)
+                    Spacer()
+                    Text("\(storage.settings.maxAgentSteps) 步")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(theme.accent)
                 }
-                Text("单次对话最多允许的模型工具循环步数（默认 50 步）；到达上限或连续 3 次重复调用相同工具与参数时会自动收敛总结，防止死循环。")
-                    .font(.system(size: 11))
-                    .foregroundColor(theme.mutedText)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
                 .overlay(theme.border)
 
             Toggle(isOn: $storage.settings.autoCompactionEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动上下文压缩")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(theme.primaryText)
-                    Text("上下文达到单次输入预算 85% 时自动将早期历史压缩为结构化摘要（保留原文不删档，仅精简发送给模型的上下文）")
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.mutedText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("自动上下文压缩")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.primaryText)
             }
             .tint(theme.accent)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("系统提示词 (System Prompt)")
+                    Text("系统提示词")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.secondaryText)
                     Spacer()
@@ -1470,14 +1436,9 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("运行与流式截断诊断日志")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(theme.primaryText)
-                    Text("记录每次 AI 请求参数、SSE 流式帧数、finish_reason 结束原因与 [DONE] 标记，快速定位是上游截断还是网络中断")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(theme.secondaryText)
-                }
+                Text("运行与流式截断诊断日志")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(theme.primaryText)
                 Spacer()
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 18))
@@ -1488,14 +1449,9 @@ struct SettingsView: View {
                 get: { logger.isLoggingEnabled },
                 set: { logger.setLoggingEnabled($0) }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用诊断日志")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(theme.primaryText)
-                    Text("关闭后停止记录新的请求、流式状态与工具调用日志，已有日志会保留")
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.secondaryText)
-                }
+                Text("启用诊断日志")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.primaryText)
             }
             .toggleStyle(SwitchToggleStyle(tint: theme.accent))
 
@@ -1555,14 +1511,9 @@ struct SettingsView: View {
     private var configurationBackupCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("配置备份与迁移")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(theme.primaryText)
-                    Text("一键导出或导入接口配置、模型列表、系统提示词预设与 MCP 服务目录，支持脱敏导出与同设备密钥自动保留")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(theme.secondaryText)
-                }
+                Text("配置备份与迁移")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(theme.primaryText)
                 Spacer()
                 Image(systemName: "externaldrive.badge.icloud")
                     .font(.system(size: 18))
@@ -1836,7 +1787,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .navigationTitle("勾选启用模型 (\(storage.settings.activeProfile?.name ?? "当前配置"))")
+            .navigationTitle("勾选启用模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
