@@ -287,17 +287,6 @@ class AgentCoordinator: ObservableObject {
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
-    private static func workspacePathKey(from argumentsJSON: String) -> String? {
-        guard let data = argumentsJSON.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let raw = dict["path"] as? String else {
-            return nil
-        }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return (try? LocalWorkspaceManager.normalizeRelativePath(trimmed)) ?? trimmed
-    }
-
     nonisolated static func canonicalToolSignature(name: String, argumentsJSON: String) -> String {
         let trimmedArgs = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedArgs.isEmpty,
