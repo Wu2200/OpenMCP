@@ -1684,6 +1684,23 @@ class AgentCoordinator: ObservableObject {
                 settings: settings,
                 servers: servers
             )
+            if let prewarmContent = Self.trailingAssistantTurnContent(in: conversation.messages) {
+                let prewarmTheme = settings.currentTheme
+                let prewarmConvId = conversationId
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        MarkdownRenderCache.shared.prewarm(
+                            content: prewarmContent,
+                            theme: prewarmTheme,
+                            conversationId: prewarmConvId
+                        )
+                        continuation.resume()
+                    }
+                }
+            }
+            if isCancelledByUser || Task.isCancelled {
+                return
+            }
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
@@ -1698,5 +1715,21 @@ class AgentCoordinator: ObservableObject {
             activeTurnId = nil
             activeTurnPrompt = nil
         }
+    }
+
+    private static func trailingAssistantTurnContent(in messages: [ChatMessage]) -> String? {
+        var parts: [String] = []
+        for message in messages.reversed() {
+            if message.role == .user {
+                break
+            }
+            guard message.role == .assistant else { continue }
+            let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                parts.append(message.content)
+            }
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.reversed().joined(separator: "\n\n")
     }
 }
