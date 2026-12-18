@@ -587,7 +587,7 @@ final class ContextTokenStore: ObservableObject {
         serversFP: String,
         inputBudget: Int
     ) -> (schemaTokens: Int, extraNotice: String?) {
-        let workspaceNotice = LocalWorkspaceManager.shared.catalogNotice(for: conversationId)
+        let workspaceNotice = LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
         if let cached = cachedToolContext,
            cached.fingerprint == serversFP,
            cached.inputBudgetTokens == inputBudget {
