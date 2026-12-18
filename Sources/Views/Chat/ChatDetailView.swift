@@ -885,7 +885,7 @@ struct ChatDetailView: View {
         let hasInput = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
         let canSend = hasInput && !coordinator.isGenerating && !coordinator.isCompacting
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 0) {
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -895,6 +895,9 @@ struct ChatDetailView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .padding(.horizontal, 13)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
             }
 
             HStack(alignment: .bottom, spacing: 10) {
@@ -950,6 +953,16 @@ struct ChatDetailView: View {
                     .disabled(!canSend)
                 }
             }
+            .padding(.horizontal, 13)
+            .padding(.top, pendingAttachments.isEmpty ? 10 : 4)
+            .padding(.bottom, 8)
+            .background(
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isInputFocused = true
+                    }
+            )
 
             HStack(spacing: 10) {
                 Menu {
@@ -1034,6 +1047,10 @@ struct ChatDetailView: View {
                 )
 
                 Spacer(minLength: 4)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        handleBackgroundTap()
+                    }
 
                 Menu {
                     let profilesWithModels = workspace.settings.providerProfiles.filter { !$0.enabledModels.isEmpty }
@@ -1099,16 +1116,10 @@ struct ChatDetailView: View {
                 }
                 .layoutPriority(1)
             }
+            .padding(.horizontal, 13)
+            .padding(.bottom, 10)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
-        .background(
-            theme.cardBackground
-                .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .onTapGesture {
-                    isInputFocused = true
-                }
-        )
+        .background(theme.cardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -1124,7 +1135,7 @@ struct ChatDetailView: View {
             theme.background
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    isInputFocused = true
+                    handleBackgroundTap()
                 }
         )
     }
