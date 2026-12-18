@@ -229,6 +229,204 @@ enum ContextPruner {
         return didMask
     }
 
+    private static func foldStaleLocalWorkspaceResults(_ messages: inout [ChatMessage]) {
+        guard !messages.isEmpty else { return }
+
+        struct CallMeta {
+            let name: String
+            let path: String?
+            let dedupKey: String?
+        }
+
+        func parsedArgs(_ raw: String) -> [String: Any] {
+            guard let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return [:]
+            }
+            return obj
+        }
+
+        func normalizedPath(from args: [String: Any]) -> String? {
+            guard let raw = args["path"] as? String else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return (try? LocalWorkspaceManager.normalizeRelativePath(trimmed)) ?? trimmed
+        }
+
+        func intArg(_ raw: Any?) -> Int? {
+            if let v = raw as? Int { return v }
+            if let n = raw as? NSNumber { return n.intValue }
+            if let s = raw as? String, let v = Int(s) { return v }
+            return nil
+        }
+
+        func firstLineHeader(of content: String) -> String {
+            let firstLine = content
+                .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let range = firstLine.range(of: " — 后续还有") {
+                return String(firstLine[..<range.lowerBound])
+            }
+            return firstLine
+        }
+
+        var callMetaById: [String: CallMeta] = [:]
+        for message in messages where message.role == .assistant {
+            for call in message.toolCalls ?? [] {
+                let name = call.name
+                guard name == LocalWorkspaceTools.readFileName
+                    || name == LocalWorkspaceTools.searchFilesName
+                    || name == LocalWorkspaceTools.editFileName
+                    || name == LocalWorkspaceTools.writeFileName else {
+                    continue
+                }
+                let args = parsedArgs(call.arguments)
+                let path = normalizedPath(from: args)
+                let dedupKey: String?
+                if name == LocalWorkspaceTools.readFileName, let path {
+                    let s = intArg(args["start_line"]).map(String.init) ?? "default"
+                    let e = intArg(args["end_line"]).map(String.init) ?? "default"
+                    dedupKey = "read::\(path)::\(s)::\(e)"
+                } else if name == LocalWorkspaceTools.searchFilesName {
+                    let q = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let p = path ?? "*"
+                    dedupKey = "search::\(p)::\(q)"
+                } else {
+                    dedupKey = nil
+                }
+                callMetaById[call.id] = CallMeta(name: name, path: path, dedupKey: dedupKey)
+            }
+        }
+
+        guard !callMetaById.isEmpty else { return }
+
+        // 记录每个文件最后一次成功修改/覆写的消息位置，用于淘汰此前的旧读取结果
+        var lastModifiedIndexByPath: [String: Int] = [:]
+        for idx in messages.indices where messages[idx].role == .tool {
+            guard let callId = messages[idx].toolCallId,
+                  let meta = callMetaById[callId],
+                  (meta.name == LocalWorkspaceTools.editFileName || meta.name == LocalWorkspaceTools.writeFileName),
+                  let path = meta.path,
+                  !messages[idx].content.hasPrefix("Error:") else {
+                continue
+            }
+            lastModifiedIndexByPath[path] = idx
+        }
+
+        let userIndices = messages.indices.filter { messages[$0].role == .user }
+        let lastUserIdx = userIndices.last ?? 0
+        let prevUserIdx = userIndices.count >= 2 ? userIndices[userIndices.count - 2] : 0
+
+        var readIndicesInCurrentTurn: [Int] = []
+        var searchIndicesInCurrentTurn: [Int] = []
+        var readIndicesInPrevTurn: [Int] = []
+        var latestIndexByDedupKey: [String: Int] = [:]
+        var staleEditedIndices: Set<Int> = []
+
+        for idx in messages.indices where messages[idx].role == .tool {
+            let content = messages[idx].content
+            guard content.count > 260,
+                  !content.hasPrefix("Error:"),
+                  let callId = messages[idx].toolCallId,
+                  let meta = callMetaById[callId],
+                  (meta.name == LocalWorkspaceTools.readFileName || meta.name == LocalWorkspaceTools.searchFilesName) else {
+                continue
+            }
+
+            if let path = meta.path,
+               let modIdx = lastModifiedIndexByPath[path],
+               idx < modIdx {
+                staleEditedIndices.insert(idx)
+                continue
+            }
+
+            if let key = meta.dedupKey {
+                latestIndexByDedupKey[key] = idx
+            }
+
+            if meta.name == LocalWorkspaceTools.readFileName {
+                if idx >= lastUserIdx {
+                    readIndicesInCurrentTurn.append(idx)
+                } else if userIndices.count >= 2 && idx >= prevUserIdx {
+                    readIndicesInPrevTurn.append(idx)
+                }
+            } else if idx >= lastUserIdx {
+                searchIndicesInCurrentTurn.append(idx)
+            }
+        }
+
+        // 计算允许保留完整原文的索引集合
+        var keptIndices: Set<Int> = []
+
+        let activeCurrentReads = readIndicesInCurrentTurn.filter { idx in
+            guard let callId = messages[idx].toolCallId,
+                  let key = callMetaById[callId]?.dedupKey else { return true }
+            return latestIndexByDedupKey[key] == idx
+        }
+        if let newestRead = activeCurrentReads.last {
+            keptIndices.insert(newestRead)
+            if activeCurrentReads.count >= 2 {
+                let secondRead = activeCurrentReads[activeCurrentReads.count - 2]
+                if messages[newestRead].content.count + messages[secondRead].content.count <= 48_000 {
+                    keptIndices.insert(secondRead)
+                }
+            }
+        }
+
+        let activeCurrentSearches = searchIndicesInCurrentTurn.filter { idx in
+            guard let callId = messages[idx].toolCallId,
+                  let key = callMetaById[callId]?.dedupKey else { return true }
+            return latestIndexByDedupKey[key] == idx
+        }
+        if let newestSearch = activeCurrentSearches.last {
+            keptIndices.insert(newestSearch)
+        }
+
+        if activeCurrentReads.isEmpty {
+            let activePrevReads = readIndicesInPrevTurn.filter { idx in
+                guard let callId = messages[idx].toolCallId,
+                      let key = callMetaById[callId]?.dedupKey else { return true }
+                return latestIndexByDedupKey[key] == idx
+            }
+            if let lastPrevRead = activePrevReads.last,
+               messages[lastPrevRead].content.count <= 12_000 {
+                keptIndices.insert(lastPrevRead)
+            }
+        }
+
+        for idx in messages.indices where messages[idx].role == .tool {
+            let content = messages[idx].content
+            guard content.count > 260,
+                  !content.hasPrefix("Error:"),
+                  let callId = messages[idx].toolCallId,
+                  let meta = callMetaById[callId],
+                  (meta.name == LocalWorkspaceTools.readFileName || meta.name == LocalWorkspaceTools.searchFilesName) else {
+                continue
+            }
+
+            let isStaleAfterEdit = staleEditedIndices.contains(idx)
+            if keptIndices.contains(idx) && !isStaleAfterEdit {
+                continue
+            }
+
+            let isDuplicate = meta.dedupKey.flatMap { latestIndexByDedupKey[$0] != idx } ?? false
+            // 仅在被后续修改淘汰、重复读取，或超过 400 字且不在保留窗口内时折叠
+            if !isStaleAfterEdit && !isDuplicate && content.count <= 400 {
+                continue
+            }
+
+            let header = firstLineHeader(of: content)
+            let label = header.isEmpty ? (meta.path ?? meta.name) : header
+            if isStaleAfterEdit {
+                messages[idx].content = "[已折叠过时读取：\(label)（原 \(content.count) 字）— 该文件随后已被修改，如需最新内容请重新按需读取。]"
+            } else {
+                messages[idx].content = "[已折叠历史本地读取：\(label)（原 \(content.count) 字）— 原文件仍在本地工作区，如需可按行号或搜索重新查看。]"
+            }
+        }
+    }
+
     private static func toolCallGroups(in range: Range<Int>, messages: [ChatMessage]) -> [ToolCallGroup] {
         range.compactMap { index in
             let message = messages[index]
