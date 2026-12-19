@@ -970,6 +970,8 @@ class AgentCoordinator: ObservableObject {
         let maxSteps = max(10, min(100, effectiveSettings.maxAgentSteps))
         var lastStepBatchSignature: String? = nil
         var consecutiveRepeatCount = 0
+        var recentBatchSignatures: [String] = []
+        var consecutiveFailedSteps = 0
         var shouldForceFinalizeNextStep = false
         let spilloverThreshold = Self.spilloverThresholdCharacters(forInputBudgetTokens: inputBudget)
 
@@ -1176,6 +1178,27 @@ class AgentCoordinator: ObservableObject {
                         lastStepBatchSignature = currentBatchSignature
                         consecutiveRepeatCount = 1
                     }
+                    recentBatchSignatures.append(currentBatchSignature)
+                    if recentBatchSignatures.count > 8 {
+                        recentBatchSignatures.removeFirst(recentBatchSignatures.count - 8)
+                    }
+                    let detectedPeriodicLoop: Bool = {
+                        let n = recentBatchSignatures.count
+                        if n >= 4,
+                           recentBatchSignatures[n - 1] == recentBatchSignatures[n - 3],
+                           recentBatchSignatures[n - 2] == recentBatchSignatures[n - 4],
+                           recentBatchSignatures[n - 1] != recentBatchSignatures[n - 2] {
+                            return true
+                        }
+                        if n >= 6,
+                           recentBatchSignatures[n - 1] == recentBatchSignatures[n - 4],
+                           recentBatchSignatures[n - 2] == recentBatchSignatures[n - 5],
+                           recentBatchSignatures[n - 3] == recentBatchSignatures[n - 6],
+                           !(recentBatchSignatures[n - 1] == recentBatchSignatures[n - 2] && recentBatchSignatures[n - 2] == recentBatchSignatures[n - 3]) {
+                            return true
+                        }
+                        return false
+                    }()
 
                     if consecutiveRepeatCount >= 3 && !executingCalls.isEmpty {
                         shouldForceFinalizeNextStep = true
@@ -1435,6 +1458,14 @@ class AgentCoordinator: ObservableObject {
                             return
                         }
 
+                        let stepHasFailure = executingCalls.indices.contains { outcomes[$0]?.error != nil }
+                        if stepHasFailure {
+                            consecutiveFailedSteps += 1
+                        } else {
+                            consecutiveFailedSteps = 0
+                        }
+                        let lastOutcomeIndex = executingCalls.indices.last { outcomes[$0] != nil }
+
                         for i in executingCalls.indices {
                             let call = executingCalls[i]
                             guard let outcome = outcomes[i] else { continue }
@@ -1489,8 +1520,14 @@ class AgentCoordinator: ObservableObject {
                                 }
                             }
 
-                            if consecutiveRepeatCount == 2 {
-                                modelToolOutput += "\n\n[系统提醒：检测到连续 2 次重复调用相同工具与参数。若未获得新信息，请改用其他参数、其他工具或直接总结回答。]"
+                            if i == lastOutcomeIndex {
+                                if consecutiveRepeatCount == 2 {
+                                    modelToolOutput += "\n\n[系统提醒：检测到连续 2 次重复调用相同工具与参数。若未获得新信息，请改用其他参数、其他工具或直接总结回答。]"
+                                } else if detectedPeriodicLoop {
+                                    modelToolOutput += "\n\n[系统提醒：检测到工具调用出现周期性交替重复（如 A→B→A→B）。请停止按原方式循环试错，先分析当前状态或报错原因，改用新策略或直接向用户说明卡点。]"
+                                } else if consecutiveFailedSteps >= 3 {
+                                    modelToolOutput += "\n\n[系统提醒：已连续 \(consecutiveFailedSteps) 步出现工具执行失败。请先暂停重试，定位失败根因并调整方案；若外部条件不支持，请直接向用户说明原因。]"
+                                }
                             }
 
                             executingCalls[i].result = outcome.output
