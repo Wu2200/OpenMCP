@@ -1885,6 +1885,28 @@ private struct ContextTokenDetailSheet: View {
                                         Text(String(format: "· 校准系数 %.2fx", entry.calibrationRatio))
                                             .font(.system(size: 11, design: .rounded).monospacedDigit())
                                             .foregroundColor(theme.mutedText)
+                                        Button {
+                                            let resolved = settings.resolvedSettings(for: currentConversation)
+                                            store.resetCalibrationRatio(for: resolved, conversationId: conversationId)
+                                            if let conv = currentConversation {
+                                                Task { @MainActor in
+                                                    await store.refreshBaselineAsync(
+                                                        conversation: conv,
+                                                        settings: settings,
+                                                        servers: servers
+                                                    )
+                                                }
+                                            }
+                                        } label: {
+                                            Text("重置")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundColor(theme.accent)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(theme.accent.opacity(0.12))
+                                                .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
                                 }
                             }
