@@ -173,23 +173,101 @@ class OpenAIService {
             throw URLError(.badURL)
         }
 
-        let combinedBudgetNotice = [extraSystemNotice, dynamicReminder]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-        let contextPlan = ContextPruner.prepare(
-            settings: settings,
-            messages: messages,
-            tools: tools,
-            extraSystemNotice: combinedBudgetNotice.isEmpty ? nil : combinedBudgetNotice
-        )
-        guard contextPlan.fitsBudget else {
-            throw NSError(
-                domain: "OpenAIService",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "当前请求的估算输入上下文为 \(contextPlan.estimatedInputTokens) tokens，超过预算 \(contextPlan.inputBudgetTokens) tokens。请减少启用工具、缩短系统提示词或调高上下文上限。"]
+        // 将上下文裁剪、消息转换与 JSON 序列化放到后台线程，避免长上下文发送瞬间阻塞主线程 UI
+        let preparedPayload = try await Task.detached(priority: .userInitiated) { () throws -> (
+            contextPlan: ContextPruningResult,
+            payloadData: Data,
+            messagesCount: Int,
+            toolCount: Int,
+            effectiveModel: String,
+            webSearchSummary: String?
+        ) in
+            let combinedBudgetNotice = [extraSystemNotice, dynamicReminder]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n\n")
+            let contextPlan = ContextPruner.prepare(
+                settings: settings,
+                messages: messages,
+                tools: tools,
+                extraSystemNotice: combinedBudgetNotice.isEmpty ? nil : combinedBudgetNotice
             )
-        }
+            guard contextPlan.fitsBudget else {
+                throw NSError(
+                    domain: "OpenAIService",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "当前请求的估算输入上下文为 \(contextPlan.estimatedInputTokens) tokens，超过预算 \(contextPlan.inputBudgetTokens) tokens。请减少启用工具、缩短系统提示词或调高上下文上限。"]
+                )
+            }
+            let contextNoticeText = contextPlan.didPrune ? ContextPruner.contextNotice : nil
+            let trailingReminder = Self.composeTrailingReminder(
+                contextNotice: contextNoticeText,
+                dynamicReminder: dynamicReminder
+            )
+            let openAIMessages = self.buildOpenAIMessages(
+                settings: settings,
+                messages: contextPlan.messages,
+                extraSystemNotice: extraSystemNotice,
+                trailingReminder: trailingReminder
+            )
+
+            var payload: [String: Any]
+            let webSearchSummary: String?
+            switch protocolMode {
+            case .openAIResponses:
+                let built = self.buildResponsesPayload(
+                    settings: settings,
+                    messages: contextPlan.messages,
+                    tools: tools,
+                    extraSystemNotice: extraSystemNotice,
+                    trailingReminder: trailingReminder,
+                    webSearchConfig: webSearchConfig
+                )
+                payload = built.payload
+                webSearchSummary = built.webSearchSummary
+            case .anthropicMessages:
+                let built = self.buildAnthropicPayload(
+                    settings: settings,
+                    messages: contextPlan.messages,
+                    tools: tools,
+                    extraSystemNotice: extraSystemNotice,
+                    trailingReminder: trailingReminder
+                )
+                payload = built.payload
+                webSearchSummary = built.webSearchSummary
+            case .auto, .openAIChatCompletions:
+                payload = [
+                    "model": settings.modelName,
+                    "messages": openAIMessages,
+                    "stream": true
+                ]
+                if !Self.shouldOmitTemperature(modelName: settings.modelName) {
+                    payload["temperature"] = settings.temperature
+                }
+                if settings.reasoningEffort != .auto {
+                    payload["reasoning_effort"] = settings.reasoningEffort.rawValue
+                }
+                if let tools = tools, !tools.isEmpty {
+                    payload["tools"] = tools
+                }
+                payload["stream_options"] = ["include_usage": true]
+                webSearchSummary = self.applyWebSearchInjection(to: &payload, settings: settings)
+            }
+
+            let payloadData = try JSONSerialization.data(withJSONObject: payload)
+            let toolCount = (payload["tools"] as? [[String: Any]])?.count ?? (tools?.count ?? 0)
+            let effectiveModel = (payload["model"] as? String) ?? settings.modelName
+            let messagesCount = (payload["messages"] as? [Any])?.count ?? (payload["input"] as? [Any])?.count ?? openAIMessages.count
+            return (contextPlan, payloadData, messagesCount, toolCount, effectiveModel, webSearchSummary)
+        }.value
+
+        let contextPlan = preparedPayload.contextPlan
+        let payloadData = preparedPayload.payloadData
+        let messagesCount = preparedPayload.messagesCount
+        let toolCount = preparedPayload.toolCount
+        let effectiveModel = preparedPayload.effectiveModel
+        let webSearchSummary = preparedPayload.webSearchSummary
+
         await onContextTokenEvent?(
             .requestPrepared(
                 estimatedInputTokens: contextPlan.estimatedInputTokens,
@@ -200,75 +278,18 @@ class OpenAIService {
                 didPrune: contextPlan.didPrune
             )
         )
-        let contextNoticeText = contextPlan.didPrune ? ContextPruner.contextNotice : nil
-        let trailingReminder = Self.composeTrailingReminder(
-            contextNotice: contextNoticeText,
-            dynamicReminder: dynamicReminder
-        )
-        let openAIMessages = buildOpenAIMessages(
-            settings: settings,
-            messages: contextPlan.messages,
-            extraSystemNotice: extraSystemNotice,
-            trailingReminder: trailingReminder
-        )
 
-        var payload: [String: Any]
-        let webSearchSummary: String?
-        switch protocolMode {
-        case .openAIResponses:
-            let built = buildResponsesPayload(
-                settings: settings,
-                messages: contextPlan.messages,
-                tools: tools,
-                extraSystemNotice: extraSystemNotice,
-                trailingReminder: trailingReminder,
-                webSearchConfig: webSearchConfig
-            )
-            payload = built.payload
-            webSearchSummary = built.webSearchSummary
-        case .anthropicMessages:
-            let built = buildAnthropicPayload(
-                settings: settings,
-                messages: contextPlan.messages,
-                tools: tools,
-                extraSystemNotice: extraSystemNotice,
-                trailingReminder: trailingReminder
-            )
-            payload = built.payload
-            webSearchSummary = built.webSearchSummary
-        case .auto, .openAIChatCompletions:
-            payload = [
-                "model": settings.modelName,
-                "messages": openAIMessages,
-                "stream": true
-            ]
-            if !Self.shouldOmitTemperature(modelName: settings.modelName) {
-                payload["temperature"] = settings.temperature
-            }
-            if settings.reasoningEffort != .auto {
-                payload["reasoning_effort"] = settings.reasoningEffort.rawValue
-            }
-            if let tools = tools, !tools.isEmpty {
-                payload["tools"] = tools
-            }
-            payload["stream_options"] = ["include_usage": true]
-            webSearchSummary = applyWebSearchInjection(to: &payload, settings: settings)
-        }
-
-        let payloadData = try JSONSerialization.data(withJSONObject: payload)
         let profileName = settings.activeProfile?.name ?? "默认配置"
-        let toolCount = (payload["tools"] as? [[String: Any]])?.count ?? (tools?.count ?? 0)
-        let effectiveModel = (payload["model"] as? String) ?? settings.modelName
         let stepPrefix = stepIndex.map { "第 \($0) 步 · " } ?? ""
         let webSearchLogLine = webSearchSummary.map { "\nWeb Search: \($0)" } ?? ""
-        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProtocol: \(protocolMode.rawValue)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nReasoning Effort: \(settings.reasoningEffort.rawValue)\nMessages Count: \((payload["messages"] as? [Any])?.count ?? (payload["input"] as? [Any])?.count ?? openAIMessages.count)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count)"
+        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProtocol: \(protocolMode.rawValue)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nReasoning Effort: \(settings.reasoningEffort.rawValue)\nMessages Count: \(messagesCount)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count)"
 
         let requestLogId = await MainActor.run {
             AppLogManager.shared.log(
                 category: .aiRequest,
                 level: .info,
                 title: "\(stepPrefix)发起 AI 请求 [\(settings.modelName)]",
-                summary: "配置: \(profileName) · 消息数: \(openAIMessages.count) · 工具数: \(toolCount) · 请求体: \(payloadData.count) B",
+                summary: "配置: \(profileName) · 消息数: \(messagesCount) · 工具数: \(toolCount) · 请求体: \(payloadData.count) B",
                 details: requestHeaderDetails,
                 conversationId: conversationId,
                 conversationTitle: conversationTitle,
