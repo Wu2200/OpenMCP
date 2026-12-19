@@ -802,6 +802,8 @@ struct ChatDetailView: View {
             .onDisappear {
                 initialSyncTask?.cancel()
                 initialSyncTask = nil
+                contextRefreshTask?.cancel()
+                contextRefreshTask = nil
                 loadMoreTask?.cancel()
                 loadMoreTask = nil
                 backgroundWarmTask?.cancel()
