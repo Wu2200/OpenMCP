@@ -430,17 +430,13 @@ struct ChatDetailView: View {
                                 chatTableView(turns: turns)
                                     .frame(width: viewportWidth)
                                     .opacity(isTableRevealed ? 1 : 0)
-                                    .offset(y: isTableRevealed ? 0 : 10)
                                     .allowsHitTesting(isTableRevealed)
                             }
 
                             if !isTableRevealed && !turns.isEmpty {
                                 ChatLoadingSkeletonView(theme: theme)
                                     .frame(width: viewportWidth)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        handleBackgroundTap()
-                                    }
+                                    .allowsHitTesting(false)
                                     .transition(.opacity)
                             }
                         }
