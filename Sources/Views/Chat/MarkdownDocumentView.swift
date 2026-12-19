@@ -215,6 +215,52 @@ final class MarkdownTextMeasurer {
         heightCache.countLimit = 4_000
     }
 
+    func cachedHeight(renderKey: String, width: CGFloat) -> CGFloat? {
+        let w = max(40, floor(width))
+        let cacheKey = "\(renderKey)|\(Int(w))" as NSString
+        guard let cached = heightCache.object(forKey: cacheKey) else { return nil }
+        return CGFloat(cached.doubleValue)
+    }
+
+    /// 快速 O(n) UTF-8 字节级估算高度，避免 `estimatedHeightForRowAt` 在首次 `reloadData()` 时
+    /// 对屏幕外数百条 prose/blockquote 同步调用 `UITextView.sizeThatFits` 卡死主线程。
+    nonisolated static func estimatedHeight(
+        for sourceText: String,
+        width: CGFloat,
+        fontSize: CGFloat = 15,
+        lineSpacing: CGFloat = 3.5,
+        isBlockquote: Bool = false
+    ) -> CGFloat {
+        let usableWidth = max(40, floor(width) - 5) // textContainerInset left 2.5 + right 2.5
+        // UTF-8 下 ASCII 1 字节≈0.54*fontSize，中文 3 字节≈1.0*fontSize（即 ~0.33*fontSize/字节）
+        // 取折中每字节平均宽度 ~0.41*fontSize，对中英混排估算非常贴近真实行数
+        let bytesPerLine = max(12, Int(usableWidth / max(5.2, fontSize * 0.41)))
+        let lineHeight = fontSize * 1.2 + lineSpacing
+        let paragraphGap: CGFloat = isBlockquote ? 0 : 7
+
+        var lines = 0
+        var lineBytes = 0
+        var paragraphs = 0
+        for byte in sourceText.utf8 {
+            if byte == 0x0A {
+                lines += max(1, (lineBytes + bytesPerLine - 1) / bytesPerLine)
+                if lineBytes > 0 {
+                    paragraphs += 1
+                }
+                lineBytes = 0
+            } else {
+                lineBytes += 1
+            }
+        }
+        if lineBytes > 0 || lines == 0 {
+            lines += max(1, (lineBytes + bytesPerLine - 1) / bytesPerLine)
+            paragraphs += 1
+        }
+        let extraGaps = max(0, paragraphs - 1)
+        let insetVertical: CGFloat = 5 // top 3 + bottom 2
+        return max(18, ceil(CGFloat(lines) * lineHeight + CGFloat(extraGaps) * paragraphGap + insetVertical))
+    }
+
     func height(for attr: NSAttributedString, renderKey: String, width: CGFloat) -> CGFloat {
         let w = max(40, floor(width))
         let cacheKey = "\(renderKey)|\(Int(w))" as NSString
