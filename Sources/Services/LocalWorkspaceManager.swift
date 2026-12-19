@@ -434,6 +434,21 @@ final class LocalWorkspaceManager: ObservableObject {
         }
     }
 
+    func refreshFilesInBackground(for conversationId: String? = nil) async {
+        ensureRootDirectory()
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        let collected = await Task.detached(priority: .utility) {
+            Self.scanFiles(for: normalizedId)
+        }.value
+        guard !Task.isCancelled else { return }
+        WorkspaceMetadataCacheBox.shared.update(from: collected, for: normalizedId)
+        if let id = normalizedId {
+            filesByConversation[id] = collected
+        } else {
+            legacyFiles = collected
+        }
+    }
+
     func refreshAllWorkspaces(knownConversationIds: [String] = []) {
         ensureRootDirectory()
         refreshFiles(for: nil)
