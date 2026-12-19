@@ -616,7 +616,7 @@ final class LocalWorkspaceManager: ObservableObject {
         return Self.decodeText(from: data)
     }
 
-    static func decodeText(from data: Data) -> String? {
+    nonisolated static func decodeText(from data: Data) -> String? {
         let encodings: [String.Encoding] = [.utf8, .gb18030, .utf16, .ascii, .isoLatin1]
         for enc in encodings {
             if let decoded = String(data: data, encoding: enc) {
@@ -1201,7 +1201,7 @@ final class LocalWorkspaceManager: ObservableObject {
             return cached.notice
         }
         let scopedFiles = files(for: normalizedId)
-        let result = buildCatalogNotice(
+        let result = Self.buildCatalogNotice(
             scopedFiles: scopedFiles,
             normalizedId: normalizedId,
             inputBudgetTokens: inputBudgetTokens
@@ -1225,7 +1225,7 @@ final class LocalWorkspaceManager: ObservableObject {
         }
         let scopedFiles = files(for: normalizedId)
         let result = await Task.detached(priority: .userInitiated) {
-            self.buildCatalogNotice(
+            Self.buildCatalogNotice(
                 scopedFiles: scopedFiles,
                 normalizedId: normalizedId,
                 inputBudgetTokens: inputBudgetTokens
@@ -1240,12 +1240,12 @@ final class LocalWorkspaceManager: ObservableObject {
         return result
     }
 
-    private func buildCatalogNotice(
+    nonisolated private static func buildCatalogNotice(
         scopedFiles: [WorkspaceFileItem],
         normalizedId: String?,
         inputBudgetTokens: Int
-    ) -> String? {
-        Self.ensureCachePopulated(for: normalizedId)
+    ) -> String {
+        ensureCachePopulated(for: normalizedId)
 
         let header = """
         [当前运行环境与本对话独立工作区]
@@ -1264,7 +1264,10 @@ final class LocalWorkspaceManager: ObservableObject {
 
         for file in candidateFiles {
             guard file.fileSize <= autoInjectBudgetChars * 3,
-                  let rawText = readRawText(relativePath: file.relativePath, conversationId: normalizedId) else {
+                  let normalized = try? normalizeRelativePath(file.relativePath),
+                  let url = try? resolvedURL(for: normalized, conversationId: normalizedId),
+                  let data = try? Data(contentsOf: url),
+                  let rawText = decodeText(from: data) else {
                 continue
             }
             let normalizedText = rawText.replacingOccurrences(of: "\r\n", with: "\n")
