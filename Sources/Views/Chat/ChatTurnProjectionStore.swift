@@ -182,6 +182,19 @@ final class ChatTurnProjectionStore: ObservableObject {
         projectionCache[conversationId] = CachedEntry(stamp: stamp, turns: turns)
     }
 
+    static func cachedOrProjectedTurns(for conversationId: String) -> [MessageDisplayTurn] {
+        guard let conv = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else {
+            return []
+        }
+        let stamp = QuickStamp(conv)
+        if let cached = projectionCache[conversationId], cached.stamp == stamp {
+            return cached.turns
+        }
+        let projected = project(conv.messages)
+        storeCache(conversationId: conversationId, stamp: stamp, turns: projected)
+        return projected
+    }
+
     private func ingest(_ conversations: [Conversation]) {
         guard let conv = conversations.first(where: { $0.id == conversationId }) else {
             Self.projectionCache.removeValue(forKey: conversationId)
