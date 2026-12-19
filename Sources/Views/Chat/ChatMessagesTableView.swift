@@ -2502,13 +2502,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
                 let lastIp = IndexPath(row: rows.count - 1, section: 0)
                 tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
                 tableView.layoutIfNeeded()
-                tableView.scrollToRow(at: lastIp, at: .bottom, animated: false)
-                tableView.layoutIfNeeded()
                 scrollToBottomImmediate()
             } else if let targetRow = latestUserRow {
                 let targetIp = IndexPath(row: targetRow, section: 0)
-                tableView.scrollToRow(at: targetIp, at: .top, animated: false)
-                tableView.layoutIfNeeded()
                 tableView.scrollToRow(at: targetIp, at: .top, animated: false)
                 tableView.layoutIfNeeded()
                 let rowMinY = tableView.rectForRow(at: targetIp).minY
