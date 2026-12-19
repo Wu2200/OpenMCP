@@ -251,8 +251,8 @@ struct ChatDetailView: View {
     @State private var dismissedTaskPlanTurnId: String? = nil
     @State private var liveCompletedTaskPlanTurnId: String? = nil
     @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
-    private static let initialTurnWindow = 8
-    private static let loadMoreTurnStep = 10
+    private static let initialTurnWindow = 6
+    private static let loadMoreTurnStep = 8
 
     @State private var initialSyncTask: Task<Void, Never>? = nil
     @State private var loadMoreTask: Task<Void, Never>? = nil
