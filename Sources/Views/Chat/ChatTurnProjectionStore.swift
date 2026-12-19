@@ -58,10 +58,6 @@ final class ChatTurnProjectionStore: ObservableObject {
     private(set) var turnsRevision: Int = 0
 
     private struct QuickStamp: Equatable {
-        let title: String
-        let selectedProfileId: String?
-        let selectedModelName: String?
-        let customSystemPrompt: String?
         let messageCount: Int
         let firstMessageId: String?
         let lastMessageId: String?
@@ -71,10 +67,6 @@ final class ChatTurnProjectionStore: ObservableObject {
         let contentChecksum: UInt64
 
         init(_ conversation: Conversation) {
-            self.title = conversation.title
-            self.selectedProfileId = conversation.selectedProfileId
-            self.selectedModelName = conversation.selectedModelName
-            self.customSystemPrompt = conversation.customSystemPrompt
             self.messageCount = conversation.messages.count
             self.firstMessageId = conversation.messages.first?.id
             self.lastMessageId = conversation.messages.last?.id
