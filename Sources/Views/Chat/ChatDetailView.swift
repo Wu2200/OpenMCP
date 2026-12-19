@@ -130,13 +130,18 @@ private final class ChatWorkspaceObserver: ObservableObject {
     }
 }
 
+@MainActor
+private final class ChatComposerState: ObservableObject {
+    @Published var text: String = ""
+}
+
 struct ChatDetailView: View {
     let conversationId: String
     @ObservedObject private var coordinator: AgentCoordinator
     @StateObject private var turnProjection: ChatTurnProjectionStore
     @StateObject private var workspace = ChatWorkspaceObserver()
 
-    @State private var inputText: String = ""
+    @State private var composerState = ChatComposerState()
     @State private var pendingAttachments: [ChatAttachment] = []
     @State private var showingToolsSheet: Bool = false
     @State private var showingWorkspaceSheet: Bool = false
@@ -160,7 +165,6 @@ struct ChatDetailView: View {
     @State private var dismissedTaskPlanTurnId: String? = nil
     @State private var liveCompletedTaskPlanTurnId: String? = nil
     @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
-    @State private var draftTokenTask: Task<Void, Never>? = nil
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
@@ -217,8 +221,13 @@ struct ChatDetailView: View {
     }
 
     private var tableRowItems: [ChatListRowItem] {
-        ChatListRowBuilder.build(
-            turns: displayTurns,
+        let rawTurns = turnProjection.turns
+        let droppedTrailingEmpty = !coordinator.isGenerating && (rawTurns.last?.isCompletelyEmptyAssistantTurn == true)
+        let turns = droppedTrailingEmpty ? Array(rawTurns.dropLast()) : rawTurns
+        return ChatListRowBuilder.buildCached(
+            turns: turns,
+            turnsRevision: turnProjection.turnsRevision,
+            droppedTrailingEmpty: droppedTrailingEmpty,
             theme: theme,
             isGenerating: coordinator.isGenerating,
             editingTurnId: editingTurnId,
@@ -353,7 +362,34 @@ struct ChatDetailView: View {
                         )
                     }
 
-                    composerDock(viewportWidth: viewportWidth)
+                    ChatComposerDock(
+                        composerState: composerState,
+                        workspace: workspace,
+                        conversationId: conversationId,
+                        viewportWidth: viewportWidth,
+                        theme: theme,
+                        isInputFocused: $isInputFocused,
+                        pendingAttachments: $pendingAttachments,
+                        isGenerating: coordinator.isGenerating,
+                        isCompacting: coordinator.isCompacting,
+                        activeToolCount: activeToolCount,
+                        hasMessages: turnProjection.rawMessageCount > 0,
+                        effectiveProfileId: effectiveSettings.activeProfileId,
+                        effectiveModelName: effectiveSettings.modelName,
+                        isGeneratingNow: { coordinator.isGenerating },
+                        onSend: { sendMessage() },
+                        onStop: { coordinator.stopGeneration() },
+                        onBackgroundTap: { handleBackgroundTap() },
+                        onDismissKeyboard: { dismissKeyboard() },
+                        onOpenDocumentPicker: { showingDocumentPicker = true },
+                        onOpenWorkspaceSheet: { showingWorkspaceSheet = true },
+                        onOpenCameraPicker: { showingCameraPicker = true },
+                        onOpenPhotoPicker: { showingPhotoPicker = true },
+                        onOpenToolsSheet: { showingToolsSheet = true },
+                        onOpenContextSheet: { showingContextSheet = true },
+                        onPreviewAttachment: { previewingAttachment = $0 },
+                        onRefreshContextBaseline: { refreshContextTokensNow() }
+                    )
                 }
                 .frame(width: viewportWidth)
             }
@@ -478,10 +514,9 @@ struct ChatDetailView: View {
             .onAppear {
                 coordinator.streamingState.setUserScrolling(false)
                 LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
-                refreshContextTokens(debounced: false)
+                refreshContextTokensNow()
             }
             .onDisappear {
-                draftTokenTask?.cancel()
                 taskPlanAutoDismissTask?.cancel()
                 taskPlanAutoDismissTask = nil
                 liveCompletedTaskPlanTurnId = nil
@@ -489,37 +524,43 @@ struct ChatDetailView: View {
             }
             .onChange(of: turnProjection.turns) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    refreshContextTokensNow()
                 }
             }
             .onChange(of: effectiveSettings.activeProfileId) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    refreshContextTokensNow()
                 }
             }
             .onChange(of: effectiveSettings.modelName) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    refreshContextTokensNow()
                 }
             }
             .onChange(of: effectiveSettings.contextWindowTokens) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    refreshContextTokensNow()
                 }
             }
             .onChange(of: effectiveSettings.systemPrompt) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    refreshContextTokensNow()
                 }
             }
             .onChange(of: workspace.servers) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    refreshContextTokensNow()
                 }
             }
             .onChange(of: pendingAttachments) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokens(debounced: false)
+                    if !ContextTokenStore.shared.updateDraft(
+                        conversationId: conversationId,
+                        draftText: composerState.text,
+                        draftAttachments: pendingAttachments
+                    ) {
+                        refreshContextTokensNow()
+                    }
                 }
             }
             .onChange(of: activeComposerTaskPlan?.turnId) { _ in
@@ -794,35 +835,16 @@ struct ChatDetailView: View {
         scrollToBottomTrigger &+= 1
     }
 
-    private func refreshContextTokens(debounced: Bool) {
-        draftTokenTask?.cancel()
+    private func refreshContextTokensNow() {
         guard !coordinator.isGenerating else { return }
-
-        if debounced {
-            let currentDraft = inputText
-            let currentAtts = pendingAttachments
-            draftTokenTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled, !coordinator.isGenerating else { return }
-                guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
-                ContextTokenStore.shared.refreshBaseline(
-                    conversation: conv,
-                    settings: workspace.settings,
-                    servers: workspace.servers,
-                    draftText: currentDraft,
-                    draftAttachments: currentAtts
-                )
-            }
-        } else {
-            guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
-            ContextTokenStore.shared.refreshBaseline(
-                conversation: conv,
-                settings: workspace.settings,
-                servers: workspace.servers,
-                draftText: inputText,
-                draftAttachments: pendingAttachments
-            )
-        }
+        guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
+        ContextTokenStore.shared.refreshBaseline(
+            conversation: conv,
+            settings: workspace.settings,
+            servers: workspace.servers,
+            draftText: composerState.text,
+            draftAttachments: pendingAttachments
+        )
     }
 
     private var emptyConversationHero: some View {
@@ -896,308 +918,6 @@ struct ChatDetailView: View {
                     .buttonStyle(.plain)
                 }
             }
-        }
-    }
-
-    private func composerDock(viewportWidth: CGFloat) -> some View {
-        let hasInput = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
-        let canSend = hasInput && !coordinator.isGenerating && !coordinator.isCompacting
-
-        return VStack(alignment: .leading, spacing: 0) {
-            if !pendingAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(pendingAttachments) { att in
-                            stagedAttachmentChip(att)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .padding(.horizontal, 13)
-                .padding(.top, 10)
-                .padding(.bottom, 4)
-            }
-
-            HStack(alignment: .bottom, spacing: 10) {
-                TextField("在这里输入你的问题...", text: $inputText, axis: .vertical)
-                    .lineLimit(1...6)
-                    .focused($isInputFocused)
-                    .font(.system(size: 15.5))
-                    .foregroundColor(theme.primaryText)
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onChange(of: inputText) { newValue in
-                        if newValue.count >= 650 {
-                            let packaged = ChatAttachment.makeLongTextAttachment(
-                                from: newValue,
-                                index: pendingAttachments.filter { $0.kind == .longText }.count + 1
-                            )
-                            pendingAttachments.append(packaged)
-                            inputText = ""
-                        } else if !coordinator.isGenerating {
-                            refreshContextTokens(debounced: true)
-                        }
-                    }
-
-                if coordinator.isGenerating {
-                    Button(action: {
-                        coordinator.stopGeneration()
-                    }) {
-                        ZStack {
-                            Circle()
-                                .fill(theme.accent)
-                                .frame(width: 32, height: 32)
-
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(Color.white)
-                                .frame(width: 11, height: 11)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button(action: {
-                        sendMessage()
-                    }) {
-                        ZStack {
-                            Circle()
-                                .fill(canSend ? theme.accent : theme.elevatedBackground)
-                                .frame(width: 32, height: 32)
-
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(canSend ? .white : theme.mutedText)
-                        }
-                    }
-                    .disabled(!canSend)
-                }
-            }
-            .padding(.horizontal, 13)
-            .padding(.top, pendingAttachments.isEmpty ? 10 : 4)
-            .padding(.bottom, 8)
-            .background(
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        isInputFocused = true
-                    }
-            )
-
-            HStack(spacing: 10) {
-                Menu {
-                    Button(action: {
-                        dismissKeyboard()
-                        showingDocumentPicker = true
-                    }) {
-                        Label("文件上传", systemImage: "doc.badge.plus")
-                    }
-
-                    Button(action: {
-                        dismissKeyboard()
-                        showingWorkspaceSheet = true
-                    }) {
-                        Label("引用工作区文件", systemImage: "folder")
-                    }
-
-                    Button(action: {
-                        dismissKeyboard()
-                        showingCameraPicker = true
-                    }) {
-                        Label("拍照上传", systemImage: "camera")
-                    }
-
-                    Button(action: {
-                        dismissKeyboard()
-                        showingPhotoPicker = true
-                    }) {
-                        Label("图片上传", systemImage: "photo.on.rectangle.angled")
-                    }
-                } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(theme.secondaryText)
-                }
-                .fixedSize()
-
-                Button(action: {
-                    dismissKeyboard()
-                    showingToolsSheet = true
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "wrench.and.screwdriver")
-                            .font(.system(size: 13.5, weight: .medium))
-                        if activeToolCount > 0 {
-                            Text("\(activeToolCount)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        }
-                    }
-                    .foregroundColor(activeToolCount > 0 ? theme.accent : theme.secondaryText)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(activeToolCount > 0 ? theme.accent.opacity(0.12) : Color.clear)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-
-                ContextTokenBadge(
-                    conversationId: conversationId,
-                    hasMessages: turnProjection.rawMessageCount > 0,
-                    hasDraft: !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty,
-                    theme: theme,
-                    onTap: {
-                        dismissKeyboard()
-                        showingContextSheet = true
-                    }
-                )
-
-                Spacer(minLength: 4)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleBackgroundTap()
-                    }
-
-                Menu {
-                    let profilesWithModels = workspace.settings.providerProfiles.filter { !$0.enabledModels.isEmpty }
-                    if profilesWithModels.count > 1 {
-                        ForEach(profilesWithModels) { profile in
-                            Section(profile.name) {
-                                ForEach(profile.enabledModels, id: \.self) { m in
-                                    Button(action: {
-                                        storage.updateConversationModel(
-                                            conversationId: conversationId,
-                                            profileId: profile.id,
-                                            modelName: m
-                                        )
-                                    }) {
-                                        HStack {
-                                            Text(m)
-                                            if effectiveSettings.activeProfileId == profile.id && effectiveSettings.modelName == m {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Section("已启用对话模型") {
-                            ForEach(workspace.settings.chatSelectableModelEntries, id: \.id) { entry in
-                                Button(action: {
-                                    storage.updateConversationModel(
-                                        conversationId: conversationId,
-                                        profileId: entry.profileId,
-                                        modelName: entry.model
-                                    )
-                                }) {
-                                    HStack {
-                                        Text(entry.model)
-                                        if effectiveSettings.activeProfileId == entry.profileId && effectiveSettings.modelName == entry.model {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "atom")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(theme.accent)
-                        Text(effectiveSettings.modelName)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(theme.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(theme.secondaryText)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(theme.elevatedBackground.opacity(0.65))
-                    .clipShape(Capsule())
-                }
-                .layoutPriority(1)
-            }
-            .padding(.horizontal, 13)
-            .padding(.bottom, 10)
-        }
-        .background(theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(theme.border, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(theme.isDark ? 0.25 : 0.05), radius: 6, x: 0, y: 2)
-        .padding(.horizontal, 10)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
-        .frame(width: viewportWidth)
-        .animation(nil, value: isInputFocused)
-        .background(
-            theme.background
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    handleBackgroundTap()
-                }
-        )
-    }
-
-    private func stagedAttachmentChip(_ att: ChatAttachment) -> some View {
-        HStack(spacing: 7) {
-            if att.kind == .image,
-               let data = att.resolvedMediaData(),
-               let img = UIImage(data: data) {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 34, height: 34)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(theme.accent.opacity(0.14))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: att.iconName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(theme.accent)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(att.fileName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(theme.primaryText)
-                    .lineLimit(1)
-                Text(att.metadataSummary)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(theme.secondaryText)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: 130, alignment: .leading)
-
-            Button {
-                pendingAttachments.removeAll { $0.id == att.id }
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 15))
-                    .foregroundColor(theme.mutedText)
-                    .padding(2)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(theme.elevatedBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(theme.border, lineWidth: 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onTapGesture {
-            previewingAttachment = att
         }
     }
 
@@ -1313,10 +1033,10 @@ struct ChatDetailView: View {
     }
 
     private func sendMessage() {
-        let prompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = composerState.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentsToSend = pendingAttachments
         guard !prompt.isEmpty || !attachmentsToSend.isEmpty else { return }
-        inputText = ""
+        composerState.text = ""
         pendingAttachments = []
         requestScrollToBottom()
         dismissKeyboard()
@@ -1338,6 +1058,359 @@ struct ChatDetailView: View {
             settings: workspace.settings,
             servers: workspace.servers
         )
+    }
+}
+
+private struct ChatComposerDock: View {
+    @ObservedObject var composerState: ChatComposerState
+    @ObservedObject var workspace: ChatWorkspaceObserver
+    let conversationId: String
+    let viewportWidth: CGFloat
+    let theme: AppThemePalette
+    var isInputFocused: FocusState<Bool>.Binding
+    @Binding var pendingAttachments: [ChatAttachment]
+    let isGenerating: Bool
+    let isCompacting: Bool
+    let activeToolCount: Int
+    let hasMessages: Bool
+    let effectiveProfileId: String
+    let effectiveModelName: String
+    let isGeneratingNow: () -> Bool
+    let onSend: () -> Void
+    let onStop: () -> Void
+    let onBackgroundTap: () -> Void
+    let onDismissKeyboard: () -> Void
+    let onOpenDocumentPicker: () -> Void
+    let onOpenWorkspaceSheet: () -> Void
+    let onOpenCameraPicker: () -> Void
+    let onOpenPhotoPicker: () -> Void
+    let onOpenToolsSheet: () -> Void
+    let onOpenContextSheet: () -> Void
+    let onPreviewAttachment: (ChatAttachment) -> Void
+    let onRefreshContextBaseline: () -> Void
+
+    @State private var draftTokenTask: Task<Void, Never>? = nil
+
+    private var storage: DataStorage {
+        DataStorage.shared
+    }
+
+    var body: some View {
+        let hasInput = !composerState.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+        let canSend = hasInput && !isGenerating && !isCompacting
+
+        VStack(alignment: .leading, spacing: 0) {
+            if !pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(pendingAttachments) { att in
+                            stagedAttachmentChip(att)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .padding(.horizontal, 13)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+            }
+
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("在这里输入你的问题...", text: $composerState.text, axis: .vertical)
+                    .lineLimit(1...6)
+                    .focused(isInputFocused)
+                    .font(.system(size: 15.5))
+                    .foregroundColor(theme.primaryText)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onChange(of: composerState.text) { newValue in
+                        if newValue.count >= 650 {
+                            let packaged = ChatAttachment.makeLongTextAttachment(
+                                from: newValue,
+                                index: pendingAttachments.filter { $0.kind == .longText }.count + 1
+                            )
+                            pendingAttachments.append(packaged)
+                            composerState.text = ""
+                        } else if !isGeneratingNow() {
+                            scheduleDraftTokenUpdate(draftText: newValue, draftAttachments: pendingAttachments)
+                        }
+                    }
+
+                if isGenerating {
+                    Button(action: onStop) {
+                        ZStack {
+                            Circle()
+                                .fill(theme.accent)
+                                .frame(width: 32, height: 32)
+
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .fill(Color.white)
+                                .frame(width: 11, height: 11)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button(action: onSend) {
+                        ZStack {
+                            Circle()
+                                .fill(canSend ? theme.accent : theme.elevatedBackground)
+                                .frame(width: 32, height: 32)
+
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(canSend ? .white : theme.mutedText)
+                        }
+                    }
+                    .disabled(!canSend)
+                }
+            }
+            .padding(.horizontal, 13)
+            .padding(.top, pendingAttachments.isEmpty ? 10 : 4)
+            .padding(.bottom, 8)
+            .background(
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isInputFocused.wrappedValue = true
+                    }
+            )
+
+            HStack(spacing: 10) {
+                Menu {
+                    Button(action: {
+                        onDismissKeyboard()
+                        onOpenDocumentPicker()
+                    }) {
+                        Label("文件上传", systemImage: "doc.badge.plus")
+                    }
+
+                    Button(action: {
+                        onDismissKeyboard()
+                        onOpenWorkspaceSheet()
+                    }) {
+                        Label("引用工作区文件", systemImage: "folder")
+                    }
+
+                    Button(action: {
+                        onDismissKeyboard()
+                        onOpenCameraPicker()
+                    }) {
+                        Label("拍照上传", systemImage: "camera")
+                    }
+
+                    Button(action: {
+                        onDismissKeyboard()
+                        onOpenPhotoPicker()
+                    }) {
+                        Label("图片上传", systemImage: "photo.on.rectangle.angled")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundColor(theme.secondaryText)
+                }
+                .fixedSize()
+
+                Button(action: {
+                    onDismissKeyboard()
+                    onOpenToolsSheet()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.system(size: 13.5, weight: .medium))
+                        if activeToolCount > 0 {
+                            Text("\(activeToolCount)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        }
+                    }
+                    .foregroundColor(activeToolCount > 0 ? theme.accent : theme.secondaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(activeToolCount > 0 ? theme.accent.opacity(0.12) : Color.clear)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+
+                ContextTokenBadge(
+                    conversationId: conversationId,
+                    hasMessages: hasMessages,
+                    hasDraft: hasInput,
+                    theme: theme,
+                    onTap: {
+                        onDismissKeyboard()
+                        onOpenContextSheet()
+                    }
+                )
+
+                Spacer(minLength: 4)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onBackgroundTap()
+                    }
+
+                Menu {
+                    let profilesWithModels = workspace.settings.providerProfiles.filter { !$0.enabledModels.isEmpty }
+                    if profilesWithModels.count > 1 {
+                        ForEach(profilesWithModels) { profile in
+                            Section(profile.name) {
+                                ForEach(profile.enabledModels, id: \.self) { m in
+                                    Button(action: {
+                                        storage.updateConversationModel(
+                                            conversationId: conversationId,
+                                            profileId: profile.id,
+                                            modelName: m
+                                        )
+                                    }) {
+                                        HStack {
+                                            Text(m)
+                                            if effectiveProfileId == profile.id && effectiveModelName == m {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Section("已启用对话模型") {
+                            ForEach(workspace.settings.chatSelectableModelEntries, id: \.id) { entry in
+                                Button(action: {
+                                    storage.updateConversationModel(
+                                        conversationId: conversationId,
+                                        profileId: entry.profileId,
+                                        modelName: entry.model
+                                    )
+                                }) {
+                                    HStack {
+                                        Text(entry.model)
+                                        if effectiveProfileId == entry.profileId && effectiveModelName == entry.model {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "atom")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(theme.accent)
+                        Text(effectiveModelName)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(theme.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(theme.secondaryText)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(theme.elevatedBackground.opacity(0.65))
+                    .clipShape(Capsule())
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 13)
+            .padding(.bottom, 10)
+        }
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(theme.isDark ? 0.25 : 0.05), radius: 6, x: 0, y: 2)
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+        .frame(width: viewportWidth)
+        .animation(nil, value: isInputFocused.wrappedValue)
+        .background(
+            theme.background
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onBackgroundTap()
+                }
+        )
+        .onDisappear {
+            draftTokenTask?.cancel()
+            draftTokenTask = nil
+        }
+    }
+
+    private func scheduleDraftTokenUpdate(draftText: String, draftAttachments: [ChatAttachment]) {
+        draftTokenTask?.cancel()
+        let convId = conversationId
+        draftTokenTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, !isGeneratingNow() else { return }
+            if !ContextTokenStore.shared.updateDraft(
+                conversationId: convId,
+                draftText: draftText,
+                draftAttachments: draftAttachments
+            ) {
+                onRefreshContextBaseline()
+            }
+        }
+    }
+
+    private func stagedAttachmentChip(_ att: ChatAttachment) -> some View {
+        HStack(spacing: 7) {
+            if att.kind == .image,
+               let data = att.resolvedMediaData(),
+               let img = UIImage(data: data) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.accent.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: att.iconName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(theme.accent)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(att.fileName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.primaryText)
+                    .lineLimit(1)
+                Text(att.metadataSummary)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(theme.secondaryText)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: 130, alignment: .leading)
+
+            Button {
+                pendingAttachments.removeAll { $0.id == att.id }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundColor(theme.mutedText)
+                    .padding(2)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(theme.elevatedBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture {
+            onPreviewAttachment(att)
+        }
     }
 }
 
