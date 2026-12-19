@@ -796,6 +796,10 @@ final class ContextTokenStore: ObservableObject {
     }
 
     private func messagesFingerprint(_ messages: [ChatMessage]) -> Int {
+        Self.computeMessagesFingerprint(messages)
+    }
+
+    nonisolated private static func computeMessagesFingerprint(_ messages: [ChatMessage]) -> Int {
         var hasher = Hasher()
         hasher.combine(messages.count)
         for msg in messages {
@@ -828,9 +832,10 @@ final class ContextTokenStore: ObservableObject {
         conversationId: String,
         servers: [MCPServer],
         serversFP: String,
-        inputBudget: Int
+        inputBudget: Int,
+        precomputedWorkspaceNotice: String? = nil
     ) -> (schemaTokens: Int, extraNotice: String?) {
-        let workspaceNotice = LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
+        let workspaceNotice = precomputedWorkspaceNotice ?? LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
         if let cached = cachedToolContext,
            cached.fingerprint == serversFP,
            cached.inputBudgetTokens == inputBudget {
