@@ -88,6 +88,9 @@ enum ChatListRowItem: Identifiable, Equatable {
     case generatingStatus(statusText: String, startDate: Date)
     case errorBanner(message: String, canRetry: Bool)
     case compactionDivider(checkpoint: CompactionCheckpoint, isExpanded: Bool)
+    case historyLoadMore(remainingCount: Int, isLoading: Bool)
+
+    static let historyLoadMoreId = "__history_load_more__"
 
     var id: String {
         switch self {
@@ -117,6 +120,8 @@ enum ChatListRowItem: Identifiable, Equatable {
             return "__error_banner__"
         case .compactionDivider(let checkpoint, _):
             return "compaction_\(checkpoint.id)"
+        case .historyLoadMore:
+            return Self.historyLoadMoreId
         }
     }
 
@@ -142,7 +147,7 @@ enum ChatListRowItem: Identifiable, Equatable {
             return turnId
         case .assistantActions(let turn, _):
             return turn.id
-        case .generatingStatus, .errorBanner, .compactionDivider:
+        case .generatingStatus, .errorBanner, .compactionDivider, .historyLoadMore:
             return nil
         }
     }
@@ -164,6 +169,9 @@ enum ChatListRowBuilder {
         let compactionId: String?
         let compactionSummaryByteCount: Int
         let isCompactionExpanded: Bool
+        let firstTurnId: String?
+        let hiddenOlderTurnCount: Int
+        let isLoadingOlderTurns: Bool
     }
 
     @MainActor private static var lastCacheKey: CacheKey? = nil
@@ -182,7 +190,9 @@ enum ChatListRowBuilder {
         errorMessage: String?,
         conversationId: String? = nil,
         compactionCheckpoint: CompactionCheckpoint? = nil,
-        isCompactionExpanded: Bool = false
+        isCompactionExpanded: Bool = false,
+        hiddenOlderTurnCount: Int = 0,
+        isLoadingOlderTurns: Bool = false
     ) -> [ChatListRowItem] {
         let key = CacheKey(
             conversationId: conversationId,
@@ -198,7 +208,10 @@ enum ChatListRowBuilder {
             errorMessage: errorMessage,
             compactionId: compactionCheckpoint?.id,
             compactionSummaryByteCount: compactionCheckpoint?.summaryContent.utf8.count ?? 0,
-            isCompactionExpanded: isCompactionExpanded
+            isCompactionExpanded: isCompactionExpanded,
+            firstTurnId: turns.first?.id,
+            hiddenOlderTurnCount: hiddenOlderTurnCount,
+            isLoadingOlderTurns: isLoadingOlderTurns
         )
         if lastCacheKey == key {
             return lastCachedItems
@@ -213,7 +226,9 @@ enum ChatListRowBuilder {
             errorMessage: errorMessage,
             conversationId: conversationId,
             compactionCheckpoint: compactionCheckpoint,
-            isCompactionExpanded: isCompactionExpanded
+            isCompactionExpanded: isCompactionExpanded,
+            hiddenOlderTurnCount: hiddenOlderTurnCount,
+            isLoadingOlderTurns: isLoadingOlderTurns
         )
         lastCacheKey = key
         lastCachedItems = items
@@ -230,10 +245,16 @@ enum ChatListRowBuilder {
         errorMessage: String?,
         conversationId: String? = nil,
         compactionCheckpoint: CompactionCheckpoint? = nil,
-        isCompactionExpanded: Bool = false
+        isCompactionExpanded: Bool = false,
+        hiddenOlderTurnCount: Int = 0,
+        isLoadingOlderTurns: Bool = false
     ) -> [ChatListRowItem] {
         var items: [ChatListRowItem] = []
-        items.reserveCapacity(turns.count * 3 + 3)
+        items.reserveCapacity(turns.count * 3 + 4)
+
+        if hiddenOlderTurnCount > 0 {
+            items.append(.historyLoadMore(remainingCount: hiddenOlderTurnCount, isLoading: isLoadingOlderTurns))
+        }
 
         func appendCheckpointIfNeeded(for turn: MessageDisplayTurn) {
             if let cp = compactionCheckpoint,
@@ -411,6 +432,7 @@ private enum ChatCellReuseKind {
     static let generatingStatus = "ChatCell_Status"
     static let errorBanner = "ChatCell_Error"
     static let compactionDivider = "ChatCell_Compaction"
+    static let historyLoadMore = "ChatCell_HistoryLoadMore"
 
     static func identifier(for item: ChatListRowItem) -> String {
         switch item {
@@ -427,6 +449,7 @@ private enum ChatCellReuseKind {
         case .generatingStatus: return generatingStatus
         case .errorBanner: return errorBanner
         case .compactionDivider: return compactionDivider
+        case .historyLoadMore: return historyLoadMore
         }
     }
 }
@@ -468,6 +491,8 @@ private final class ChatRowHeightCache {
     static func estimate(for item: ChatListRowItem, rowWidth: CGFloat, foldState: TurnFoldState) -> CGFloat {
         switch item {
         case .generatingStatus:
+            return 44
+        case .historyLoadMore:
             return 44
         case .errorBanner(let msg, _):
             let lines = max(1, (msg.count + 24) / 25)
@@ -1067,6 +1092,7 @@ private struct ChatRowHostedView: View {
     let onPreviewAttachment: (ChatAttachment) -> Void
     let onOpenWorkspaceFile: (String) -> Void
     let onToggleCompactionExpanded: () -> Void
+    let onLoadMoreHistory: () -> Void
     let onIntrinsicLayoutInvalidated: () -> Void
 
     private var innerAssistantWidth: CGFloat {
@@ -1315,6 +1341,37 @@ private struct ChatRowHostedView: View {
                         )
                     }
                 }
+                .frame(width: rowAvailableWidth, alignment: .center)
+
+            case .historyLoadMore(let remainingCount, let isLoading):
+                Button(action: onLoadMoreHistory) {
+                    HStack(spacing: 6) {
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(theme.accent)
+                            Text("正在加载更早对话…")
+                                .font(.system(size: 12, weight: .medium))
+                        } else {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("上滑或点击加载更早 \(remainingCount) 条对话")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                    }
+                    .foregroundColor(theme.secondaryText)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(theme.elevatedBackground)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(theme.border.opacity(0.85), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+                .padding(.vertical, 4)
                 .frame(width: rowAvailableWidth, alignment: .center)
 
             case .assistantProse, .assistantBlockquote, .assistantDivider:
@@ -1574,6 +1631,8 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onToggleCompactionExpanded: () -> Void
     let onDismissKeyboard: () -> Void
     var onInitialPlacementReady: (() -> Void)? = nil
+    var hasMoreHistory: Bool = false
+    var onLoadMoreHistory: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> ChatMessagesTableViewController {
         let vc = ChatMessagesTableViewController()
@@ -1623,6 +1682,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onToggleCompactionExpanded: (() -> Void)?
     private var onDismissKeyboard: (() -> Void)?
     private var onInitialPlacementReady: (() -> Void)?
+    private var hasMoreHistory: Bool = false
+    private var onLoadMoreHistory: (() -> Void)?
+    private var isRequestingMoreHistory: Bool = false
 
     private var didPerformInitialPlacement: Bool = false
     private var hasNotifiedInitialPlacement: Bool = false
@@ -1678,6 +1740,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.generatingStatus)
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.errorBanner)
         tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.compactionDivider)
+        tableView.register(ChatHostingTableViewCell.self, forCellReuseIdentifier: ChatCellReuseKind.historyLoadMore)
 
         view.addSubview(tableView)
         NSLayoutConstraint.activate([
@@ -2078,6 +2141,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return "0"
         case .compactionDivider(let checkpoint, let isExpanded):
             return "\(checkpoint.id)|\(checkpoint.summaryContent.utf8.count)|\(isExpanded ? 1 : 0)"
+        case .historyLoadMore(let remainingCount, let isLoading):
+            return "\(remainingCount)|\(isLoading ? 1 : 0)"
         }
     }
 
@@ -2093,7 +2158,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return (top, bottom)
         case .assistantActions:
             return (2, 6)
-        case .userTurn, .editingAssistantTurn, .generatingStatus, .errorBanner, .compactionDivider:
+        case .userTurn, .editingAssistantTurn, .generatingStatus, .errorBanner, .compactionDivider, .historyLoadMore:
             return (6, 6)
         }
     }
@@ -2254,6 +2319,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onToggleCompactionExpanded = props.onToggleCompactionExpanded
         self.onDismissKeyboard = props.onDismissKeyboard
         self.onInitialPlacementReady = props.onInitialPlacementReady
+        let previousHasMore = self.hasMoreHistory
+        self.hasMoreHistory = props.hasMoreHistory
+        self.onLoadMoreHistory = props.onLoadMoreHistory
 
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
@@ -2265,6 +2333,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         if conversationSwitched {
             self.prewarmedRowIds.removeAll(keepingCapacity: true)
+            self.isRequestingMoreHistory = false
             self.baseRows = props.rows
             self.rows = expandStreamingRows(from: props.rows)
             didPerformInitialPlacement = false
@@ -2280,6 +2349,9 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
 
         self.baseRows = props.rows
         let nextRows = expandStreamingRows(from: props.rows)
+        if nextRows.count != previousRows.count || previousHasMore != props.hasMoreHistory {
+            self.isRequestingMoreHistory = false
+        }
         applyRowDiff(from: previousRows, to: nextRows)
 
         if triggerChanged {
@@ -2514,10 +2586,14 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let visible = (tableView.indexPathsForVisibleRows ?? []).sorted()
         guard !visible.isEmpty else { return nil }
         let topEdge = tableView.contentOffset.y + tableView.adjustedContentInset.top
-        if let firstIntersecting = visible.first(where: { tableView.rectForRow(at: $0).maxY > topEdge + 1 }) {
+        let realVisible = visible.filter { ip in
+            ip.row < rows.count && rows[ip.row].id != ChatListRowItem.historyLoadMoreId
+        }
+        let candidates = realVisible.isEmpty ? visible : realVisible
+        if let firstIntersecting = candidates.first(where: { tableView.rectForRow(at: $0).maxY > topEdge + 1 }) {
             return firstIntersecting
         }
-        return visible.first
+        return candidates.first
     }
 
     private func scrollToBottomImmediate() {
@@ -2703,6 +2779,8 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             return UITableView.automaticDimension
         case .editingAssistantTurn:
             return UITableView.automaticDimension
+        case .historyLoadMore:
+            return 44
         case .assistantCode, .assistantTable, .generatingStatus, .errorBanner:
             let width = rowAvailableWidth
             let key = stateKey(for: item)
@@ -2824,6 +2902,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             onPreviewAttachment: { [weak self] att in self?.onPreviewAttachment?(att) },
             onOpenWorkspaceFile: { [weak self] path in self?.onOpenWorkspaceFile?(path) },
             onToggleCompactionExpanded: { [weak self] in self?.onToggleCompactionExpanded?() },
+            onLoadMoreHistory: { [weak self] in self?.triggerLoadMoreHistory() },
             onIntrinsicLayoutInvalidated: onIntrinsicInvalidated
         )
     }
@@ -2887,6 +2966,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         let premeasured: CGFloat? = {
             if isActiveRow { return nil }
             if case .assistantActions = item { return 34 }
+            if case .historyLoadMore = item { return 44 }
             if case .assistantProcess(let turnId, let toolCalls, let reasoningContent, _, _, _, _) = item {
                 let hasReasoning = !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let hasNonPlanTools = toolCalls.contains { !TaskPlanTools.isTaskPlanTool($0.name) }
@@ -3003,9 +3083,20 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         reportUserScrolling(true)
     }
 
+    private func triggerLoadMoreHistory() {
+        guard hasMoreHistory, !isRequestingMoreHistory else { return }
+        isRequestingMoreHistory = true
+        onLoadMoreHistory?()
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !isProgrammaticOffsetChange, !isAnimatingToBottom, didPerformInitialPlacement else { return }
         let distanceFromBottom = exactBottomOffset() - scrollView.contentOffset.y
+        let distanceFromTop = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+
+        if hasMoreHistory && !isRequestingMoreHistory && distanceFromTop < 220 && (scrollView.isDragging || scrollView.isDecelerating) {
+            triggerLoadMoreHistory()
+        }
 
         if scrollView.isDragging {
             let draggedUp = scrollView.contentOffset.y < dragStartOffsetY - 4
