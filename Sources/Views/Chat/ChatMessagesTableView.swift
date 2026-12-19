@@ -536,11 +536,15 @@ private final class ChatRowHeightCache {
 
         case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
             let proseWidth = max(40, rowWidth - 3)
-            return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: proseWidth) + topInset + bottomInset
+            let h = MarkdownTextMeasurer.shared.cachedHeight(renderKey: text.key, width: proseWidth)
+                ?? MarkdownTextMeasurer.estimatedHeight(for: text.sourceText, width: proseWidth, fontSize: 15, lineSpacing: 3.5, isBlockquote: false)
+            return h + topInset + bottomInset
 
         case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
             let bqWidth = max(40, rowWidth - 25)
-            return MarkdownTextMeasurer.shared.height(for: text.attr, renderKey: text.key, width: bqWidth) + 14 + topInset + bottomInset
+            let h = MarkdownTextMeasurer.shared.cachedHeight(renderKey: text.key, width: bqWidth)
+                ?? MarkdownTextMeasurer.estimatedHeight(for: text.sourceText, width: bqWidth, fontSize: 14, lineSpacing: 3.5, isBlockquote: true)
+            return h + 14 + topInset + bottomInset
 
         case .assistantCode(_, _, _, let code, let topInset, let bottomInset, _):
             var lineCount = 1
@@ -1569,6 +1573,7 @@ struct ChatMessagesTableView: UIViewControllerRepresentable {
     let onOpenWorkspaceFile: (String) -> Void
     let onToggleCompactionExpanded: () -> Void
     let onDismissKeyboard: () -> Void
+    var onInitialPlacementReady: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> ChatMessagesTableViewController {
         let vc = ChatMessagesTableViewController()
@@ -1617,8 +1622,10 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
     private var onOpenWorkspaceFile: ((String) -> Void)?
     private var onToggleCompactionExpanded: (() -> Void)?
     private var onDismissKeyboard: (() -> Void)?
+    private var onInitialPlacementReady: (() -> Void)?
 
     private var didPerformInitialPlacement: Bool = false
+    private var hasNotifiedInitialPlacement: Bool = false
     private var initialAutoFollowRequested: Bool = false
     private var lastKnownBoundsSize: CGSize = .zero
     private var isProgrammaticOffsetChange: Bool = false
@@ -2246,6 +2253,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         self.onOpenWorkspaceFile = props.onOpenWorkspaceFile
         self.onToggleCompactionExpanded = props.onToggleCompactionExpanded
         self.onDismissKeyboard = props.onDismissKeyboard
+        self.onInitialPlacementReady = props.onInitialPlacementReady
 
         tableView.keyboardDismissMode = (props.editingTurnId == nil) ? .interactive : .none
 
@@ -2260,6 +2268,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             self.baseRows = props.rows
             self.rows = expandStreamingRows(from: props.rows)
             didPerformInitialPlacement = false
+            hasNotifiedInitialPlacement = false
             if tableView.bounds.width > 40 && tableView.bounds.height > 40 {
                 didPerformInitialPlacement = true
                 performInitialPlacement()
@@ -2385,9 +2394,19 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         CATransaction.commit()
     }
 
+    private func notifyInitialPlacementReady() {
+        guard !hasNotifiedInitialPlacement else { return }
+        hasNotifiedInitialPlacement = true
+        let callback = onInitialPlacementReady
+        DispatchQueue.main.async {
+            callback?()
+        }
+    }
+
     private func performInitialPlacement() {
         guard !rows.isEmpty else {
             tableView.reloadData()
+            notifyInitialPlacementReady()
             return
         }
 
@@ -2445,6 +2464,7 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
             let startIdx = max(0, rows.count - 24)
             prewarmMarkdownRows(Array(startIdx..<rows.count).reversed())
         }
+        notifyInitialPlacementReady()
     }
 
     private var tableBoundsWidth: CGFloat {
@@ -2913,7 +2933,17 @@ final class ChatMessagesTableViewController: UIViewController, UITableViewDataSo
         guard indexPath.row < rows.count else { return 54 }
         let item = rows[indexPath.row]
         switch item {
-        case .assistantProse, .assistantBlockquote, .assistantDivider, .assistantActions:
+        case .assistantProse(_, _, let text, let topInset, let bottomInset, _):
+            let w = proseTextWidth
+            let h = MarkdownTextMeasurer.shared.cachedHeight(renderKey: text.key, width: w)
+                ?? MarkdownTextMeasurer.estimatedHeight(for: text.sourceText, width: w, fontSize: 15, lineSpacing: 3.5, isBlockquote: false)
+            return h + topInset + bottomInset
+        case .assistantBlockquote(_, _, let text, let topInset, let bottomInset, _):
+            let w = blockquoteTextWidth
+            let h = MarkdownTextMeasurer.shared.cachedHeight(renderKey: text.key, width: w)
+                ?? MarkdownTextMeasurer.estimatedHeight(for: text.sourceText, width: w, fontSize: 14, lineSpacing: 3.5, isBlockquote: true)
+            return h + 14 + topInset + bottomInset
+        case .assistantDivider, .assistantActions:
             return exactCellHeight(for: item)
         default:
             let width = rowAvailableWidth
