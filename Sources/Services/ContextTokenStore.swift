@@ -617,7 +617,7 @@ final class ContextTokenStore: ObservableObject {
             let clampedSample = min(2.0, max(0.5, rawSample))
             let updatedRatio: Double
             if let existing = calibrationRatios[mKey], existing != 1.0 {
-                updatedRatio = existing * 0.35 + clampedSample * 0.65
+                updatedRatio = existing * 0.70 + clampedSample * 0.30
             } else {
                 updatedRatio = clampedSample
             }
