@@ -10,6 +10,7 @@ struct ConversationListView: View {
     @State private var deletingConversation: Conversation? = nil
     @State private var clearingConversation: Conversation? = nil
     @State private var shareExportFile: ShareableExportFile? = nil
+    @State private var openingConversationId: String? = nil
     @ObservedObject private var activity = GenerationActivityTracker.shared
     @FocusState private var isSearchFocused: Bool
 
@@ -101,12 +102,10 @@ struct ConversationListView: View {
                                 conv: conv,
                                 modelName: resolveDisplayModelName(for: conv),
                                 activityLabel: activity.labels[conv.id],
+                                isOpening: openingConversationId == conv.id,
                                 theme: theme,
                                 onOpen: {
-                                    if isSearchFocused {
-                                        isSearchFocused = false
-                                    }
-                                    navigationPath.append(conv.id)
+                                    openConversationWithFeedback(conv.id)
                                 },
                                 onTogglePin: {
                                     storage.togglePinConversation(id: conv.id)
@@ -242,7 +241,19 @@ struct ConversationListView: View {
                 guard let targetId, !targetId.isEmpty else { return }
                 storage.pendingOpenConversationId = nil
                 isSearchFocused = false
+                openingConversationId = nil
                 navigationPath = [targetId]
+            }
+            .onChange(of: navigationPath) { path in
+                if path.isEmpty {
+                    openingConversationId = nil
+                }
+            }
+            .onAppear {
+                openingConversationId = nil
+            }
+            .onDisappear {
+                openingConversationId = nil
             }
         }
     }
@@ -391,6 +402,29 @@ struct ConversationListView: View {
         )
     }
 
+    private func openConversationWithFeedback(_ convId: String) {
+        guard openingConversationId == nil else { return }
+        if isSearchFocused {
+            isSearchFocused = false
+        }
+        openingConversationId = convId
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // 让按压高亮与加载指示先渲染一帧，再触发可能较重的详情页 push
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            guard navigationPath.last != convId else {
+                openingConversationId = nil
+                return
+            }
+            navigationPath.append(convId)
+            // 兜底清理状态，避免返回手势中断时指示器残留
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                if openingConversationId == convId {
+                    openingConversationId = nil
+                }
+            }
+        }
+    }
+
     private func createAndOpenConversation() {
         isSearchFocused = false
         let newConv = storage.addConversation()
@@ -398,10 +432,39 @@ struct ConversationListView: View {
     }
 }
 
+private struct ConversationCardButtonStyle: ButtonStyle {
+    let accentColor: Color
+    let isOpening: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let active = configuration.isPressed || isOpening
+        configuration.label
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(accentColor.opacity(active ? 0.08 : 0))
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(active ? accentColor.opacity(0.45) : Color.clear, lineWidth: 1.2)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(active ? 0.978 : 1.0)
+            .opacity(active ? 0.92 : 1.0)
+            .animation(
+                active
+                    ? .easeOut(duration: 0.08)
+                    : .spring(response: 0.24, dampingFraction: 0.78),
+                value: active
+            )
+    }
+}
+
 private struct ConversationRowCardView: View, Equatable {
     let conv: Conversation
     let modelName: String
     let activityLabel: String?
+    let isOpening: Bool
     let theme: AppThemePalette
     let onOpen: () -> Void
     let onTogglePin: () -> Void
@@ -422,6 +485,7 @@ private struct ConversationRowCardView: View, Equatable {
         lhs.conv.messages.last?.content.utf8.count == rhs.conv.messages.last?.content.utf8.count &&
         lhs.modelName == rhs.modelName &&
         lhs.activityLabel == rhs.activityLabel &&
+        lhs.isOpening == rhs.isOpening &&
         lhs.theme == rhs.theme
     }
 
@@ -559,9 +623,16 @@ private struct ConversationRowCardView: View, Equatable {
 
                         Spacer()
 
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(theme.mutedText)
+                        if isOpening {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(theme.accent)
+                                .frame(width: 14, height: 14)
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(theme.mutedText)
+                        }
                     }
                 }
                 .padding(14)
@@ -573,7 +644,7 @@ private struct ConversationRowCardView: View, Equatable {
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent, isOpening: isOpening))
 
             Menu {
                 Button(action: onTogglePin) {
