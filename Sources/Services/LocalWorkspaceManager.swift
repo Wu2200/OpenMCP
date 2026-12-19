@@ -218,6 +218,12 @@ final class LocalWorkspaceManager: ObservableObject {
     }
 
     let rootURL: URL
+    private struct CachedCatalogNotice {
+        let version: Int
+        let inputBudgetTokens: Int
+        let notice: String
+    }
+    private var catalogNoticeCache: [String: CachedCatalogNotice] = [:]
     private var foregroundObserver: NSObjectProtocol?
 
     private init() {
@@ -247,6 +253,7 @@ final class LocalWorkspaceManager: ObservableObject {
         let dirURL = Self.rootURL(for: safeId)
         try? FileManager.default.removeItem(at: dirURL)
         filesByConversation.removeValue(forKey: safeId)
+        catalogNoticeCache.removeValue(forKey: safeId)
         WorkspaceMetadataCacheBox.shared.removeBucket(for: safeId)
     }
 
@@ -1052,6 +1059,13 @@ final class LocalWorkspaceManager: ObservableObject {
     func catalogNotice(for conversationId: String? = nil, inputBudgetTokens: Int = 128_000) -> String? {
         let normalizedId = Self.normalizedConversationId(conversationId)
         Self.ensureCachePopulated(for: normalizedId)
+        let cacheKey = normalizedId ?? "__legacy__"
+        let currentVersion = WorkspaceMetadataCacheBox.shared.currentVersion(for: normalizedId)
+        if let cached = catalogNoticeCache[cacheKey],
+           cached.version == currentVersion,
+           cached.inputBudgetTokens == inputBudgetTokens {
+            return cached.notice
+        }
         let scopedFiles = files(for: normalizedId)
 
         let header = """
@@ -1127,7 +1141,13 @@ final class LocalWorkspaceManager: ObservableObject {
         if !injectedBlocks.isEmpty {
             sections.append("[当前对话工作区文件全文（实时最新内容）]\n" + injectedBlocks.joined(separator: "\n\n"))
         }
-        return sections.joined(separator: "\n")
+        let result = sections.joined(separator: "\n")
+        catalogNoticeCache[cacheKey] = CachedCatalogNotice(
+            version: currentVersion,
+            inputBudgetTokens: inputBudgetTokens,
+            notice: result
+        )
+        return result
     }
 
     func urlForFile(relativePath: String, conversationId: String? = nil) -> URL? {
