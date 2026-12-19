@@ -1139,6 +1139,18 @@ struct ChatDetailView: View {
         )
     }
 
+    private func refreshContextTokensInBackground() async {
+        guard !coordinator.isGenerating else { return }
+        guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
+        await ContextTokenStore.shared.refreshBaselineAsync(
+            conversation: conv,
+            settings: workspace.settings,
+            servers: workspace.servers,
+            draftText: composerState.text,
+            draftAttachments: pendingAttachments
+        )
+    }
+
     private var emptyConversationHero: some View {
         VStack(spacing: 22) {
             VStack(spacing: 10) {
