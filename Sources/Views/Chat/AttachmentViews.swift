@@ -270,6 +270,7 @@ struct NativeCodeTextView: UIViewRepresentable {
         let tv = UITextView()
         tv.isEditable = false
         tv.isSelectable = true
+        tv.textDragInteraction?.isEnabled = false
         tv.alwaysBounceVertical = true
         tv.showsVerticalScrollIndicator = true
         tv.showsHorizontalScrollIndicator = true
