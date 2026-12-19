@@ -319,6 +319,155 @@ final class ContextTokenStore: ObservableObject {
         setEntry(entry, for: conversation.id, persistChanges: persistChanges)
     }
 
+    /// 进入对话时使用：将 workspaceNotice 构建、指纹校验与 ContextPruner.estimateContext 放到后台执行，避免主线程卡顿。
+    func refreshBaselineAsync(
+        conversation: Conversation,
+        settings: OpenAISettings,
+        servers: [MCPServer],
+        draftText: String = "",
+        draftAttachments: [ChatAttachment] = [],
+        persistChanges: Bool = true
+    ) async {
+        let effectiveSettings = settings.resolvedSettings(for: conversation)
+        let mKey = modelKey(for: effectiveSettings)
+        let ratio = calibrationRatios[mKey] ?? 1.0
+        let contextLimit = ContextPruner.effectiveContextLimit(for: effectiveSettings)
+        let inputBudget = ContextPruner.inputBudgetTokens(for: contextLimit)
+        let serversFP = serversFingerprint(servers)
+        let modelMessages = conversation.effectiveModelMessages
+        let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !trimmedDraft.isEmpty || !draftAttachments.isEmpty
+        let workspaceVersion = LocalWorkspaceManager.workspaceVersion(for: conversation.id)
+        let existingAnchor = exactAnchors[conversation.id]
+
+        if let anchor = existingAnchor,
+           anchor.modelKey == mKey,
+           anchor.systemPromptHash == effectiveSettings.systemPrompt.hashValue,
+           anchor.serversFingerprint == serversFP,
+           anchor.workspaceVersion == workspaceVersion,
+           anchor.contextWindowTokens == contextLimit {
+            let msgFP = await Task.detached(priority: .utility) {
+                Self.computeMessagesFingerprint(modelMessages)
+            }.value
+            guard !Task.isCancelled else { return }
+            if anchor.messageFingerprint == msgFP {
+                let draftTokens: Int
+                if hasDraft {
+                    let draftMsg = ChatMessage(
+                        id: "__openmcp_draft__",
+                        role: .user,
+                        content: trimmedDraft,
+                        attachments: draftAttachments.isEmpty ? nil : draftAttachments
+                    )
+                    draftTokens = Int(round(Double(ContextPruner.estimatedTokens(for: draftMsg)) * ratio))
+                } else {
+                    draftTokens = 0
+                }
+                let baseTotal = anchor.promptTokens + anchor.postStepDeltaTokens
+                let historyTokens = max(0, baseTotal - anchor.systemAndToolsTokens)
+                draftBases[conversation.id] = DraftBaseSnapshot(
+                    baseTotal: max(0, baseTotal),
+                    systemAndToolsTokens: anchor.systemAndToolsTokens,
+                    historyTokens: historyTokens,
+                    toolSchemaTokens: anchor.toolSchemaTokens,
+                    inputBudgetTokens: anchor.inputBudgetTokens,
+                    contextWindowTokens: anchor.contextWindowTokens,
+                    isServerAnchored: true,
+                    didPrune: anchor.didPrune,
+                    modelName: effectiveSettings.modelName,
+                    calibrationRatio: ratio
+                )
+                let entry = Entry(
+                    count: max(0, baseTotal + draftTokens),
+                    contextWindowTokens: anchor.contextWindowTokens,
+                    inputBudgetTokens: anchor.inputBudgetTokens,
+                    systemAndToolsTokens: anchor.systemAndToolsTokens,
+                    historyTokens: historyTokens,
+                    draftTokens: draftTokens,
+                    toolSchemaTokens: anchor.toolSchemaTokens,
+                    isEstimated: hasDraft,
+                    didPrune: anchor.didPrune,
+                    modelName: effectiveSettings.modelName,
+                    calibrationRatio: ratio
+                )
+                setEntry(entry, for: conversation.id, persistChanges: persistChanges)
+                return
+            }
+        }
+
+        let workspaceNotice = await LocalWorkspaceManager.shared.catalogNoticeInBackground(
+            for: conversation.id,
+            inputBudgetTokens: inputBudget
+        )
+        guard !Task.isCancelled else { return }
+
+        let toolInfo = resolvedToolContext(
+            conversationId: conversation.id,
+            servers: servers,
+            serversFP: serversFP,
+            inputBudget: inputBudget,
+            precomputedWorkspaceNotice: workspaceNotice
+        )
+
+        let breakdown = await Task.detached(priority: .utility) {
+            ContextPruner.estimateContext(
+                settings: effectiveSettings,
+                messages: modelMessages,
+                draftText: draftText,
+                draftAttachments: draftAttachments,
+                precomputedSchemaTokens: toolInfo.schemaTokens,
+                extraSystemNotice: toolInfo.extraNotice
+            )
+        }.value
+        guard !Task.isCancelled else { return }
+        // 若后台计算期间工作区版本或服务端精确锚点已更新，丢弃过期估算避免覆盖新值
+        guard LocalWorkspaceManager.workspaceVersion(for: conversation.id) == workspaceVersion else { return }
+        if let latestAnchor = exactAnchors[conversation.id] {
+            if existingAnchor == nil || latestAnchor.promptTokens != existingAnchor?.promptTokens || latestAnchor.messageFingerprint != existingAnchor?.messageFingerprint {
+                return
+            }
+        }
+
+        if exactAnchors[conversation.id] != nil {
+            exactAnchors.removeValue(forKey: conversation.id)
+        }
+
+        let calibratedSystem = Int(round(Double(breakdown.systemAndToolsTokens) * ratio))
+        let calibratedHistory = Int(round(Double(breakdown.historyTokens) * ratio))
+        let calibratedDraft = Int(round(Double(breakdown.draftTokens) * ratio))
+        let calibratedToolSchema = Int(round(Double(breakdown.toolSchemaTokens) * ratio))
+        let baseTotal = max(0, calibratedSystem + calibratedHistory)
+        let total = max(0, baseTotal + calibratedDraft)
+
+        draftBases[conversation.id] = DraftBaseSnapshot(
+            baseTotal: baseTotal,
+            systemAndToolsTokens: calibratedSystem,
+            historyTokens: calibratedHistory,
+            toolSchemaTokens: calibratedToolSchema,
+            inputBudgetTokens: breakdown.inputBudgetTokens,
+            contextWindowTokens: breakdown.contextWindowTokens,
+            isServerAnchored: false,
+            didPrune: breakdown.didPrune,
+            modelName: effectiveSettings.modelName,
+            calibrationRatio: ratio
+        )
+
+        let entry = Entry(
+            count: total,
+            contextWindowTokens: breakdown.contextWindowTokens,
+            inputBudgetTokens: breakdown.inputBudgetTokens,
+            systemAndToolsTokens: calibratedSystem,
+            historyTokens: calibratedHistory,
+            draftTokens: calibratedDraft,
+            toolSchemaTokens: calibratedToolSchema,
+            isEstimated: true,
+            didPrune: breakdown.didPrune,
+            modelName: effectiveSettings.modelName,
+            calibrationRatio: ratio
+        )
+        setEntry(entry, for: conversation.id, persistChanges: persistChanges)
+    }
+
     @discardableResult
     func updateDraft(
         conversationId: String,
