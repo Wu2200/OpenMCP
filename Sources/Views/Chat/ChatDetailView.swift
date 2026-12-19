@@ -662,14 +662,14 @@ struct ChatDetailView: View {
         guard !isTableRevealed else { return }
         if let shownAt = skeletonShownAt {
             let elapsed = CFAbsoluteTimeGetCurrent() - shownAt
-            let minVisible: CFTimeInterval = 0.22
+            let minVisible: CFTimeInterval = 0.18
             if elapsed < minVisible {
                 let remainingNs = UInt64((minVisible - elapsed) * 1_000_000_000)
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: remainingNs)
                     guard !isTableRevealed else { return }
                     skeletonShownAt = nil
-                    withAnimation(.easeOut(duration: 0.28)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         isTableRevealed = true
                     }
                 }
@@ -677,7 +677,7 @@ struct ChatDetailView: View {
             }
             skeletonShownAt = nil
         }
-        withAnimation(.easeOut(duration: 0.28)) {
+        withAnimation(.easeOut(duration: 0.18)) {
             isTableRevealed = true
         }
     }
