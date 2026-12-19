@@ -779,19 +779,22 @@ struct ChatDetailView: View {
                         }.value
                         guard !Task.isCancelled else { return }
                         isTableMounted = true
-                        // 兜底等待初始排版回调，确保表格在骨架屏背后完成定位后再平滑淡入
-                        try? await Task.sleep(nanoseconds: 450_000_000)
-                        guard !Task.isCancelled else { return }
-                        revealTableIfNeeded()
+                        // 兜底等待初始排版回调，避免已经显示后仍空等
+                        if !isTableRevealed {
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            guard !Task.isCancelled else { return }
+                            revealTableIfNeeded()
+                        }
                     } else if !isTableRevealed {
                         revealTableIfNeeded()
                     }
-                    // 等待导航推入动画流畅完成后再扫描磁盘与重算上下文，避免卡住进对话首帧
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    // 等待导航与首屏手势稳定后再后台刷新工作区与上下文 Token，全程不阻塞主线程
+                    try? await Task.sleep(nanoseconds: 400_000_000)
                     guard !Task.isCancelled else { return }
                     await LocalWorkspaceManager.shared.refreshFilesInBackground(for: convId)
                     guard !Task.isCancelled else { return }
-                    refreshContextTokensNow()
+                    await refreshContextTokensInBackground()
+                    guard !Task.isCancelled else { return }
                     scheduleNextHistoryBatchWarm()
                 }
             }
