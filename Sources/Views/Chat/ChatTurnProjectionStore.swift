@@ -55,6 +55,7 @@ final class ChatTurnProjectionStore: ObservableObject {
     @Published private(set) var customSystemPrompt: String?
     @Published private(set) var rawMessageCount: Int
     @Published private(set) var compactionCheckpoint: CompactionCheckpoint?
+    private(set) var turnsRevision: Int = 0
 
     private struct QuickStamp: Equatable {
         let title: String
@@ -190,6 +191,7 @@ final class ChatTurnProjectionStore: ObservableObject {
                 compactionCheckpoint = nil
                 customSystemPrompt = nil
                 turns = []
+                turnsRevision &+= 1
             }
             return
         }
@@ -229,6 +231,7 @@ final class ChatTurnProjectionStore: ObservableObject {
             }
             if turns != projectedTurns {
                 turns = projectedTurns
+                turnsRevision &+= 1
             }
         }
     }
