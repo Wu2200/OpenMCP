@@ -1142,6 +1142,16 @@ struct ChatDetailView: View {
         )
     }
 
+    private func scheduleContextTokensRefresh() {
+        contextRefreshTask?.cancel()
+        contextRefreshTask = Task { @MainActor in
+            // 合并同一帧内 activeProfileId 与 modelName 同时变化产生的重复刷新
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            guard !Task.isCancelled else { return }
+            await refreshContextTokensInBackground()
+        }
+    }
+
     private func refreshContextTokensInBackground() async {
         guard !coordinator.isGenerating else { return }
         guard let conv = storage.conversations.first(where: { $0.id == conversationId }) else { return }
