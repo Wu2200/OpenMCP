@@ -1201,6 +1201,51 @@ final class LocalWorkspaceManager: ObservableObject {
             return cached.notice
         }
         let scopedFiles = files(for: normalizedId)
+        let result = buildCatalogNotice(
+            scopedFiles: scopedFiles,
+            normalizedId: normalizedId,
+            inputBudgetTokens: inputBudgetTokens
+        )
+        catalogNoticeCache[cacheKey] = CachedCatalogNotice(
+            version: currentVersion,
+            inputBudgetTokens: inputBudgetTokens,
+            notice: result
+        )
+        return result
+    }
+
+    func catalogNoticeInBackground(for conversationId: String? = nil, inputBudgetTokens: Int = 128_000) async -> String? {
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        let cacheKey = normalizedId ?? "__legacy__"
+        let currentVersion = WorkspaceMetadataCacheBox.shared.currentVersion(for: normalizedId)
+        if let cached = catalogNoticeCache[cacheKey],
+           cached.version == currentVersion,
+           cached.inputBudgetTokens == inputBudgetTokens {
+            return cached.notice
+        }
+        let scopedFiles = files(for: normalizedId)
+        let result = await Task.detached(priority: .userInitiated) {
+            self.buildCatalogNotice(
+                scopedFiles: scopedFiles,
+                normalizedId: normalizedId,
+                inputBudgetTokens: inputBudgetTokens
+            )
+        }.value
+        guard !Task.isCancelled else { return result }
+        catalogNoticeCache[cacheKey] = CachedCatalogNotice(
+            version: WorkspaceMetadataCacheBox.shared.currentVersion(for: normalizedId),
+            inputBudgetTokens: inputBudgetTokens,
+            notice: result
+        )
+        return result
+    }
+
+    private func buildCatalogNotice(
+        scopedFiles: [WorkspaceFileItem],
+        normalizedId: String?,
+        inputBudgetTokens: Int
+    ) -> String? {
+        Self.ensureCachePopulated(for: normalizedId)
 
         let header = """
         [当前运行环境与本对话独立工作区]
@@ -1275,13 +1320,7 @@ final class LocalWorkspaceManager: ObservableObject {
         if !injectedBlocks.isEmpty {
             sections.append("[当前对话工作区文件全文（实时最新内容）]\n" + injectedBlocks.joined(separator: "\n\n"))
         }
-        let result = sections.joined(separator: "\n")
-        catalogNoticeCache[cacheKey] = CachedCatalogNotice(
-            version: currentVersion,
-            inputBudgetTokens: inputBudgetTokens,
-            notice: result
-        )
-        return result
+        return sections.joined(separator: "\n")
     }
 
     func urlForFile(relativePath: String, conversationId: String? = nil) -> URL? {
