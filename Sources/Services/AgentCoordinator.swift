@@ -660,13 +660,42 @@ class AgentCoordinator: ObservableObject {
     ) {
         let trimmed = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        guard DataStorage.shared.conversations.contains(where: { $0.id == conversationId }) else { return }
+        guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
         guard activeGenerationToken == nil, !isGenerating, !isCompacting else { return }
         compactionError = nil
         lastCompactionNotice = nil
         let sendStartDate = Date()
         let token = UUID()
         activeGenerationToken = token
+        isCancelledByUser = false
+        activeConversationId = conversationId
+        // 立刻切到生成状态，避免插入消息时触发 ChatDetailView.onChange 同步重算整段长上下文 Token
+        errorMessage = nil
+        isGenerating = true
+        thinkingStartTime = sendStartDate
+        statusText = "等待响应"
+
+        var didAppendUserMessage = false
+        if !ChatAttachment.shouldPackageAsLongText(trimmed) {
+            let userMsg = ChatMessage(
+                role: .user,
+                content: trimmed,
+                attachments: attachments.isEmpty ? nil : attachments
+            )
+            conversation.messages.append(userMsg)
+            conversation.updatedAt = sendStartDate
+            if conversation.messages.filter({ $0.role == .user }).count == 1 && conversation.title == "新对话" {
+                if !trimmed.isEmpty {
+                    let firstLine = trimmed.components(separatedBy: .newlines).first ?? trimmed
+                    conversation.title = String(firstLine.prefix(18))
+                } else if let firstAtt = attachments.first {
+                    conversation.title = String(firstAtt.fileName.prefix(18))
+                }
+            }
+            DataStorage.shared.updateConversation(conversation, persistImmediately: false)
+            didAppendUserMessage = true
+        }
+
         retainForActiveGeneration(conversationId)
         generationTask = Task { @MainActor in
             defer { completeGenerationTask(token: token, conversationId: conversationId) }
@@ -676,7 +705,8 @@ class AgentCoordinator: ObservableObject {
                 attachments: attachments,
                 settings: settings,
                 servers: servers,
-                turnStartDate: sendStartDate
+                turnStartDate: sendStartDate,
+                didAppendUserMessage: didAppendUserMessage
             )
         }
     }
@@ -765,38 +795,58 @@ class AgentCoordinator: ObservableObject {
         attachments: [ChatAttachment] = [],
         settings: OpenAISettings,
         servers: [MCPServer],
-        turnStartDate: Date = Date()
+        turnStartDate: Date = Date(),
+        didAppendUserMessage: Bool = false
     ) async {
         let trimmed = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
 
-        var finalContent = trimmed
-        var finalAttachments = attachments
+        if didAppendUserMessage {
+            // 先让出一帧，确保乐观展示的新消息气泡、清空输入框与滚动动画立刻流畅完成
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            if isCancelledByUser || Task.isCancelled {
+                return
+            }
+            DataStorage.shared.saveConversations()
+        } else {
+            guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
 
-        if ChatAttachment.shouldPackageAsLongText(trimmed) {
-            let packaged = ChatAttachment.makeLongTextAttachment(from: trimmed)
-            finalAttachments.append(packaged)
-            finalContent = ""
-        }
+            var finalContent = trimmed
+            var finalAttachments = attachments
 
-        let userMsg = ChatMessage(
-            role: .user,
-            content: finalContent,
-            attachments: finalAttachments.isEmpty ? nil : finalAttachments
-        )
-        conversation.messages.append(userMsg)
-        conversation.updatedAt = Date()
+            if ChatAttachment.shouldPackageAsLongText(trimmed) {
+                let packaged = await Task.detached(priority: .userInitiated) {
+                    ChatAttachment.makeLongTextAttachment(from: trimmed)
+                }.value
+                if isCancelledByUser || Task.isCancelled {
+                    return
+                }
+                finalAttachments.append(packaged)
+                finalContent = ""
+            }
 
-        if conversation.messages.filter({ $0.role == .user }).count == 1 && conversation.title == "新对话" {
-            if !trimmed.isEmpty {
-                let firstLine = trimmed.components(separatedBy: .newlines).first ?? trimmed
-                conversation.title = String(firstLine.prefix(18))
-            } else if let firstAtt = finalAttachments.first {
-                conversation.title = String(firstAtt.fileName.prefix(18))
+            let userMsg = ChatMessage(
+                role: .user,
+                content: finalContent,
+                attachments: finalAttachments.isEmpty ? nil : finalAttachments
+            )
+            conversation.messages.append(userMsg)
+            conversation.updatedAt = Date()
+
+            if conversation.messages.filter({ $0.role == .user }).count == 1 && conversation.title == "新对话" {
+                if !trimmed.isEmpty {
+                    let firstLine = trimmed.components(separatedBy: .newlines).first ?? trimmed
+                    conversation.title = String(firstLine.prefix(18))
+                } else if let firstAtt = finalAttachments.first {
+                    conversation.title = String(firstAtt.fileName.prefix(18))
+                }
+            }
+            DataStorage.shared.updateConversation(conversation)
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            if isCancelledByUser || Task.isCancelled {
+                return
             }
         }
-        DataStorage.shared.updateConversation(conversation)
 
         await runGenerationLoop(conversationId: conversationId, settings: settings, servers: servers, turnStartDate: turnStartDate)
     }
@@ -903,10 +953,18 @@ class AgentCoordinator: ObservableObject {
         thinkingStartTime = turnStartDate
         statusText = "等待响应"
 
-        LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
+        await LocalWorkspaceManager.shared.refreshFilesInBackground(for: conversationId)
+        if isCancelledByUser || Task.isCancelled {
+            return
+        }
         MCPToolSyncManager.shared.scheduleSyncStaleServers()
 
-        let prepared = OpenAIService.shared.prepareTools(servers: servers)
+        let prepared = await Task.detached(priority: .userInitiated) {
+            OpenAIService.shared.prepareTools(servers: servers)
+        }.value
+        if isCancelledByUser || Task.isCancelled {
+            return
+        }
         let availableMCPTools = prepared.tools
         let toolServerMap = prepared.serverMap
         let contextLimit = max(4_096, effectiveSettings.contextWindowTokens)
@@ -934,16 +992,29 @@ class AgentCoordinator: ObservableObject {
                 includeLocalWorkspaceTools: true,
                 includeMCPResourceTool: hasMCPResources
             )
+            let initialWorkspaceNotice = await LocalWorkspaceManager.shared.catalogNoticeInBackground(
+                for: conversationId,
+                inputBudgetTokens: inputBudget
+            )
+            if isCancelledByUser || Task.isCancelled {
+                return
+            }
             let initialNotice = Self.combineExtraSystemNotices(
                 staticSystemNotice,
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
+                initialWorkspaceNotice
             )
-            let preflight = ContextPruner.prepare(
-                settings: effectiveSettings,
-                messages: conversation.effectiveModelMessages,
-                tools: initialTools,
-                extraSystemNotice: initialNotice
-            )
+            let modelMessagesSnapshot = conversation.effectiveModelMessages
+            let preflight = await Task.detached(priority: .userInitiated) {
+                ContextPruner.prepare(
+                    settings: effectiveSettings,
+                    messages: modelMessagesSnapshot,
+                    tools: initialTools,
+                    extraSystemNotice: initialNotice
+                )
+            }.value
+            if isCancelledByUser || Task.isCancelled {
+                return
+            }
             let ratio = ContextTokenStore.shared.calibrationRatio(for: effectiveSettings)
             let calibratedEstimate = Int(round(Double(preflight.estimatedInputTokens) * ratio))
             let anchoredCount = ContextTokenStore.shared.entries[conversationId]?.count ?? 0
@@ -1000,9 +1071,16 @@ class AgentCoordinator: ObservableObject {
                 return nil
             }()
             // 将工作区文件目录与全文放入稳定的系统级前置上下文，有利于命中服务端 Prefix/Prompt Cache，同时每次编辑后原地刷新为最新单份
+            let workspaceNotice = await LocalWorkspaceManager.shared.catalogNoticeInBackground(
+                for: conversationId,
+                inputBudgetTokens: inputBudget
+            )
+            if isCancelledByUser || Task.isCancelled {
+                return
+            }
             let stepSystemNotice = Self.combineExtraSystemNotices(
                 staticSystemNotice,
-                LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
+                workspaceNotice
             )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
