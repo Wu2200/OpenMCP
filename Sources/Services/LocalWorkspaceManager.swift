@@ -34,11 +34,12 @@ enum WorkspaceLinkCodec {
 private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
     static let shared = WorkspaceMetadataCacheBox()
 
-    struct Entry {
+    struct Entry: Equatable {
         let relativePath: String
         let name: String
         let lineCount: Int
         let fileSize: Int
+        let updatedAt: Date
     }
 
     private struct ScopeBucket {
