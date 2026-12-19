@@ -1090,9 +1090,30 @@ final class SelectableUITextView: UITextView {
         container.widthTracksTextView = true
         layoutManager.addTextContainer(container)
         self.init(frame: .zero, textContainer: container)
+        disableTextDragInteractions()
+    }
+
+    override var isSelectable: Bool {
+        didSet {
+            disableTextDragInteractions()
+        }
     }
 
     override var canBecomeFirstResponder: Bool { true }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        disableTextDragInteractions()
+    }
+
+    private func disableTextDragInteractions() {
+        // 避免 iOS 16 长按只读富文本时触发 UITextDragAssistant / _UITextStorageDraggableGeometry
+        // 删除选区外字符导致 NSMutableRLEArray NSRangeException 闪退；保留正常选择与复制菜单。
+        textDragInteraction?.isEnabled = false
+        for case let drag as UIDragInteraction in interactions {
+            drag.isEnabled = false
+        }
+    }
 
     override var contentOffset: CGPoint {
         get { super.contentOffset }
