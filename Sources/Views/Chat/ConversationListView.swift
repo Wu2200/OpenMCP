@@ -10,7 +10,6 @@ struct ConversationListView: View {
     @State private var deletingConversation: Conversation? = nil
     @State private var clearingConversation: Conversation? = nil
     @State private var shareExportFile: ShareableExportFile? = nil
-    @State private var openingConversationId: String? = nil
     @ObservedObject private var activity = GenerationActivityTracker.shared
     @FocusState private var isSearchFocused: Bool
 
@@ -102,10 +101,9 @@ struct ConversationListView: View {
                                 conv: conv,
                                 modelName: resolveDisplayModelName(for: conv),
                                 activityLabel: activity.labels[conv.id],
-                                isOpening: openingConversationId == conv.id,
                                 theme: theme,
                                 onOpen: {
-                                    openConversationWithFeedback(conv.id)
+                                    openConversation(conv.id)
                                 },
                                 onTogglePin: {
                                     storage.togglePinConversation(id: conv.id)
@@ -241,19 +239,7 @@ struct ConversationListView: View {
                 guard let targetId, !targetId.isEmpty else { return }
                 storage.pendingOpenConversationId = nil
                 isSearchFocused = false
-                openingConversationId = nil
                 navigationPath = [targetId]
-            }
-            .onChange(of: navigationPath) { path in
-                if path.isEmpty {
-                    openingConversationId = nil
-                }
-            }
-            .onAppear {
-                openingConversationId = nil
-            }
-            .onDisappear {
-                openingConversationId = nil
             }
         }
     }
@@ -402,27 +388,13 @@ struct ConversationListView: View {
         )
     }
 
-    private func openConversationWithFeedback(_ convId: String) {
-        guard openingConversationId == nil else { return }
+    private func openConversation(_ convId: String) {
         if isSearchFocused {
             isSearchFocused = false
         }
-        openingConversationId = convId
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // 让按压高亮与加载指示先渲染一帧，再触发可能较重的详情页 push
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-            guard navigationPath.last != convId else {
-                openingConversationId = nil
-                return
-            }
-            navigationPath.append(convId)
-            // 兜底清理状态，避免返回手势中断时指示器残留
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                if openingConversationId == convId {
-                    openingConversationId = nil
-                }
-            }
-        }
+        guard navigationPath.last != convId else { return }
+        navigationPath.append(convId)
     }
 
     private func createAndOpenConversation() {
@@ -434,10 +406,9 @@ struct ConversationListView: View {
 
 private struct ConversationCardButtonStyle: ButtonStyle {
     let accentColor: Color
-    let isOpening: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        let active = configuration.isPressed || isOpening
+        let active = configuration.isPressed
         configuration.label
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -464,7 +435,6 @@ private struct ConversationRowCardView: View, Equatable {
     let conv: Conversation
     let modelName: String
     let activityLabel: String?
-    let isOpening: Bool
     let theme: AppThemePalette
     let onOpen: () -> Void
     let onTogglePin: () -> Void
@@ -485,7 +455,6 @@ private struct ConversationRowCardView: View, Equatable {
         lhs.conv.messages.last?.content.utf8.count == rhs.conv.messages.last?.content.utf8.count &&
         lhs.modelName == rhs.modelName &&
         lhs.activityLabel == rhs.activityLabel &&
-        lhs.isOpening == rhs.isOpening &&
         lhs.theme == rhs.theme
     }
 
@@ -623,16 +592,9 @@ private struct ConversationRowCardView: View, Equatable {
 
                         Spacer()
 
-                        if isOpening {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(theme.accent)
-                                .frame(width: 14, height: 14)
-                        } else {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(theme.mutedText)
-                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(theme.mutedText)
                     }
                 }
                 .padding(14)
@@ -644,7 +606,7 @@ private struct ConversationRowCardView: View, Equatable {
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent, isOpening: isOpening))
+            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent))
 
             Menu {
                 Button(action: onTogglePin) {
