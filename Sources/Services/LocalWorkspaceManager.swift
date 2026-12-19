@@ -434,9 +434,13 @@ final class LocalWorkspaceManager: ObservableObject {
         let collected = Self.scanFiles(for: normalizedId)
         WorkspaceMetadataCacheBox.shared.update(from: collected, for: normalizedId)
         if let id = normalizedId {
-            filesByConversation[id] = collected
+            if filesByConversation[id] != collected {
+                filesByConversation[id] = collected
+            }
         } else {
-            legacyFiles = collected
+            if legacyFiles != collected {
+                legacyFiles = collected
+            }
         }
     }
 
@@ -449,9 +453,13 @@ final class LocalWorkspaceManager: ObservableObject {
         guard !Task.isCancelled else { return }
         WorkspaceMetadataCacheBox.shared.update(from: collected, for: normalizedId)
         if let id = normalizedId {
-            filesByConversation[id] = collected
+            if filesByConversation[id] != collected {
+                filesByConversation[id] = collected
+            }
         } else {
-            legacyFiles = collected
+            if legacyFiles != collected {
+                legacyFiles = collected
+            }
         }
     }
 
