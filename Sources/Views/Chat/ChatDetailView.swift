@@ -531,7 +531,7 @@ struct ChatDetailView: View {
                         onOpenToolsSheet: { showingToolsSheet = true },
                         onOpenContextSheet: { showingContextSheet = true },
                         onPreviewAttachment: { previewingAttachment = $0 },
-                        onRefreshContextBaseline: { refreshContextTokensNow() }
+                        onRefreshContextBaseline: { scheduleContextTokensRefresh() }
                     )
                 }
                 .frame(width: viewportWidth)
