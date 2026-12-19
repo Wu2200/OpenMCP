@@ -114,6 +114,19 @@ final class ContextTokenStore: ObservableObject {
         let extraSystemNotice: String?
     }
 
+    private struct DraftBaseSnapshot {
+        let baseTotal: Int
+        let systemAndToolsTokens: Int
+        let historyTokens: Int
+        let toolSchemaTokens: Int
+        let inputBudgetTokens: Int
+        let contextWindowTokens: Int
+        let isServerAnchored: Bool
+        let didPrune: Bool
+        let modelName: String
+        let calibrationRatio: Double
+    }
+
     @Published private(set) var entries: [String: Entry]
 
     private let entriesStorageKey = "OpenMCP_ContextTokenEntries_v4"
@@ -122,6 +135,7 @@ final class ContextTokenStore: ObservableObject {
     private var calibrationRatios: [String: Double]
     private var exactAnchors: [String: ExactAnchor] = [:]
     private var liveBaselines: [String: LiveRequestBaseline] = [:]
+    private var draftBases: [String: DraftBaseSnapshot] = [:]
     private var cachedToolContext: CachedToolContext? = nil
     private var pendingPersistTask: Task<Void, Never>? = nil
 
@@ -170,19 +184,6 @@ final class ContextTokenStore: ObservableObject {
         let contextLimit = ContextPruner.effectiveContextLimit(for: effectiveSettings)
         let inputBudget = ContextPruner.inputBudgetTokens(for: contextLimit)
         let serversFP = serversFingerprint(servers)
-
-        let toolInfo: (schemaTokens: Int, extraNotice: String?) = {
-            if let overrideTools {
-                return (ContextPruner.toolSchemaTokens(overrideTools), overrideExtraNotice)
-            }
-            return resolvedToolContext(
-                conversationId: conversation.id,
-                servers: servers,
-                serversFP: serversFP,
-                inputBudget: inputBudget
-            )
-        }()
-
         let modelMessages = conversation.effectiveModelMessages
         let workingMessages: [ChatMessage] = {
             guard let liveId = liveAssistantMessageId, !liveAssistantText.isEmpty else {
@@ -226,6 +227,18 @@ final class ContextTokenStore: ObservableObject {
 
             let baseTotal = anchor.promptTokens + anchor.postStepDeltaTokens
             let historyTokens = max(0, baseTotal - anchor.systemAndToolsTokens)
+            draftBases[conversation.id] = DraftBaseSnapshot(
+                baseTotal: max(0, baseTotal),
+                systemAndToolsTokens: anchor.systemAndToolsTokens,
+                historyTokens: historyTokens,
+                toolSchemaTokens: anchor.toolSchemaTokens,
+                inputBudgetTokens: anchor.inputBudgetTokens,
+                contextWindowTokens: anchor.contextWindowTokens,
+                isServerAnchored: true,
+                didPrune: anchor.didPrune,
+                modelName: effectiveSettings.modelName,
+                calibrationRatio: ratio
+            )
             let entry = Entry(
                 count: max(0, baseTotal + draftTokens),
                 contextWindowTokens: anchor.contextWindowTokens,
@@ -242,6 +255,18 @@ final class ContextTokenStore: ObservableObject {
             setEntry(entry, for: conversation.id, persistChanges: persistChanges)
             return
         }
+
+        let toolInfo: (schemaTokens: Int, extraNotice: String?) = {
+            if let overrideTools {
+                return (ContextPruner.toolSchemaTokens(overrideTools), overrideExtraNotice)
+            }
+            return resolvedToolContext(
+                conversationId: conversation.id,
+                servers: servers,
+                serversFP: serversFP,
+                inputBudget: inputBudget
+            )
+        }()
 
         if exactAnchors[conversation.id] != nil && liveAssistantMessageId == nil && overrideTools == nil {
             exactAnchors.removeValue(forKey: conversation.id)
@@ -260,7 +285,23 @@ final class ContextTokenStore: ObservableObject {
         let calibratedHistory = Int(round(Double(breakdown.historyTokens) * ratio))
         let calibratedDraft = Int(round(Double(breakdown.draftTokens) * ratio))
         let calibratedToolSchema = Int(round(Double(breakdown.toolSchemaTokens) * ratio))
-        let total = max(0, calibratedSystem + calibratedHistory + calibratedDraft)
+        let baseTotal = max(0, calibratedSystem + calibratedHistory)
+        let total = max(0, baseTotal + calibratedDraft)
+
+        if liveAssistantMessageId == nil && overrideTools == nil {
+            draftBases[conversation.id] = DraftBaseSnapshot(
+                baseTotal: baseTotal,
+                systemAndToolsTokens: calibratedSystem,
+                historyTokens: calibratedHistory,
+                toolSchemaTokens: calibratedToolSchema,
+                inputBudgetTokens: breakdown.inputBudgetTokens,
+                contextWindowTokens: breakdown.contextWindowTokens,
+                isServerAnchored: false,
+                didPrune: breakdown.didPrune,
+                modelName: effectiveSettings.modelName,
+                calibrationRatio: ratio
+            )
+        }
 
         let entry = Entry(
             count: total,
@@ -276,6 +317,45 @@ final class ContextTokenStore: ObservableObject {
             calibrationRatio: ratio
         )
         setEntry(entry, for: conversation.id, persistChanges: persistChanges)
+    }
+
+    @discardableResult
+    func updateDraft(
+        conversationId: String,
+        draftText: String,
+        draftAttachments: [ChatAttachment] = []
+    ) -> Bool {
+        guard let base = draftBases[conversationId] else { return false }
+        let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !trimmedDraft.isEmpty || !draftAttachments.isEmpty
+        let draftTokens: Int
+        if hasDraft {
+            let draftMsg = ChatMessage(
+                id: "__openmcp_draft__",
+                role: .user,
+                content: trimmedDraft,
+                attachments: draftAttachments.isEmpty ? nil : draftAttachments
+            )
+            draftTokens = Int(round(Double(ContextPruner.estimatedTokens(for: draftMsg)) * base.calibrationRatio))
+        } else {
+            draftTokens = 0
+        }
+
+        let entry = Entry(
+            count: max(0, base.baseTotal + draftTokens),
+            contextWindowTokens: base.contextWindowTokens,
+            inputBudgetTokens: base.inputBudgetTokens,
+            systemAndToolsTokens: base.systemAndToolsTokens,
+            historyTokens: base.historyTokens,
+            draftTokens: draftTokens,
+            toolSchemaTokens: base.toolSchemaTokens,
+            isEstimated: hasDraft || !base.isServerAnchored,
+            didPrune: base.didPrune,
+            modelName: base.modelName,
+            calibrationRatio: base.calibrationRatio
+        )
+        setEntry(entry, for: conversationId, persistChanges: false)
+        return true
     }
 
     func handleRequestPrepared(
@@ -441,6 +521,19 @@ final class ContextTokenStore: ObservableObject {
             )
         }
 
+        draftBases[conversationId] = DraftBaseSnapshot(
+            baseTotal: max(0, total),
+            systemAndToolsTokens: systemTokens,
+            historyTokens: historyTokens,
+            toolSchemaTokens: toolSchemaTokens,
+            inputBudgetTokens: baseline?.inputBudgetTokens ?? inputBudget,
+            contextWindowTokens: baseline?.contextWindowTokens ?? contextLimit,
+            isServerAnchored: true,
+            didPrune: baseline?.didPrune ?? false,
+            modelName: settings.modelName,
+            calibrationRatio: ratio
+        )
+
         let entry = Entry(
             count: total,
             contextWindowTokens: baseline?.contextWindowTokens ?? contextLimit,
@@ -497,6 +590,7 @@ final class ContextTokenStore: ObservableObject {
     func remove(_ conversationId: String) {
         exactAnchors.removeValue(forKey: conversationId)
         liveBaselines.removeValue(forKey: conversationId)
+        draftBases.removeValue(forKey: conversationId)
         guard entries.removeValue(forKey: conversationId) != nil else { return }
         schedulePersist()
     }
