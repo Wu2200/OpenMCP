@@ -166,6 +166,15 @@ final class ContextTokenStore: ObservableObject {
         return calibrationRatios[key] ?? 1.0
     }
 
+    func resetCalibrationRatio(for settings: OpenAISettings, conversationId: String? = nil) {
+        let key = modelKey(for: settings)
+        calibrationRatios.removeValue(forKey: key)
+        if let conversationId, exactAnchors[conversationId]?.modelKey == key {
+            exactAnchors.removeValue(forKey: conversationId)
+        }
+        persistNow()
+    }
+
     func refreshBaseline(
         conversation: Conversation,
         settings: OpenAISettings,
