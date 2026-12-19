@@ -202,15 +202,27 @@ final class ChatTurnProjectionStore: ObservableObject {
         }
 
         let stamp = QuickStamp(conv)
-        guard stamp != lastStamp else { return }
-        lastStamp = stamp
+        let messagesChanged = (stamp != lastStamp)
+        let metadataChanged = conversationTitle != conv.title
+            || selectedProfileId != conv.selectedProfileId
+            || selectedModelName != conv.selectedModelName
+            || customSystemPrompt != conv.customSystemPrompt
+            || rawMessageCount != conv.messages.count
+            || compactionCheckpoint != conv.compactionCheckpoint
+        guard messagesChanged || metadataChanged else { return }
 
-        let projectedTurns: [MessageDisplayTurn]
-        if let cached = Self.projectionCache[conversationId], cached.stamp == stamp {
-            projectedTurns = cached.turns
+        let projectedTurns: [MessageDisplayTurn]?
+        if messagesChanged {
+            lastStamp = stamp
+            if let cached = Self.projectionCache[conversationId], cached.stamp == stamp {
+                projectedTurns = cached.turns
+            } else {
+                let computed = Self.project(conv.messages)
+                Self.storeCache(conversationId: conversationId, stamp: stamp, turns: computed)
+                projectedTurns = computed
+            }
         } else {
-            projectedTurns = Self.project(conv.messages)
-            Self.storeCache(conversationId: conversationId, stamp: stamp, turns: projectedTurns)
+            projectedTurns = nil
         }
 
         var transaction = Transaction()
@@ -234,7 +246,7 @@ final class ChatTurnProjectionStore: ObservableObject {
             if compactionCheckpoint != conv.compactionCheckpoint {
                 compactionCheckpoint = conv.compactionCheckpoint
             }
-            if turns != projectedTurns {
+            if let projectedTurns, turns != projectedTurns {
                 turns = projectedTurns
                 turnsRevision &+= 1
             }
