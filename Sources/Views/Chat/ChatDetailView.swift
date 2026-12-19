@@ -166,6 +166,7 @@ struct ChatDetailView: View {
     @State private var liveCompletedTaskPlanTurnId: String? = nil
     @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
     @State private var initialSyncTask: Task<Void, Never>? = nil
+    @State private var isContentReady: Bool
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
@@ -173,8 +174,35 @@ struct ChatDetailView: View {
 
     init(conversationId: String) {
         self.conversationId = conversationId
-        self._coordinator = ObservedObject(wrappedValue: AgentCoordinator.coordinator(for: conversationId))
+        let coord = AgentCoordinator.coordinator(for: conversationId)
+        self._coordinator = ObservedObject(wrappedValue: coord)
         self._turnProjection = StateObject(wrappedValue: ChatTurnProjectionStore(conversationId: conversationId))
+        let currentTheme = DataStorage.shared.settings.currentTheme
+        let readyImmediately: Bool = {
+            if coord.isGenerating {
+                return true
+            }
+            guard let conv = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else {
+                return true
+            }
+            let assistantCount = conv.messages.reduce(0) { partial, msg in
+                partial + ((msg.role == .assistant && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 1 : 0)
+            }
+            if assistantCount <= 4 {
+                return true
+            }
+            let projected = ChatTurnProjectionStore.project(conv.messages)
+            let assistantContents = projected
+                .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map(\.content)
+            if assistantContents.count <= 3 {
+                return true
+            }
+            return assistantContents.allSatisfy {
+                MarkdownRenderCache.shared.hasCachedSegments(for: $0, theme: currentTheme, conversationId: conversationId)
+            }
+        }()
+        self._isContentReady = State(initialValue: readyImmediately)
         UserDefaults.standard.removeObject(forKey: "chatLayoutDiagnosticsEnabled")
     }
 
@@ -275,7 +303,21 @@ struct ChatDetailView: View {
 
                 VStack(spacing: 0) {
                     ZStack(alignment: .bottomTrailing) {
-                        if turns.isEmpty && !coordinator.isGenerating && coordinator.errorMessage == nil {
+                        if !isContentReady && !turns.isEmpty {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .controlSize(.regular)
+                                    .tint(theme.accent)
+                                Text("正在加载对话…")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundColor(theme.secondaryText)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                handleBackgroundTap()
+                            }
+                        } else if turns.isEmpty && !coordinator.isGenerating && coordinator.errorMessage == nil {
                             ScrollView(.vertical, showsIndicators: true) {
                                 emptyConversationHero
                                     .padding(.horizontal, 14)
@@ -312,7 +354,7 @@ struct ChatDetailView: View {
                         .frame(width: viewportWidth, height: 12)
                         .allowsHitTesting(false)
 
-                        if !turns.isEmpty {
+                        if isContentReady && !turns.isEmpty {
                             ScrollToBottomFloatingButton(
                                 followState: scrollFollowState,
                                 theme: theme,
@@ -516,9 +558,30 @@ struct ChatDetailView: View {
                 coordinator.streamingState.setUserScrolling(false)
                 initialSyncTask?.cancel()
                 let convId = conversationId
+                let needsPrewarm = !isContentReady
+                let contentsToPrewarm = needsPrewarm
+                    ? turnProjection.turns
+                        .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        .map(\.content)
+                    : []
+                let prewarmTheme = theme
                 initialSyncTask = Task { @MainActor in
+                    if needsPrewarm {
+                        await Task.detached(priority: .userInitiated) {
+                            for content in contentsToPrewarm {
+                                if Task.isCancelled { return }
+                                MarkdownRenderCache.shared.prewarm(
+                                    content: content,
+                                    theme: prewarmTheme,
+                                    conversationId: convId
+                                )
+                            }
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        isContentReady = true
+                    }
                     // 等待导航推入动画流畅完成后再扫描磁盘与重算上下文，避免卡住进对话首帧
-                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled else { return }
                     await LocalWorkspaceManager.shared.refreshFilesInBackground(for: convId)
                     guard !Task.isCancelled else { return }
