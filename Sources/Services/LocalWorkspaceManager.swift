@@ -916,11 +916,103 @@ final class LocalWorkspaceManager: ObservableObject {
         let replaceAll: Bool
     }
 
+    private static func truncateLinePreview(_ line: String, maxChars: Int = 140) -> String {
+        line.count > maxChars ? String(line.prefix(maxChars)) + "…" : line
+    }
+
+    private static func closestSnippetHint(for target: String, in content: String) -> String? {
+        let fileLines = content.components(separatedBy: "\n")
+        guard !fileLines.isEmpty else { return nil }
+        let targetLines = target
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !targetLines.isEmpty else { return nil }
+
+        let targetSet = Set(targetLines)
+        let firstAnchor = targetLines[0]
+        var bestIndex: Int? = nil
+        var bestScore = 0
+
+        for idx in fileLines.indices {
+            let trimmed = fileLines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var score = 0
+            if trimmed == firstAnchor {
+                score += 10
+            } else if firstAnchor.count >= 4 && (trimmed.contains(firstAnchor) || firstAnchor.contains(trimmed)) {
+                score += 6
+            } else if targetSet.contains(trimmed) {
+                score += 4
+            } else {
+                continue
+            }
+
+            let windowEnd = min(fileLines.count, idx + min(12, targetLines.count + 3))
+            if windowEnd > idx + 1 {
+                for j in (idx + 1)..<windowEnd {
+                    let cand = fileLines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cand.isEmpty && targetSet.contains(cand) {
+                        score += 3
+                    }
+                }
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestIndex = idx
+            }
+        }
+
+        guard let anchorIdx = bestIndex else { return nil }
+        let start = max(0, anchorIdx - 1)
+        let end = min(fileLines.count - 1, anchorIdx + min(4, max(2, targetLines.count)))
+        var previewLines: [String] = []
+        var totalChars = 0
+        for idx in start...end {
+            let lineText = "L\(idx + 1): \(truncateLinePreview(fileLines[idx], maxChars: 120))"
+            if totalChars + lineText.count > 520 && !previewLines.isEmpty {
+                break
+            }
+            previewLines.append(lineText)
+            totalChars += lineText.count + 1
+        }
+        return previewLines.isEmpty ? nil : previewLines.joined(separator: "\n")
+    }
+
+    private static func formatCompactDiffBlock(
+        oldLines: [String],
+        newLines: [String],
+        startLine: Int,
+        maxPerSide: Int = 3
+    ) -> String {
+        var parts: [String] = []
+        if !oldLines.isEmpty {
+            let slice = oldLines.prefix(maxPerSide)
+            for (offset, line) in slice.enumerated() {
+                parts.append("  - L\(startLine + offset): \(truncateLinePreview(line))")
+            }
+            if oldLines.count > maxPerSide {
+                parts.append("  - ...（其余 \(oldLines.count - maxPerSide) 行已省略）")
+            }
+        }
+        if !newLines.isEmpty {
+            let slice = newLines.prefix(maxPerSide)
+            for (offset, line) in slice.enumerated() {
+                parts.append("  + L\(startLine + offset): \(truncateLinePreview(line))")
+            }
+            if newLines.count > maxPerSide {
+                parts.append("  + ...（其余 \(newLines.count - maxPerSide) 行已省略）")
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
     private static func applyEditOperation(
         _ op: EditOperation,
         to updated: inout String,
         normalizedPath: String
-    ) throws -> String {
+    ) throws -> (summary: String, diff: String?) {
         let normalizedNew = op.newText.replacingOccurrences(of: "\r\n", with: "\n")
 
         if let oldRaw = op.oldText, !oldRaw.isEmpty {
@@ -933,10 +1025,14 @@ final class LocalWorkspaceManager: ObservableObject {
             }
 
             guard matchCount > 0 else {
+                var errMsg = "在 \(normalizedPath) 中未找到要替换的精确文本片段。请核对缩进、空格与换行后再匹配。"
+                if let hint = closestSnippetHint(for: normalizedOld, in: updated) {
+                    errMsg += "\n最接近的现有片段：\n\(hint)"
+                }
                 throw NSError(
                     domain: "LocalWorkspace",
                     code: 9,
-                    userInfo: [NSLocalizedDescriptionKey: "在 \(normalizedPath) 中未找到要替换的精确文本片段。请确认最新内容后再匹配。"]
+                    userInfo: [NSLocalizedDescriptionKey: errMsg]
                 )
             }
             if matchCount > 1 && !op.replaceAll {
@@ -949,26 +1045,30 @@ final class LocalWorkspaceManager: ObservableObject {
 
             if op.replaceAll {
                 updated = updated.replacingOccurrences(of: normalizedOld, with: normalizedNew)
-                return "替换全部 \(matchCount) 处匹配"
+                return ("替换全部 \(matchCount) 处匹配", nil)
             } else if let range = updated.range(of: normalizedOld) {
                 let prefixLines = updated[..<range.lowerBound].filter { $0 == "\n" }.count + 1
                 updated.replaceSubrange(range, with: normalizedNew)
-                let oldLineCount = Self.countLines(in: normalizedOld)
-                let newLineCount = normalizedNew.isEmpty ? 0 : Self.countLines(in: normalizedNew)
-                return "第 \(prefixLines) 行附近（原 \(oldLineCount) 行 -> 新 \(newLineCount) 行）"
+                let oldLines = normalizedOld.components(separatedBy: "\n")
+                let newLines = normalizedNew.isEmpty ? [] : normalizedNew.components(separatedBy: "\n")
+                let diff = formatCompactDiffBlock(oldLines: oldLines, newLines: newLines, startLine: prefixLines)
+                return ("第 \(prefixLines) 行附近（原 \(oldLines.count) 行 -> 新 \(newLines.count) 行）", diff.isEmpty ? nil : diff)
             }
-            return ""
+            return ("", nil)
         } else if let sLine = op.startLine {
             var lines = updated.components(separatedBy: "\n")
             let total = lines.count
             let clampedStart = max(1, min(sLine, total + 1))
             let effectiveEnd = op.endLine ?? clampedStart
             let summary: String
+            let diff: String?
 
             if effectiveEnd == clampedStart - 1 {
                 let insertLines = normalizedNew.isEmpty ? [] : normalizedNew.components(separatedBy: "\n")
                 lines.insert(contentsOf: insertLines, at: clampedStart - 1)
                 summary = "在第 \(clampedStart) 行前插入 \(insertLines.count) 行"
+                let d = formatCompactDiffBlock(oldLines: [], newLines: insertLines, startLine: clampedStart)
+                diff = d.isEmpty ? nil : d
             } else {
                 guard clampedStart <= total, effectiveEnd >= clampedStart, effectiveEnd <= total else {
                     throw NSError(
@@ -977,12 +1077,15 @@ final class LocalWorkspaceManager: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey: "行号范围 L\(sLine)-L\(effectiveEnd) 超出文件总行数 \(total)"]
                     )
                 }
+                let removedLines = Array(lines[(clampedStart - 1)..<effectiveEnd])
                 let replacementLines = normalizedNew.isEmpty ? [] : normalizedNew.components(separatedBy: "\n")
                 lines.replaceSubrange((clampedStart - 1)..<effectiveEnd, with: replacementLines)
                 summary = "替换第 \(clampedStart)-\(effectiveEnd) 行（新 \(replacementLines.count) 行）"
+                let d = formatCompactDiffBlock(oldLines: removedLines, newLines: replacementLines, startLine: clampedStart)
+                diff = d.isEmpty ? nil : d
             }
             updated = lines.joined(separator: "\n")
-            return summary
+            return (summary, diff)
         } else {
             throw NSError(
                 domain: "LocalWorkspace",
@@ -1029,13 +1132,23 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var updated = original.replacingOccurrences(of: "\r\n", with: "\n")
         var summaries: [String] = []
+        var diffBlocks: [String] = []
+        var diffCharBudget = 1_800
         summaries.reserveCapacity(operations.count)
 
         for (idx, op) in operations.enumerated() {
             do {
-                let summary = try Self.applyEditOperation(op, to: &updated, normalizedPath: normalized)
-                if !summary.isEmpty {
-                    summaries.append(summary)
+                let result = try Self.applyEditOperation(op, to: &updated, normalizedPath: normalized)
+                if !result.summary.isEmpty {
+                    summaries.append(result.summary)
+                }
+                if let diff = result.diff, diffCharBudget > 0 {
+                    let header = operations.count > 1 ? "[第 \(idx + 1) 处]" : nil
+                    let block = header.map { "\($0)\n\(diff)" } ?? diff
+                    if block.count <= diffCharBudget || diffBlocks.isEmpty {
+                        diffBlocks.append(block)
+                        diffCharBudget -= block.count
+                    }
                 }
             } catch {
                 if operations.count > 1 {
@@ -1050,10 +1163,16 @@ final class LocalWorkspaceManager: ObservableObject {
         }
 
         let saved = try saveFile(relativePath: normalized, content: updated, conversationId: normalizedId)
+        let baseMessage: String
         if operations.count > 1 {
-            return "已批量原地修改 \(saved.relativePath)（共 \(operations.count) 处：\(summaries.joined(separator: "；"))）。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
+            baseMessage = "已批量原地修改 \(saved.relativePath)（共 \(operations.count) 处：\(summaries.joined(separator: "；"))）。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
+        } else {
+            baseMessage = "已原地修改 \(saved.relativePath)：\(summaries.first ?? "")。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
         }
-        return "已原地修改 \(saved.relativePath)：\(summaries.first ?? "")。当前文件共 \(saved.lineCount) 行（\(saved.formattedByteSize)）。"
+        guard !diffBlocks.isEmpty else {
+            return baseMessage
+        }
+        return baseMessage + "\n变更预览：\n" + diffBlocks.joined(separator: "\n")
     }
 
     func catalogNotice(for conversationId: String? = nil, inputBudgetTokens: Int = 128_000) -> String? {
