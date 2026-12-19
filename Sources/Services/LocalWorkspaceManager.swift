@@ -69,7 +69,8 @@ private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
                 relativePath: item.relativePath,
                 name: item.name,
                 lineCount: item.lineCount,
-                fileSize: item.fileSize
+                fileSize: item.fileSize,
+                updatedAt: item.updatedAt
             )
             nextMap[item.relativePath] = entry
             nextList.append(entry)
