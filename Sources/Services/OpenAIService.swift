@@ -1793,10 +1793,14 @@ class OpenAIService {
     }
 
     private func contextInputTokenCount(from usage: [String: Any]) -> Int? {
-        let base = (usage["prompt_tokens"] ?? usage["input_tokens"]).flatMap(tokenCount) ?? 0
+        // OpenAI 格式的 prompt_tokens 通常已包含缓存 token；仅在 Anthropic 的 input_tokens 格式下才叠加 cache_read/creation
+        if let promptCount = usage["prompt_tokens"].flatMap(tokenCount), promptCount > 0 {
+            return promptCount
+        }
+        let inputBase = usage["input_tokens"].flatMap(tokenCount) ?? 0
         let cacheRead = usage["cache_read_input_tokens"].flatMap(tokenCount) ?? 0
         let cacheCreate = usage["cache_creation_input_tokens"].flatMap(tokenCount) ?? 0
-        let total = base + cacheRead + cacheCreate
+        let total = inputBase + cacheRead + cacheCreate
         return total > 0 ? total : nil
     }
 
