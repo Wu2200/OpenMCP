@@ -815,32 +815,32 @@ struct ChatDetailView: View {
             }
             .onChange(of: turnProjection.turns) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokensNow()
+                    scheduleContextTokensRefresh()
                 }
             }
             .onChange(of: effectiveSettings.activeProfileId) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokensNow()
+                    scheduleContextTokensRefresh()
                 }
             }
             .onChange(of: effectiveSettings.modelName) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokensNow()
+                    scheduleContextTokensRefresh()
                 }
             }
             .onChange(of: effectiveSettings.contextWindowTokens) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokensNow()
+                    scheduleContextTokensRefresh()
                 }
             }
             .onChange(of: effectiveSettings.systemPrompt) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokensNow()
+                    scheduleContextTokensRefresh()
                 }
             }
             .onChange(of: workspace.servers) { _ in
                 if !coordinator.isGenerating {
-                    refreshContextTokensNow()
+                    scheduleContextTokensRefresh()
                 }
             }
             .onChange(of: pendingAttachments) { _ in
@@ -850,7 +850,7 @@ struct ChatDetailView: View {
                         draftText: composerState.text,
                         draftAttachments: pendingAttachments
                     ) {
-                        refreshContextTokensNow()
+                        scheduleContextTokensRefresh()
                     }
                 }
             }
