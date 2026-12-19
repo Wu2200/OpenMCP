@@ -135,6 +135,92 @@ private final class ChatComposerState: ObservableObject {
     @Published var text: String = ""
 }
 
+private struct ChatLoadingSkeletonView: View {
+    let theme: AppThemePalette
+    @State private var shimmerPhase: CGFloat = -1.1
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(280, geo.size.width)
+            let baseFill = theme.isDark ? Color.white.opacity(0.065) : Color.black.opacity(0.055)
+            let userFill = theme.accent.opacity(theme.isDark ? 0.16 : 0.10)
+            let shimmerHighlight = theme.isDark ? Color.white.opacity(0.08) : Color.white.opacity(0.5)
+
+            ZStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 20) {
+                    skeletonUserBubble(width: min(210, w * 0.56), height: 42, fill: userFill)
+                    skeletonAssistantBlock(width: w - 28, lineWidths: [0.92, 0.84, 0.62], fill: baseFill)
+                    skeletonUserBubble(width: min(170, w * 0.44), height: 38, fill: userFill)
+                    skeletonAssistantBlock(width: w - 28, lineWidths: [0.88, 0.96, 0.78, 0.45], fill: baseFill)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 18)
+                .overlay(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: shimmerHighlight, location: 0.5),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: w * 0.62)
+                    .offset(x: shimmerPhase * w)
+                    .allowsHitTesting(false)
+                )
+                .clipped()
+
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(theme.accent)
+                    Text("正在准备对话…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.secondaryText)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(theme.cardBackground.opacity(0.92))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(theme.border, lineWidth: 1)
+                )
+                .padding(.bottom, 22)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                shimmerPhase = -0.8
+                withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                    shimmerPhase = 0.85
+                }
+            }
+        }
+    }
+
+    private func skeletonUserBubble(width: CGFloat, height: CGFloat, fill: Color) -> some View {
+        HStack {
+            Spacer(minLength: 0)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(fill)
+                .frame(width: width, height: height)
+        }
+    }
+
+    private func skeletonAssistantBlock(width: CGFloat, lineWidths: [CGFloat], fill: Color) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(lineWidths.enumerated()), id: \.offset) { idx, ratio in
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(fill)
+                    .frame(width: max(80, width * ratio), height: idx == 0 ? 15 : 13)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct ChatDetailView: View {
     let conversationId: String
     @ObservedObject private var coordinator: AgentCoordinator
@@ -166,7 +252,8 @@ struct ChatDetailView: View {
     @State private var liveCompletedTaskPlanTurnId: String? = nil
     @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
     @State private var initialSyncTask: Task<Void, Never>? = nil
-    @State private var isContentReady: Bool
+    @State private var isTableMounted: Bool
+    @State private var isTableRevealed: Bool
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
@@ -182,17 +269,8 @@ struct ChatDetailView: View {
             if coord.isGenerating {
                 return true
             }
-            guard let conv = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else {
-                return true
-            }
-            let assistantCount = conv.messages.reduce(0) { partial, msg in
-                partial + ((msg.role == .assistant && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 1 : 0)
-            }
-            if assistantCount <= 4 {
-                return true
-            }
-            let projected = ChatTurnProjectionStore.project(conv.messages)
-            let assistantContents = projected
+            let turns = ChatTurnProjectionStore.cachedOrProjectedTurns(for: conversationId)
+            let assistantContents = turns
                 .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .map(\.content)
             if assistantContents.count <= 3 {
@@ -202,7 +280,8 @@ struct ChatDetailView: View {
                 MarkdownRenderCache.shared.hasCachedSegments(for: $0, theme: currentTheme, conversationId: conversationId)
             }
         }()
-        self._isContentReady = State(initialValue: readyImmediately)
+        self._isTableMounted = State(initialValue: readyImmediately)
+        self._isTableRevealed = State(initialValue: readyImmediately)
         UserDefaults.standard.removeObject(forKey: "chatLayoutDiagnosticsEnabled")
     }
 
@@ -303,21 +382,7 @@ struct ChatDetailView: View {
 
                 VStack(spacing: 0) {
                     ZStack(alignment: .bottomTrailing) {
-                        if !isContentReady && !turns.isEmpty {
-                            VStack(spacing: 12) {
-                                ProgressView()
-                                    .controlSize(.regular)
-                                    .tint(theme.accent)
-                                Text("正在加载对话…")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundColor(theme.secondaryText)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                handleBackgroundTap()
-                            }
-                        } else if turns.isEmpty && !coordinator.isGenerating && coordinator.errorMessage == nil {
+                        if turns.isEmpty && !coordinator.isGenerating && coordinator.errorMessage == nil {
                             ScrollView(.vertical, showsIndicators: true) {
                                 emptyConversationHero
                                     .padding(.horizontal, 14)
@@ -339,8 +404,23 @@ struct ChatDetailView: View {
                             )
                             .scrollDismissesKeyboard(.interactively)
                         } else {
-                            chatTableView(turns: turns)
-                                .frame(width: viewportWidth)
+                            if isTableMounted {
+                                chatTableView(turns: turns)
+                                    .frame(width: viewportWidth)
+                                    .opacity(isTableRevealed ? 1 : 0)
+                                    .offset(y: isTableRevealed ? 0 : 10)
+                                    .allowsHitTesting(isTableRevealed)
+                            }
+
+                            if !isTableRevealed && !turns.isEmpty {
+                                ChatLoadingSkeletonView(theme: theme)
+                                    .frame(width: viewportWidth)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        handleBackgroundTap()
+                                    }
+                                    .transition(.opacity)
+                            }
                         }
 
                         LinearGradient(
@@ -354,7 +434,7 @@ struct ChatDetailView: View {
                         .frame(width: viewportWidth, height: 12)
                         .allowsHitTesting(false)
 
-                        if isContentReady && !turns.isEmpty {
+                        if isTableRevealed && !turns.isEmpty {
                             ScrollToBottomFloatingButton(
                                 followState: scrollFollowState,
                                 theme: theme,
@@ -364,6 +444,7 @@ struct ChatDetailView: View {
                             )
                             .padding(.trailing, 14)
                             .padding(.bottom, 8)
+                            .transition(.opacity)
                         }
                     }
                     .frame(width: viewportWidth)
@@ -548,8 +629,18 @@ struct ChatDetailView: View {
             },
             onDismissKeyboard: {
                 dismissKeyboard()
+            },
+            onInitialPlacementReady: {
+                revealTableIfNeeded()
             }
         )
+    }
+
+    private func revealTableIfNeeded() {
+        guard !isTableRevealed else { return }
+        withAnimation(.easeOut(duration: 0.26)) {
+            isTableRevealed = true
+        }
     }
 
     private func attachContextObservers<Content: View>(to content: Content) -> some View {
@@ -558,11 +649,14 @@ struct ChatDetailView: View {
                 coordinator.streamingState.setUserScrolling(false)
                 initialSyncTask?.cancel()
                 let convId = conversationId
-                let needsPrewarm = !isContentReady
-                let contentsToPrewarm = needsPrewarm
-                    ? turnProjection.turns
-                        .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                        .map(\.content)
+                let needsPrewarm = !isTableMounted
+                let contentsToPrewarm: [String] = needsPrewarm
+                    ? Array(
+                        turnProjection.turns
+                            .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                            .map(\.content)
+                            .reversed()
+                    )
                     : []
                 let prewarmTheme = theme
                 initialSyncTask = Task { @MainActor in
@@ -578,7 +672,13 @@ struct ChatDetailView: View {
                             }
                         }.value
                         guard !Task.isCancelled else { return }
-                        isContentReady = true
+                        isTableMounted = true
+                        // 兜底等待初始排版回调，确保表格在骨架屏背后完成定位后再平滑淡入
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        guard !Task.isCancelled else { return }
+                        revealTableIfNeeded()
+                    } else if !isTableRevealed {
+                        revealTableIfNeeded()
                     }
                     // 等待导航推入动画流畅完成后再扫描磁盘与重算上下文，避免卡住进对话首帧
                     try? await Task.sleep(nanoseconds: 250_000_000)
@@ -642,6 +742,10 @@ struct ChatDetailView: View {
             }
             .onChange(of: coordinator.isGenerating) { isGenerating in
                 if isGenerating {
+                    if !isTableMounted {
+                        isTableMounted = true
+                    }
+                    revealTableIfNeeded()
                     taskPlanAutoDismissTask?.cancel()
                     taskPlanAutoDismissTask = nil
                     liveCompletedTaskPlanTurnId = nil
