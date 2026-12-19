@@ -83,6 +83,10 @@ private final class WorkspaceMetadataCacheBox: @unchecked Sendable {
         let (nextMap, nextList) = Self.makeMaps(from: items)
         lock.lock()
         var bucket = buckets[key] ?? ScopeBucket()
+        if bucket.hasPopulated && bucket.orderedEntries == nextList {
+            lock.unlock()
+            return
+        }
         bucket.entriesByPath = nextMap
         bucket.orderedEntries = nextList
         bucket.hasPopulated = true
