@@ -255,6 +255,7 @@ struct ChatDetailView: View {
     private static let loadMoreTurnStep = 8
 
     @State private var initialSyncTask: Task<Void, Never>? = nil
+    @State private var contextRefreshTask: Task<Void, Never>? = nil
     @State private var loadMoreTask: Task<Void, Never>? = nil
     @State private var backgroundWarmTask: Task<Void, Never>? = nil
     @State private var visibleTurnLimit: Int = ChatDetailView.initialTurnWindow
