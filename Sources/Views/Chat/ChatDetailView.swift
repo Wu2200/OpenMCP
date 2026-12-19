@@ -165,6 +165,7 @@ struct ChatDetailView: View {
     @State private var dismissedTaskPlanTurnId: String? = nil
     @State private var liveCompletedTaskPlanTurnId: String? = nil
     @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
+    @State private var initialSyncTask: Task<Void, Never>? = nil
     @StateObject private var scrollFollowState = ChatScrollFollowState()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var inspectorBridge = ChatTableInspectorBridge()
@@ -513,10 +514,20 @@ struct ChatDetailView: View {
         content
             .onAppear {
                 coordinator.streamingState.setUserScrolling(false)
-                LocalWorkspaceManager.shared.refreshFiles(for: conversationId)
-                refreshContextTokensNow()
+                initialSyncTask?.cancel()
+                let convId = conversationId
+                initialSyncTask = Task { @MainActor in
+                    // 等待导航推入动画流畅完成后再扫描磁盘与重算上下文，避免卡住进对话首帧
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled else { return }
+                    await LocalWorkspaceManager.shared.refreshFilesInBackground(for: convId)
+                    guard !Task.isCancelled else { return }
+                    refreshContextTokensNow()
+                }
             }
             .onDisappear {
+                initialSyncTask?.cancel()
+                initialSyncTask = nil
                 taskPlanAutoDismissTask?.cancel()
                 taskPlanAutoDismissTask = nil
                 liveCompletedTaskPlanTurnId = nil
