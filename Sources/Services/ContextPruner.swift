@@ -27,8 +27,14 @@ enum ContextPruner {
     private static let consumedToolResultNotice = "[该工具结果已被后续回答处理；因上下文压力，仅保留首尾片段。]"
     private static let toolTruncationNotice = "[工具结果因上下文预算截短；完整结果仍保留在本地聊天记录中。]"
     private static let messageTruncationNotice = "[消息内容因上下文预算截短；完整内容仍保留在本地聊天记录中。]"
+    private struct LargeTextTokenEntry {
+        let source: String
+        let tokens: Int
+    }
     private static let messageTokenCacheLock = NSLock()
     private static var messageTokenCache: [String: Int] = [:]
+    private static let largeTextTokenCacheLock = NSLock()
+    private static var largeTextTokenCache: [String: LargeTextTokenEntry] = [:]
 
     private enum TextField {
         case content
@@ -606,6 +612,21 @@ enum ContextPruner {
     }
 
     static func estimatedTokenCount(_ text: String) -> Int {
+        let byteCount = text.utf8.count
+        let cacheKey: String?
+        if byteCount >= 256 {
+            let key = "\(byteCount)_\(text.hashValue)"
+            largeTextTokenCacheLock.lock()
+            if let cached = largeTextTokenCache[key], cached.source == text {
+                largeTextTokenCacheLock.unlock()
+                return cached.tokens
+            }
+            largeTextTokenCacheLock.unlock()
+            cacheKey = key
+        } else {
+            cacheKey = nil
+        }
+
         var tokens = 0
         var asciiWordRun = 0
         var punctRun = 0
@@ -677,6 +698,14 @@ enum ContextPruner {
         flushPunct()
         flushNonASCII()
         flushIndent()
+        if let cacheKey {
+            largeTextTokenCacheLock.lock()
+            if largeTextTokenCache.count >= 32 {
+                largeTextTokenCache.removeAll(keepingCapacity: true)
+            }
+            largeTextTokenCache[cacheKey] = LargeTextTokenEntry(source: text, tokens: tokens)
+            largeTextTokenCacheLock.unlock()
+        }
         return tokens
     }
 
