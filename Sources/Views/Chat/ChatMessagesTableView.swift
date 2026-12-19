@@ -149,6 +149,77 @@ enum ChatListRowItem: Identifiable, Equatable {
 }
 
 enum ChatListRowBuilder {
+    private struct CacheKey: Equatable {
+        let conversationId: String?
+        let turnsRevision: Int
+        let droppedTrailingEmpty: Bool
+        let workspaceVersion: Int
+        let backgroundHex: String
+        let accentHex: String
+        let isGenerating: Bool
+        let editingTurnId: String?
+        let statusText: String
+        let thinkingStartTime: Date?
+        let errorMessage: String?
+        let compactionId: String?
+        let compactionSummaryByteCount: Int
+        let isCompactionExpanded: Bool
+    }
+
+    @MainActor private static var lastCacheKey: CacheKey? = nil
+    @MainActor private static var lastCachedItems: [ChatListRowItem] = []
+
+    @MainActor
+    static func buildCached(
+        turns: [MessageDisplayTurn],
+        turnsRevision: Int,
+        droppedTrailingEmpty: Bool,
+        theme: AppThemePalette,
+        isGenerating: Bool,
+        editingTurnId: String?,
+        statusText: String,
+        thinkingStartTime: Date?,
+        errorMessage: String?,
+        conversationId: String? = nil,
+        compactionCheckpoint: CompactionCheckpoint? = nil,
+        isCompactionExpanded: Bool = false
+    ) -> [ChatListRowItem] {
+        let key = CacheKey(
+            conversationId: conversationId,
+            turnsRevision: turnsRevision,
+            droppedTrailingEmpty: droppedTrailingEmpty,
+            workspaceVersion: LocalWorkspaceManager.workspaceVersion(for: conversationId),
+            backgroundHex: theme.backgroundHex,
+            accentHex: theme.accentHex,
+            isGenerating: isGenerating,
+            editingTurnId: editingTurnId,
+            statusText: statusText,
+            thinkingStartTime: thinkingStartTime,
+            errorMessage: errorMessage,
+            compactionId: compactionCheckpoint?.id,
+            compactionSummaryByteCount: compactionCheckpoint?.summaryContent.utf8.count ?? 0,
+            isCompactionExpanded: isCompactionExpanded
+        )
+        if lastCacheKey == key {
+            return lastCachedItems
+        }
+        let items = build(
+            turns: turns,
+            theme: theme,
+            isGenerating: isGenerating,
+            editingTurnId: editingTurnId,
+            statusText: statusText,
+            thinkingStartTime: thinkingStartTime,
+            errorMessage: errorMessage,
+            conversationId: conversationId,
+            compactionCheckpoint: compactionCheckpoint,
+            isCompactionExpanded: isCompactionExpanded
+        )
+        lastCacheKey = key
+        lastCachedItems = items
+        return items
+    }
+
     static func build(
         turns: [MessageDisplayTurn],
         theme: AppThemePalette,
