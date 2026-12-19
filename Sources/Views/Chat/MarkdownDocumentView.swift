@@ -315,6 +315,15 @@ final class MarkdownRenderCache {
         return parsed
     }
 
+    func hasCachedSegments(for content: String, theme: AppThemePalette, conversationId: String? = nil) -> Bool {
+        guard content.utf8.count <= 256_000 else { return false }
+        let wsScope = conversationId ?? "__legacy__"
+        let wsVer = LocalWorkspaceManager.workspaceVersion(for: conversationId)
+        let cacheKey = "\(theme.backgroundHex)|\(theme.accentHex)|ws\(wsScope)#\(wsVer)|\(content.utf8.count)|\(content.hashValue)" as NSString
+        guard let cached = segmentCache.object(forKey: cacheKey) else { return false }
+        return cached.source == content
+    }
+
     func prewarm(content: String, theme: AppThemePalette, conversationId: String? = nil) {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, content.utf8.count <= 256_000 else { return }
