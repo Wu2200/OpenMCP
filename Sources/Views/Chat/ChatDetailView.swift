@@ -251,7 +251,15 @@ struct ChatDetailView: View {
     @State private var dismissedTaskPlanTurnId: String? = nil
     @State private var liveCompletedTaskPlanTurnId: String? = nil
     @State private var taskPlanAutoDismissTask: Task<Void, Never>? = nil
+    private static let initialTurnWindow = 8
+    private static let loadMoreTurnStep = 10
+
     @State private var initialSyncTask: Task<Void, Never>? = nil
+    @State private var loadMoreTask: Task<Void, Never>? = nil
+    @State private var backgroundWarmTask: Task<Void, Never>? = nil
+    @State private var visibleTurnLimit: Int = ChatDetailView.initialTurnWindow
+    @State private var isLoadingOlderTurns: Bool = false
+    @State private var skeletonShownAt: CFTimeInterval? = nil
     @State private var isTableMounted: Bool
     @State private var isTableRevealed: Bool
     @StateObject private var scrollFollowState = ChatScrollFollowState()
@@ -269,11 +277,13 @@ struct ChatDetailView: View {
             if coord.isGenerating {
                 return true
             }
-            let turns = ChatTurnProjectionStore.cachedOrProjectedTurns(for: conversationId)
-            let assistantContents = turns
+            // 只检查首屏可见窗口（最近 8 轮），避免被几十条早期历史拖慢进对话
+            let windowTurns = ChatTurnProjectionStore.cachedOrProjectedTurns(for: conversationId)
+                .suffix(Self.initialTurnWindow)
+            let assistantContents = windowTurns
                 .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .map(\.content)
-            if assistantContents.count <= 3 {
+            if assistantContents.count <= 1 {
                 return true
             }
             return assistantContents.allSatisfy {
@@ -282,6 +292,7 @@ struct ChatDetailView: View {
         }()
         self._isTableMounted = State(initialValue: readyImmediately)
         self._isTableRevealed = State(initialValue: readyImmediately)
+        self._skeletonShownAt = State(initialValue: readyImmediately ? nil : CFAbsoluteTimeGetCurrent())
         UserDefaults.standard.removeObject(forKey: "chatLayoutDiagnosticsEnabled")
     }
 
@@ -328,14 +339,23 @@ struct ChatDetailView: View {
         return (lastTurn.id, lastTurn.taskPlanSteps)
     }
 
-    private var tableRowItems: [ChatListRowItem] {
+    private var windowedTurnsState: (turns: [MessageDisplayTurn], hiddenOlderCount: Int, droppedTrailingEmpty: Bool) {
         let rawTurns = turnProjection.turns
         let droppedTrailingEmpty = !coordinator.isGenerating && (rawTurns.last?.isCompletelyEmptyAssistantTurn == true)
-        let turns = droppedTrailingEmpty ? Array(rawTurns.dropLast()) : rawTurns
+        let allTurns = droppedTrailingEmpty ? Array(rawTurns.dropLast()) : rawTurns
+        if allTurns.count <= visibleTurnLimit {
+            return (allTurns, 0, droppedTrailingEmpty)
+        }
+        let hidden = allTurns.count - visibleTurnLimit
+        return (Array(allTurns.suffix(visibleTurnLimit)), hidden, droppedTrailingEmpty)
+    }
+
+    private var tableRowItems: [ChatListRowItem] {
+        let state = windowedTurnsState
         return ChatListRowBuilder.buildCached(
-            turns: turns,
+            turns: state.turns,
             turnsRevision: turnProjection.turnsRevision,
-            droppedTrailingEmpty: droppedTrailingEmpty,
+            droppedTrailingEmpty: state.droppedTrailingEmpty,
             theme: theme,
             isGenerating: coordinator.isGenerating,
             editingTurnId: editingTurnId,
@@ -344,7 +364,9 @@ struct ChatDetailView: View {
             errorMessage: coordinator.errorMessage,
             conversationId: conversationId,
             compactionCheckpoint: turnProjection.compactionCheckpoint,
-            isCompactionExpanded: isCompactionSummaryExpanded
+            isCompactionExpanded: isCompactionSummaryExpanded,
+            hiddenOlderTurnCount: state.hiddenOlderCount,
+            isLoadingOlderTurns: isLoadingOlderTurns
         )
     }
 
@@ -632,14 +654,100 @@ struct ChatDetailView: View {
             },
             onInitialPlacementReady: {
                 revealTableIfNeeded()
+            },
+            hasMoreHistory: windowedTurnsState.hiddenOlderCount > 0,
+            onLoadMoreHistory: {
+                loadMoreHistory()
             }
         )
     }
 
     private func revealTableIfNeeded() {
         guard !isTableRevealed else { return }
-        withAnimation(.easeOut(duration: 0.26)) {
+        if let shownAt = skeletonShownAt {
+            let elapsed = CFAbsoluteTimeGetCurrent() - shownAt
+            let minVisible: CFTimeInterval = 0.22
+            if elapsed < minVisible {
+                let remainingNs = UInt64((minVisible - elapsed) * 1_000_000_000)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: remainingNs)
+                    guard !isTableRevealed else { return }
+                    skeletonShownAt = nil
+                    withAnimation(.easeOut(duration: 0.28)) {
+                        isTableRevealed = true
+                    }
+                }
+                return
+            }
+            skeletonShownAt = nil
+        }
+        withAnimation(.easeOut(duration: 0.28)) {
             isTableRevealed = true
+        }
+    }
+
+    private func loadMoreHistory() {
+        guard !isLoadingOlderTurns else { return }
+        let all = displayTurns
+        guard all.count > visibleTurnLimit else { return }
+        isLoadingOlderTurns = true
+        let currentEnd = all.count - visibleTurnLimit
+        let nextStart = max(0, currentEnd - Self.loadMoreTurnStep)
+        let nextContents: [String] = Array(
+            all[nextStart..<currentEnd]
+                .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map(\.content)
+                .reversed()
+        )
+        let convId = conversationId
+        let warmTheme = theme
+        loadMoreTask?.cancel()
+        loadMoreTask = Task { @MainActor in
+            await Task.detached(priority: .userInitiated) {
+                for content in nextContents {
+                    if Task.isCancelled { return }
+                    MarkdownRenderCache.shared.prewarm(
+                        content: content,
+                        theme: warmTheme,
+                        conversationId: convId
+                    )
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            visibleTurnLimit += Self.loadMoreTurnStep
+            isLoadingOlderTurns = false
+            scheduleNextHistoryBatchWarm()
+        }
+    }
+
+    private func scheduleNextHistoryBatchWarm() {
+        backgroundWarmTask?.cancel()
+        let all = displayTurns
+        guard all.count > visibleTurnLimit else { return }
+        let currentEnd = all.count - visibleTurnLimit
+        let nextStart = max(0, currentEnd - Self.loadMoreTurnStep)
+        let nextContents: [String] = Array(
+            all[nextStart..<currentEnd]
+                .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map(\.content)
+                .reversed()
+        )
+        guard !nextContents.isEmpty else { return }
+        let convId = conversationId
+        let warmTheme = theme
+        backgroundWarmTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                for content in nextContents {
+                    if Task.isCancelled { return }
+                    MarkdownRenderCache.shared.prewarm(
+                        content: content,
+                        theme: warmTheme,
+                        conversationId: convId
+                    )
+                }
+            }.value
         }
     }
 
@@ -650,9 +758,11 @@ struct ChatDetailView: View {
                 initialSyncTask?.cancel()
                 let convId = conversationId
                 let needsPrewarm = !isTableMounted
+                // 只预热首屏窗口内的最近几条助手消息，进入瞬间即完成
                 let contentsToPrewarm: [String] = needsPrewarm
                     ? Array(
-                        turnProjection.turns
+                        displayTurns
+                            .suffix(Self.initialTurnWindow)
                             .filter { $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                             .map(\.content)
                             .reversed()
@@ -686,11 +796,16 @@ struct ChatDetailView: View {
                     await LocalWorkspaceManager.shared.refreshFilesInBackground(for: convId)
                     guard !Task.isCancelled else { return }
                     refreshContextTokensNow()
+                    scheduleNextHistoryBatchWarm()
                 }
             }
             .onDisappear {
                 initialSyncTask?.cancel()
                 initialSyncTask = nil
+                loadMoreTask?.cancel()
+                loadMoreTask = nil
+                backgroundWarmTask?.cancel()
+                backgroundWarmTask = nil
                 taskPlanAutoDismissTask?.cancel()
                 taskPlanAutoDismissTask = nil
                 liveCompletedTaskPlanTurnId = nil
@@ -1216,8 +1331,10 @@ struct ChatDetailView: View {
         guard !prompt.isEmpty || !attachmentsToSend.isEmpty else { return }
         composerState.text = ""
         pendingAttachments = []
-        requestScrollToBottom()
-        dismissKeyboard()
+        if windowedTurnsState.hiddenOlderCount > 0 {
+            visibleTurnLimit += 2
+        }
+        // 先乐观上屏并切到生成态，再滚动到底部并收起键盘，确保长上下文发送瞬间无感
         coordinator.startSendMessage(
             conversationId: conversationId,
             userPrompt: prompt,
@@ -1225,17 +1342,19 @@ struct ChatDetailView: View {
             settings: workspace.settings,
             servers: workspace.servers
         )
+        requestScrollToBottom()
+        dismissKeyboard()
     }
 
     private func sendSpecificPrompt(_ prompt: String) {
-        requestScrollToBottom()
-        dismissKeyboard()
         coordinator.startSendMessage(
             conversationId: conversationId,
             userPrompt: prompt,
             settings: workspace.settings,
             servers: workspace.servers
         )
+        requestScrollToBottom()
+        dismissKeyboard()
     }
 }
 
