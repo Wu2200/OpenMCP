@@ -845,4 +845,8 @@ class DataStorage: ObservableObject {
         SecureStore.remove(key: "server.\(id).token")
         SecureStore.remove(key: "server.\(id).customHeaders")
     }
+
+    func moveServers(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        servers.move(fromOffsets: offsets, toOffset: destination)
+    }
 }
