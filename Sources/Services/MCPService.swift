@@ -35,6 +35,90 @@ actor MCPService {
 
     private var sessions: [String: Session] = [:]
 
+    private static let loopbackSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    nonisolated static func isLoopbackURL(_ url: URL?) -> Bool {
+        guard let rawHost = url?.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "0.0.0.0" {
+            return true
+        }
+        return host.hasPrefix("127.")
+    }
+
+    private func urlSession(for url: URL?) -> URLSession {
+        Self.isLoopbackURL(url) ? Self.loopbackSession : URLSession.shared
+    }
+
+    nonisolated static func normalizeAuthorizationHeader(_ rawToken: String) -> String? {
+        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("bearer ") {
+            return trimmed
+        }
+        return "Bearer \(trimmed)"
+    }
+
+    nonisolated static func friendlyConnectionError(_ error: Error, url: URL) -> Error {
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain, isLoopbackURL(url) else {
+            return error
+        }
+        let host = url.host ?? "127.0.0.1"
+        let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+        switch nsErr.code {
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost:
+            return NSError(
+                domain: "MCPService",
+                code: nsErr.code,
+                userInfo: [NSLocalizedDescriptionKey: "无法连接本机 MCP 服务（\(host):\(port)），请确认目标 App 中的「MCP 服务器」开关已开启且状态为运行中，并核对地址与端口。"]
+            )
+        case NSURLErrorTimedOut:
+            return NSError(
+                domain: "MCPService",
+                code: nsErr.code,
+                userInfo: [NSLocalizedDescriptionKey: "连接本机 MCP 服务超时（\(host):\(port)），请确认服务在后台仍处于运行状态。"]
+            )
+        default:
+            return error
+        }
+    }
+
+    private func isFatalInitializeError(_ error: Error, isLoopback: Bool) -> Bool {
+        if error is CancellationError || Task.isCancelled {
+            return true
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == "MCPService" && (nsErr.code == 401 || nsErr.code == 403) {
+            return true
+        }
+        if nsErr.domain == NSURLErrorDomain {
+            if nsErr.code == NSURLErrorBadURL || nsErr.code == NSURLErrorUnsupportedURL {
+                return true
+            }
+            if isLoopback && (
+                nsErr.code == NSURLErrorCannotConnectToHost ||
+                nsErr.code == NSURLErrorTimedOut ||
+                nsErr.code == NSURLErrorNotConnectedToInternet
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func session(for server: MCPServer, url: URL) async throws -> Session {
         let token = server.token.trimmingCharacters(in: .whitespacesAndNewlines)
         if let existing = sessions[server.id],
@@ -45,7 +129,8 @@ actor MCPService {
         }
         sessions.removeValue(forKey: server.id)
 
-        let candidateVersions = ["2025-03-26", "2024-11-05"]
+        let isLoopback = Self.isLoopbackURL(url)
+        let candidateVersions = Self.supportedProtocolVersions
         var lastInitError: Error? = nil
 
         for candidateVersion in candidateVersions {
@@ -60,12 +145,12 @@ actor MCPService {
                         "capabilities": [String: Any](),
                         "clientInfo": [
                             "name": "OpenMCP-iOS",
-                            "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
+                            "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.3"
                         ]
                     ]
                 ]
                 let initRequest = try makeRequest(server: server, url: url, body: initBody, session: nil, timeout: 15)
-                let (initData, initResponse) = try await send(initRequest)
+                let (initData, initResponse) = try await send(initRequest, maxRetries: isLoopback ? 0 : 1)
                 let parsedInit = try parseResponse(data: initData, expectedID: requestId).response
                 guard let initObject = parsedInit as? [String: Any] else {
                     throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 初始化响应格式无效"])
@@ -99,11 +184,15 @@ actor MCPService {
                     "method": "notifications/initialized"
                 ]
                 let notificationRequest = try makeRequest(server: server, url: url, body: notification, session: newSession, timeout: 10)
-                _ = try await send(notificationRequest, serverId: server.id)
+                _ = try await send(notificationRequest, serverId: server.id, maxRetries: isLoopback ? 0 : 1)
                 sessions[server.id] = newSession
                 return newSession
             } catch {
-                lastInitError = error
+                let mappedError = Self.friendlyConnectionError(error, url: url)
+                lastInitError = mappedError
+                if isFatalInitializeError(error, isLoopback: isLoopback) {
+                    throw mappedError
+                }
             }
         }
 
@@ -132,9 +221,8 @@ actor MCPService {
             }
             request.setValue(value, forHTTPHeaderField: key)
         }
-        let token = server.token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty {
-            request.setValue(token.hasPrefix("Bearer ") ? token : "Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let authHeader = Self.normalizeAuthorizationHeader(server.token) {
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
         }
         if let session = session {
             request.setValue(session.protocolVersion, forHTTPHeaderField: "MCP-Protocol-Version")
@@ -148,11 +236,14 @@ actor MCPService {
     }
 
     private func send(_ request: URLRequest, serverId: String? = nil, maxRetries: Int = 2) async throws -> (Data, HTTPURLResponse) {
+        let isLoopback = Self.isLoopbackURL(request.url)
+        let activeSession = urlSession(for: request.url)
+        let effectiveMaxRetries = isLoopback ? 0 : maxRetries
         var attempt = 0
         while true {
             try Task.checkCancellation()
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await activeSession.data(for: request)
                 guard let httpResponse = response as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)
                 }
@@ -162,7 +253,7 @@ actor MCPService {
                 if httpResponse.statusCode == 404, let serverId = serverId {
                     sessions.removeValue(forKey: serverId)
                 }
-                if OpenAIService.isRetryableHTTPStatus(httpResponse.statusCode), attempt < maxRetries {
+                if OpenAIService.isRetryableHTTPStatus(httpResponse.statusCode), attempt < effectiveMaxRetries {
                     attempt += 1
                     let retryAfterSec = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
                     let delay = min(6.0, max(0.5, retryAfterSec ?? (pow(2.0, Double(attempt - 1)) * 0.8 + Double.random(in: 0.1...0.3))))
@@ -170,16 +261,25 @@ actor MCPService {
                     continue
                 }
                 let responseText = String(data: data, encoding: .utf8) ?? ""
+                let message: String
+                if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+                    let detail = responseText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)
+                    message = detail.isEmpty
+                        ? "鉴权失败 (HTTP \(httpResponse.statusCode))，请检查认证令牌 (Bearer Token) 是否正确"
+                        : "鉴权失败 (HTTP \(httpResponse.statusCode))，请检查认证令牌：\(detail)"
+                } else {
+                    message = "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"
+                }
                 throw NSError(
                     domain: "MCPService",
                     code: httpResponse.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"]
+                    userInfo: [NSLocalizedDescriptionKey: message]
                 )
             } catch {
                 if error is CancellationError || Task.isCancelled {
                     throw error
                 }
-                if OpenAIService.isTransientNetworkError(error), attempt < maxRetries {
+                if OpenAIService.isTransientNetworkError(error), attempt < effectiveMaxRetries {
                     attempt += 1
                     let waited = await OpenAIService.waitForNetworkIfOffline(maxWaitSeconds: 12)
                     try Task.checkCancellation()
@@ -188,6 +288,9 @@ actor MCPService {
                         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     }
                     continue
+                }
+                if let url = request.url {
+                    throw Self.friendlyConnectionError(error, url: url)
                 }
                 throw error
             }
@@ -484,7 +587,7 @@ actor MCPService {
                     onProgress?("会话过期，重新连接中…")
                     continue
                 }
-                if OpenAIService.isPreConnectNetworkError(error), !didRetryPreConnect {
+                if !Self.isLoopbackURL(url), OpenAIService.isPreConnectNetworkError(error), !didRetryPreConnect {
                     didRetryPreConnect = true
                     onProgress?("网络断开，等待恢复后重连…")
                     let waited = await OpenAIService.waitForNetworkIfOffline(maxWaitSeconds: 12)
@@ -539,7 +642,17 @@ actor MCPService {
         expectedID: String,
         onProgress: (@Sendable (String) -> Void)?
     ) async throws -> (response: Any, toolsListChanged: Bool) {
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let activeSession = urlSession(for: request.url)
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await activeSession.bytes(for: request)
+        } catch {
+            if let url = request.url {
+                throw Self.friendlyConnectionError(error, url: url)
+            }
+            throw error
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -554,10 +667,19 @@ actor MCPService {
                 if errorData.count > 8192 { break }
             }
             let responseText = String(data: errorData, encoding: .utf8) ?? ""
+            let message: String
+            if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+                let detail = responseText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)
+                message = detail.isEmpty
+                    ? "鉴权失败 (HTTP \(httpResponse.statusCode))，请检查认证令牌 (Bearer Token) 是否正确"
+                    : "鉴权失败 (HTTP \(httpResponse.statusCode))，请检查认证令牌：\(detail)"
+            } else {
+                message = "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"
+            }
             throw NSError(
                 domain: "MCPService",
                 code: httpResponse.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"]
+                userInfo: [NSLocalizedDescriptionKey: message]
             )
         }
 
@@ -731,9 +853,16 @@ actor MCPService {
 
     private func responseMatches(_ object: Any, expectedID: String?) -> Bool {
         guard let expectedID = expectedID else { return true }
-        guard let dictionary = object as? [String: Any],
-              let responseID = dictionary["id"] as? String else { return false }
-        return responseID == expectedID
+        guard let dictionary = object as? [String: Any], let rawID = dictionary["id"] else {
+            return false
+        }
+        if let responseID = rawID as? String {
+            return responseID == expectedID
+        }
+        if let numberID = rawID as? NSNumber {
+            return numberID.stringValue == expectedID
+        }
+        return false
     }
 
     nonisolated static func extractToolOutput(from object: Any) -> MCPToolCallOutput {
