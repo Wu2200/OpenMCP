@@ -515,37 +515,47 @@ struct AttachmentFilePreviewSheet: View {
                     .padding(.vertical, 9)
                     .background(theme.elevatedBackground)
 
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 13))
-                            .foregroundColor(theme.mutedText)
-                        TextField("在文件中搜索关键词...", text: $searchQuery)
-                            .font(.system(size: 13.5))
-                            .foregroundColor(theme.primaryText)
-                        if !searchQuery.isEmpty {
-                            Button(action: { searchQuery = "" }) {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(theme.mutedText)
+                    if let kind = previewKind, showPreview {
+                        WebContentPreviewView(
+                            kind: kind,
+                            content: fullText,
+                            theme: theme,
+                            baseURL: previewBaseURL
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.mutedText)
+                            TextField("在文件中搜索关键词...", text: $searchQuery)
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.primaryText)
+                            if !searchQuery.isEmpty {
+                                Button(action: { searchQuery = "" }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(theme.mutedText)
+                                }
                             }
                         }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(theme.cardBackground)
-                    .overlay(
-                        Rectangle()
-                            .fill(theme.border)
-                            .frame(height: 1),
-                        alignment: .bottom
-                    )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(theme.cardBackground)
+                        .overlay(
+                            Rectangle()
+                                .fill(theme.border)
+                                .frame(height: 1),
+                            alignment: .bottom
+                        )
 
-                    NativeCodeTextView(
-                        text: displayedText,
-                        wrapLines: wrapLines,
-                        theme: theme
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        NativeCodeTextView(
+                            text: displayedText,
+                            wrapLines: wrapLines,
+                            theme: theme
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
             .navigationTitle(attachment.fileName)
