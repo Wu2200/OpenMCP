@@ -11,6 +11,39 @@ struct MCPToolCallOutput: Equatable, Sendable {
     let images: [MCPExtractedImage]
 }
 
+struct MCPDownloadResult: Sendable {
+    let data: Data
+    let contentType: String
+    let mimeType: String
+    let suggestedFileName: String
+    let truncated: Bool
+    let finalURL: URL
+    let expectedTotalBytes: Int64?
+}
+
+private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let allowedOriginURL: URL
+
+    init(allowedOriginURL: URL) {
+        self.allowedOriginURL = allowedOriginURL
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              MCPService.isSameOrigin(nextURL, as: allowedOriginURL) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 actor MCPService {
     static let shared = MCPService()
 
@@ -56,6 +89,339 @@ actor MCPService {
             return true
         }
         return host.hasPrefix("127.")
+    }
+
+    nonisolated static func normalizedOrigin(of url: URL) -> (scheme: String, host: String, port: Int)? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty else {
+            return nil
+        }
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return (scheme, host, port)
+    }
+
+    nonisolated static func isSameOrigin(_ candidate: URL, as reference: URL) -> Bool {
+        guard let a = normalizedOrigin(of: candidate),
+              let b = normalizedOrigin(of: reference),
+              a.scheme == b.scheme,
+              a.port == b.port else {
+            return false
+        }
+        if a.host == b.host {
+            return true
+        }
+        // 允许同机回环别名（如 localhost <-> 127.0.0.1 <-> [::1]）在同协议同端口下互通
+        return isLoopbackURL(candidate) && isLoopbackURL(reference)
+    }
+
+    nonisolated static func matchServer(
+        forRawURL rawURL: String,
+        serverName: String,
+        in enabledServers: [MCPServer]
+    ) -> (server: MCPServer, resolvedURL: URL)? {
+        let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return nil }
+        let trimmedServerName = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let preferredServers: [MCPServer]
+        if !trimmedServerName.isEmpty {
+            let exact = enabledServers.filter { $0.name.caseInsensitiveCompare(trimmedServerName) == .orderedSame }
+            preferredServers = exact + enabledServers.filter { $0.name.caseInsensitiveCompare(trimmedServerName) != .orderedSame }
+        } else {
+            preferredServers = enabledServers
+        }
+
+        if let parsed = URL(string: trimmedURL),
+           let scheme = parsed.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           parsed.host != nil {
+            for server in preferredServers {
+                guard let baseURL = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    continue
+                }
+                if isSameOrigin(parsed, as: baseURL) {
+                    return (server, parsed)
+                }
+            }
+            return nil
+        }
+
+        // 相对路径（禁止 //evil.com 等 scheme-relative 跨源地址）
+        if trimmedURL.hasPrefix("//") {
+            return nil
+        }
+        let relativeCandidates: [MCPServer]
+        if !trimmedServerName.isEmpty {
+            relativeCandidates = enabledServers.filter { $0.name.caseInsensitiveCompare(trimmedServerName) == .orderedSame }
+        } else if enabledServers.count == 1 {
+            relativeCandidates = enabledServers
+        } else {
+            return nil
+        }
+        for server in relativeCandidates {
+            guard let baseURL = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let resolved = URL(string: trimmedURL, relativeTo: baseURL)?.absoluteURL,
+                  isSameOrigin(resolved, as: baseURL) else {
+                continue
+            }
+            return (server, resolved)
+        }
+        return nil
+    }
+
+    nonisolated static func decodeUTF8Safely(_ data: Data, truncated: Bool) -> String? {
+        if let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        if truncated && data.count > 4 {
+            for trim in 1...3 {
+                if let text = String(data: data.dropLast(trim), encoding: .utf8) {
+                    return text
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func normalizedImageMimeType(_ mimeType: String) -> String? {
+        let lower = mimeType.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        switch lower {
+        case "image/png", "image/jpeg", "image/webp", "image/gif":
+            return lower
+        case "image/jpg":
+            return "image/jpeg"
+        default:
+            return nil
+        }
+    }
+
+    nonisolated static func isTextLikeDownload(mimeType: String, contentType: String, data: Data, truncated: Bool) -> Bool {
+        let lower = "\(mimeType) \(contentType)".lowercased()
+        if lower.contains("text/")
+            || lower.contains("json")
+            || lower.contains("xml")
+            || lower.contains("javascript")
+            || lower.contains("ecmascript")
+            || lower.contains("x-www-form-urlencoded")
+            || lower.contains("yaml")
+            || lower.contains("csv")
+            || lower.contains("svg") {
+            return true
+        }
+        guard !data.isEmpty else { return true }
+        guard !data.contains(0) else { return false }
+        return decodeUTF8Safely(data, truncated: truncated) != nil
+    }
+
+    nonisolated static func inferDownloadFileName(
+        url: URL,
+        contentDisposition: String?,
+        mimeType: String,
+        data: Data,
+        truncated: Bool
+    ) -> String {
+        var rawName: String? = nil
+        if let cd = contentDisposition, !cd.isEmpty {
+            if let utf8Range = cd.range(of: "filename*=", options: .caseInsensitive) {
+                var value = String(cd[utf8Range.upperBound...])
+                if let semi = value.firstIndex(of: ";") { value = String(value[..<semi]) }
+                value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let quoteRange = value.range(of: "''") {
+                    value = String(value[quoteRange.upperBound...])
+                }
+                if let decoded = value.removingPercentEncoding, !decoded.isEmpty {
+                    rawName = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                }
+            }
+            if rawName == nil, let nameRange = cd.range(of: "filename=", options: .caseInsensitive) {
+                var value = String(cd[nameRange.upperBound...])
+                if let semi = value.firstIndex(of: ";") { value = String(value[..<semi]) }
+                value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                if !value.isEmpty {
+                    rawName = value
+                }
+            }
+        }
+
+        if rawName == nil {
+            let comps = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+            let meaningful = (comps.first?.lowercased() == "download" && comps.count > 1) ? Array(comps.dropFirst()) : comps
+            let joined = meaningful.suffix(3).joined(separator: "_")
+            rawName = joined.isEmpty ? "mcp_download" : joined
+        }
+
+        let sanitized = String((rawName ?? "mcp_download").map { ch -> Character in
+            if ch == "/" || ch == "\\" || ch == ":" || ch == "?" || ch == "#" || ch == "*" || ch == "\"" || ch == "<" || ch == ">" || ch == "|" {
+                return "_"
+            }
+            if ch.isWhitespace {
+                return "_"
+            }
+            return ch
+        }).trimmingCharacters(in: CharacterSet(charactersIn: "._ "))
+
+        var fileName = sanitized.isEmpty ? "mcp_download" : String(sanitized.prefix(96))
+        if (fileName as NSString).pathExtension.isEmpty {
+            let mime = mimeType.lowercased()
+            let ext: String
+            if mime.contains("json") {
+                ext = "json"
+            } else if mime.contains("html") {
+                ext = "html"
+            } else if mime.contains("svg") {
+                ext = "svg"
+            } else if mime.contains("xml") {
+                ext = "xml"
+            } else if mime.contains("javascript") || mime.contains("ecmascript") {
+                ext = "js"
+            } else if mime.contains("css") {
+                ext = "css"
+            } else if mime == "image/png" {
+                ext = "png"
+            } else if mime == "image/jpeg" || mime == "image/jpg" {
+                ext = "jpg"
+            } else if mime == "image/webp" {
+                ext = "webp"
+            } else if mime == "image/gif" {
+                ext = "gif"
+            } else if mime.hasPrefix("text/") {
+                ext = "txt"
+            } else if isTextLikeDownload(mimeType: mime, contentType: mime, data: data, truncated: truncated),
+                      let head = decodeUTF8Safely(Data(data.prefix(256)), truncated: true)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                if head.hasPrefix("{") || head.hasPrefix("[") {
+                    ext = "json"
+                } else if head.hasPrefix("<!doctype html") || head.hasPrefix("<html") {
+                    ext = "html"
+                } else if head.hasPrefix("<svg") {
+                    ext = "svg"
+                } else {
+                    ext = "txt"
+                }
+            } else {
+                ext = "bin"
+            }
+            fileName += ".\(ext)"
+        }
+        return fileName
+    }
+
+    func fetchDownload(
+        server: MCPServer,
+        url: URL,
+        maxBytes: Int = 4 * 1024 * 1024
+    ) async throws -> MCPDownloadResult {
+        guard let serverURL = URL(string: server.url.trimmingCharacters(in: .whitespacesAndNewlines)),
+              Self.isSameOrigin(url, as: serverURL) else {
+            throw NSError(
+                domain: "MCPService",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "安全限制：仅允许拉取与已启用 MCP 服务同源（相同协议、主机与端口）的下载链接。"]
+            )
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        request.setValue("OpenMCP-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 30
+        for header in server.customHeaders {
+            let key = header.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = header.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            let lower = key.lowercased()
+            if lower == "content-type" || lower == "mcp-protocol-version" || lower == "mcp-session-id" || lower == "host" || lower == "content-length" {
+                continue
+            }
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let authHeader = Self.normalizeAuthorizationHeader(server.token) {
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        }
+
+        let activeSession = urlSession(for: url)
+        let redirectDelegate = SameOriginRedirectDelegate(allowedOriginURL: serverURL)
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await activeSession.bytes(for: request, delegate: redirectDelegate)
+        } catch {
+            throw Self.friendlyConnectionError(error, url: url)
+        }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        if (300...399).contains(httpResponse.statusCode) {
+            let location = httpResponse.value(forHTTPHeaderField: "Location") ?? "未知目标"
+            throw NSError(
+                domain: "MCPService",
+                code: httpResponse.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "已阻止下载链接的跨域重定向（目标：\(location)）。"]
+            )
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            let status = httpResponse.statusCode
+            var errData = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                errData.append(byte)
+                if errData.count >= 2048 { break }
+            }
+            let detail = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160) ?? ""
+            let message: String
+            if status == 401 || status == 403 {
+                message = detail.isEmpty
+                    ? "下载鉴权失败 (HTTP \(status))，请检查该 MCP 服务的认证令牌。"
+                    : "下载鉴权失败 (HTTP \(status))：\(detail)"
+            } else if status == 404 || status == 410 {
+                message = "下载链接不存在或已过期 (HTTP \(status))，请重新调用对应 MCP 工具获取最新链接。"
+            } else {
+                message = detail.isEmpty ? "下载失败 (HTTP \(status))" : "下载失败 (HTTP \(status))：\(detail)"
+            }
+            throw NSError(domain: "MCPService", code: status, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+
+        let effectiveMax = max(1024, maxBytes)
+        let expectedLen = httpResponse.expectedContentLength > 0 ? httpResponse.expectedContentLength : nil
+        var data = Data()
+        if let expectedLen {
+            data.reserveCapacity(min(effectiveMax, Int(min(expectedLen, Int64(effectiveMax)))))
+        }
+        var truncated = false
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if data.count >= effectiveMax {
+                truncated = true
+                break
+            }
+            data.append(byte)
+        }
+
+        let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? httpResponse.mimeType ?? "application/octet-stream")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let mimeType = (httpResponse.mimeType ?? contentType.split(separator: ";").first.map(String.init) ?? "application/octet-stream")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let fileName = Self.inferDownloadFileName(
+            url: httpResponse.url ?? url,
+            contentDisposition: httpResponse.value(forHTTPHeaderField: "Content-Disposition"),
+            mimeType: mimeType,
+            data: data,
+            truncated: truncated
+        )
+        return MCPDownloadResult(
+            data: data,
+            contentType: contentType,
+            mimeType: mimeType,
+            suggestedFileName: fileName,
+            truncated: truncated,
+            finalURL: httpResponse.url ?? url,
+            expectedTotalBytes: expectedLen
+        )
     }
 
     private func urlSession(for url: URL?) -> URLSession {
