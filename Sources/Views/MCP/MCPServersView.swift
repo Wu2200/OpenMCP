@@ -4,6 +4,9 @@ struct MCPServersView: View {
     @EnvironmentObject var storage: DataStorage
     @State private var showingAddSheet: Bool = false
     @State private var serverToEdit: MCPServer? = nil
+    @State private var selectedServerForDetail: MCPServer? = nil
+    @State private var deletingServer: MCPServer? = nil
+    @State private var isReordering: Bool = false
     @State private var isRefreshingAll: Bool = false
     @State private var refreshingServerId: String? = nil
 
@@ -32,47 +35,118 @@ struct MCPServersView: View {
                 theme.background
                     .ignoresSafeArea()
 
-                ScrollView {
-                    VStack(spacing: 16) {
-                        overviewDashboardCard
-
-                        if storage.servers.isEmpty {
-                            emptyServersCard
+                List {
+                    Section {
+                        if isReordering {
+                            reorderHintBanner
+                                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
                         } else {
-                            LazyVStack(spacing: 14) {
-                                ForEach(storage.servers) { server in
-                                    serverCard(for: server)
-                                }
-                            }
+                            overviewDashboardCard
+                                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
+                    .listSectionSeparator(.hidden)
+
+                    if storage.servers.isEmpty {
+                        Section {
+                            emptyServersCard
+                                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 28, trailing: 16))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+                        .listSectionSeparator(.hidden)
+                    } else {
+                        Section {
+                            ForEach(storage.servers) { server in
+                                Group {
+                                    if isReordering {
+                                        compactServerReorderRow(for: server)
+                                    } else {
+                                        serverCard(for: server)
+                                    }
+                                }
+                                .listRowInsets(EdgeInsets(top: isReordering ? 5 : 7, leading: 16, bottom: isReordering ? 5 : 7, trailing: 16))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .deleteDisabled(true)
+                            }
+                            .onMove(perform: moveServers)
+                        }
+                        .listSectionSeparator(.hidden)
+                    }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(theme.background)
+                .environment(\.editMode, .constant(isReordering ? .active : .inactive))
             }
             .navigationTitle("MCP 工具中心")
             .navigationBarTitleDisplayMode(.large)
             .toolbarBackground(theme.background, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
+            .navigationDestination(isPresented: Binding(
+                get: { selectedServerForDetail != nil },
+                set: { if !$0 { selectedServerForDetail = nil } }
+            )) {
+                if let server = selectedServerForDetail {
+                    MCPToolDetailView(server: server)
+                }
+            }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: {
-                        serverToEdit = nil
-                        showingAddSheet = true
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .bold))
-                            Text("添加服务")
-                                .font(.system(size: 13, weight: .semibold))
+                ToolbarItem(placement: .topBarLeading) {
+                    if storage.servers.count > 1 && !isReordering {
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isReordering = true
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("排序")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .foregroundColor(theme.accent)
                         }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(theme.accent)
-                        .clipShape(Capsule())
                     }
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    if isReordering {
+                        Button("完成") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isReordering = false
+                            }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(theme.accent)
+                    } else {
+                        Button(action: {
+                            serverToEdit = nil
+                            showingAddSheet = true
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("添加服务")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(theme.accent)
+                            .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+            .onChange(of: storage.servers.count) { count in
+                if count <= 1 && isReordering {
+                    isReordering = false
                 }
             }
             .sheet(isPresented: $showingAddSheet) {
@@ -81,7 +155,90 @@ struct MCPServersView: View {
             .sheet(item: $serverToEdit) { s in
                 AddMCPServerView(server: s)
             }
+            .alert("确认删除服务？", isPresented: Binding(
+                get: { deletingServer != nil },
+                set: { if !$0 { deletingServer = nil } }
+            )) {
+                Button("取消", role: .cancel) {
+                    deletingServer = nil
+                }
+                Button("删除", role: .destructive) {
+                    guard let target = deletingServer else { return }
+                    deletingServer = nil
+                    storage.deleteServer(id: target.id)
+                }
+            } message: {
+                Text("将删除「\(deletingServer?.name ?? "")」及其已同步的 \(deletingServer?.tools.count ?? 0) 个工具配置。")
+            }
         }
+    }
+
+    private var reorderHintBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(theme.accent)
+            Text("按住右侧把手上下拖动调整顺序，松手后自动保存")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(theme.secondaryText)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
+    }
+
+    private func compactServerReorderRow(for server: MCPServer) -> some View {
+        let enabledTools = server.tools.filter { $0.isEnabled }.count
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(server.isEnabled ? theme.accent.opacity(0.14) : theme.elevatedBackground)
+                    .frame(width: 36, height: 36)
+                Image(systemName: "cube.box.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(server.isEnabled ? theme.accent : theme.mutedText)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(server.name)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(theme.primaryText)
+                        .lineLimit(1)
+
+                    Text(server.isEnabled ? "已启用" : "已停用")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(server.isEnabled ? theme.accent : theme.mutedText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(server.isEnabled ? theme.accent.opacity(0.12) : theme.elevatedBackground)
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+
+                Text(serverCapabilitySummary(for: server, enabledTools: enabledTools))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.secondaryText)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
     }
 
     private var overviewDashboardCard: some View {
@@ -112,6 +269,7 @@ struct MCPServersView: View {
                     .background(theme.accent.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
+                .buttonStyle(.plain)
                 .disabled(isRefreshingAll)
             }
         }
@@ -176,6 +334,7 @@ struct MCPServersView: View {
                     .background(theme.accent)
                     .clipShape(Capsule())
             }
+            .buttonStyle(.plain)
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
@@ -248,7 +407,9 @@ struct MCPServersView: View {
             Divider()
                 .overlay(theme.border)
 
-            NavigationLink(destination: MCPToolDetailView(server: server)) {
+            Button {
+                selectedServerForDetail = server
+            } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 13, weight: .semibold))
@@ -273,6 +434,7 @@ struct MCPServersView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
+            .buttonStyle(.plain)
 
             HStack(spacing: 8) {
                 if let lastChecked = server.lastChecked {
@@ -308,6 +470,7 @@ struct MCPServersView: View {
                     .background(theme.elevatedBackground)
                     .clipShape(Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("同步服务")
 
                 Button(action: { serverToEdit = server }) {
@@ -318,9 +481,14 @@ struct MCPServersView: View {
                         .background(theme.elevatedBackground)
                         .clipShape(Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("编辑服务")
 
-                Button(action: { storage.deleteServer(id: server.id) }) {
+                Button(action: {
+                    withTransaction(Transaction(animation: nil)) {
+                        deletingServer = server
+                    }
+                }) {
                     Image(systemName: "trash")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.red.opacity(0.85))
@@ -328,6 +496,7 @@ struct MCPServersView: View {
                         .background(Color.red.opacity(0.1))
                         .clipShape(Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("删除服务")
             }
         }
@@ -369,6 +538,10 @@ struct MCPServersView: View {
                 refreshingServerId = nil
             }
         }
+    }
+
+    private func moveServers(from source: IndexSet, to destination: Int) {
+        storage.moveServers(fromOffsets: source, toOffset: destination)
     }
 
     private func refreshAllServers() {
