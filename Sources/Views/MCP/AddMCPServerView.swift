@@ -31,6 +31,22 @@ struct AddMCPServerView: View {
         storage.settings.currentTheme
     }
 
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedURL: String {
+        url.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedToken: String {
+        token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isFormValid: Bool {
+        !trimmedName.isEmpty && !trimmedURL.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -44,11 +60,25 @@ struct AddMCPServerView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         VStack(alignment: .leading, spacing: 14) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text("服务连接配置")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(theme.primaryText)
                                 Spacer()
+                                Button(action: importFromClipboard) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "doc.on.clipboard")
+                                        Text("粘贴配置")
+                                    }
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(theme.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(theme.accent.opacity(0.12))
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+
                                 if focusedField != nil {
                                     Button(action: dismissKeyboard) {
                                         HStack(spacing: 4) {
@@ -104,7 +134,7 @@ struct AddMCPServerView: View {
                                     .foregroundColor(theme.secondaryText)
 
                                 HStack(spacing: 8) {
-                                    TextField("https://example.com/mcp", text: $url)
+                                    TextField("https://example.com/mcp 或 http://127.0.0.1:9979/mcp", text: $url)
                                         .focused($focusedField, equals: .url)
                                         .textInputAutocapitalization(.never)
                                         .disableAutocorrection(true)
@@ -131,6 +161,10 @@ struct AddMCPServerView: View {
                                 )
                                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .onTapGesture { focusedField = .url }
+
+                                Text("支持远程 HTTPS 与本机/局域网/Tailscale HTTP；本机地址（127.0.0.1 / localhost）会自动绕过系统代理直连。")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(theme.mutedText)
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
@@ -250,18 +284,20 @@ struct AddMCPServerView: View {
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .background((isTesting || name.isEmpty || url.isEmpty) ? theme.mutedText : theme.accent)
+                                .background((isTesting || !isFormValid) ? theme.mutedText : theme.accent)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                            .disabled(isTesting || name.isEmpty || url.isEmpty)
+                            .disabled(isTesting || !isFormValid)
 
                             if let res = testResult {
-                                HStack(spacing: 8) {
+                                HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                         .foregroundColor(isSuccess ? theme.accent : .red)
                                     Text(res)
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundColor(isSuccess ? theme.accent : .red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -331,7 +367,7 @@ struct AddMCPServerView: View {
                     Button("保存") {
                         saveServer()
                     }
-                    .disabled(name.isEmpty || url.isEmpty)
+                    .disabled(!isFormValid)
                 }
             }
             .onAppear {
@@ -353,12 +389,123 @@ struct AddMCPServerView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    private func importFromClipboard() {
+        dismissKeyboard()
+        guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            isSuccess = false
+            testResult = "剪贴板为空，请先复制客户端配置 JSON 或 MCP 地址。"
+            return
+        }
+
+        guard let parsed = Self.parseClientConfig(raw) else {
+            isSuccess = false
+            testResult = "未识别出有效的 MCP 配置 JSON 或 HTTP(S) 地址。"
+            return
+        }
+
+        if let parsedName = parsed.name, !parsedName.isEmpty, trimmedName.isEmpty || server == nil {
+            name = parsedName
+        }
+        url = parsed.url
+        if let parsedToken = parsed.token, !parsedToken.isEmpty {
+            token = parsedToken
+        }
+        if !parsed.headers.isEmpty {
+            customHeaders = parsed.headers
+        }
+        isSuccess = true
+        testResult = "已从剪贴板导入配置，点击「测试连接并获取工具」即可验证。"
+    }
+
+    static func parseClientConfig(_ raw: String) -> (name: String?, url: String, token: String?, headers: [MCPHeaderItem])? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let directURL = URL(string: trimmed),
+           let scheme = directURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           directURL.host != nil {
+            return (directURL.host, trimmed, nil, [])
+        }
+
+        guard let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        var entryName: String? = nil
+        var entryDict: [String: Any]? = nil
+
+        if let serversDict = (json["mcpServers"] as? [String: Any]) ?? (json["servers"] as? [String: Any]),
+           let first = serversDict.sorted(by: { $0.key < $1.key }).first(where: { $0.value is [String: Any] }),
+           let dict = first.value as? [String: Any] {
+            entryName = first.key
+            entryDict = dict
+        } else {
+            entryName = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            entryDict = json
+        }
+
+        guard let config = entryDict else { return nil }
+        let rawURL = (config["url"] as? String)
+            ?? (config["httpUrl"] as? String)
+            ?? (config["serverUrl"] as? String)
+            ?? (config["endpoint"] as? String)
+        guard let urlStr = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let parsedURL = URL(string: urlStr),
+              let scheme = parsedURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              parsedURL.host != nil else {
+            return nil
+        }
+
+        var extractedToken: String? = ((config["token"] as? String) ?? (config["bearerToken"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var extraHeaders: [MCPHeaderItem] = []
+
+        if let headersDict = config["headers"] as? [String: Any] {
+            for key in headersDict.keys.sorted() {
+                guard let valStr = headersDict[key] as? String else { continue }
+                let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedVal = valStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedKey.isEmpty, !trimmedVal.isEmpty else { continue }
+                if trimmedKey.lowercased() == "authorization" && (extractedToken == nil || extractedToken?.isEmpty == true) {
+                    if trimmedVal.lowercased().hasPrefix("bearer ") {
+                        extractedToken = String(trimmedVal.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        extractedToken = trimmedVal
+                    }
+                } else {
+                    extraHeaders.append(MCPHeaderItem(key: trimmedKey, value: trimmedVal))
+                }
+            }
+        }
+
+        if let currentName = entryName, currentName.isEmpty {
+            entryName = nil
+        }
+        return (entryName ?? parsedURL.host, urlStr, extractedToken, extraHeaders)
+    }
+
     private func testAndFetch() {
         dismissKeyboard()
+        let cleanName = trimmedName
+        let cleanURL = trimmedURL
+        let cleanToken = trimmedToken
+        guard let parsedURL = URL(string: cleanURL),
+              let scheme = parsedURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              parsedURL.host != nil else {
+            isSuccess = false
+            testResult = "接口地址格式无效，请输入以 http:// 或 https:// 开头的完整地址（如 http://127.0.0.1:9979/mcp）。"
+            return
+        }
+
         isTesting = true
         testResult = nil
         let sanitizedHeaders = customHeaders.filter { !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let target = MCPServer(name: name, url: url, token: token, customHeaders: sanitizedHeaders)
+        let target = MCPServer(name: cleanName, url: cleanURL, token: cleanToken, customHeaders: sanitizedHeaders)
 
         Task {
             do {
@@ -390,10 +537,13 @@ struct AddMCPServerView: View {
 
     private func saveServer() {
         dismissKeyboard()
-        var s = server ?? MCPServer(name: name, url: url, token: token)
-        s.name = name
-        s.url = url
-        s.token = token
+        let cleanName = trimmedName
+        let cleanURL = trimmedURL
+        let cleanToken = trimmedToken
+        var s = server ?? MCPServer(name: cleanName, url: cleanURL, token: cleanToken)
+        s.name = cleanName
+        s.url = cleanURL
+        s.token = cleanToken
         s.customHeaders = customHeaders.filter { !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !fetchedTools.isEmpty || !fetchedResources.isEmpty || !fetchedPrompts.isEmpty {
             s.tools = fetchedTools
