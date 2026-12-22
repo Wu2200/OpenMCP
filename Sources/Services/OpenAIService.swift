@@ -48,9 +48,40 @@ class OpenAIService {
         }
         req.timeoutInterval = 30
 
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let httpRes = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
+        var data: Data!
+        var httpRes: HTTPURLResponse!
+        var attempt = 0
+        let maxRetries = 1
+        while true {
+            try Task.checkCancellation()
+            do {
+                let (fetchedData, response) = try await URLSession.shared.data(for: req)
+                guard let parsedHTTP = response as? HTTPURLResponse else {
+                    throw URLError(.badServerResponse)
+                }
+                if Self.isRetryableHTTPStatus(parsedHTTP.statusCode), attempt < maxRetries {
+                    attempt += 1
+                    try await Task.sleep(nanoseconds: 800_000_000)
+                    continue
+                }
+                data = fetchedData
+                httpRes = parsedHTTP
+                break
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw error
+                }
+                if Self.isTransientNetworkError(error), attempt < maxRetries {
+                    attempt += 1
+                    let waited = await Self.waitForNetworkIfOffline(maxWaitSeconds: 10)
+                    try Task.checkCancellation()
+                    if !waited {
+                        try await Task.sleep(nanoseconds: 800_000_000)
+                    }
+                    continue
+                }
+                throw error
+            }
         }
 
         guard (200...299).contains(httpRes.statusCode) else {
