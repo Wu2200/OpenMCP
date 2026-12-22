@@ -13,6 +13,7 @@ struct PreparedMCPTool {
 enum MCPToolDiscovery {
     static let functionName = "openmcp_discover_mcp_tools"
     static let resourceReadName = "openmcp_read_mcp_resource"
+    static let downloadFetchName = "openmcp_fetch_mcp_download"
     static let maximumSearchRounds = 8
     static let directToolsThreshold = 20
     static let directSchemaTokenBudget = 6_000
@@ -41,8 +42,49 @@ enum MCPToolDiscovery {
         ]
     ]
 
+    static let downloadFetchDefinition: [String: Any] = [
+        "type": "function",
+        "function": [
+            "name": downloadFetchName,
+            "description": "按需拉取已启用 MCP 服务工具结果中返回的同源只读下载链接内容（例如圈X/本地 MCP 返回的 http://127.0.0.1:9979/download/...）。仅在确实需要查看响应体或附件内容时调用，不要对无关链接盲目下载；大文本会自动保存至当前对话工作区并支持按行读取。",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "url": [
+                        "type": "string",
+                        "description": "MCP 工具结果中返回的下载链接（支持同源完整 http(s) URL 或相对路径）。"
+                    ],
+                    "server_name": [
+                        "type": "string",
+                        "description": "可选：来源 MCP 服务名称（传入相对路径或存在多个同源服务时建议填写）。"
+                    ],
+                    "save_to_workspace": [
+                        "type": "boolean",
+                        "description": "可选：是否强制保存为当前对话本地工作区文件（默认 false；超过自动阈值的文本与二进制文件始终会自动保存）。"
+                    ]
+                ],
+                "required": ["url"]
+            ]
+        ]
+    ]
+
     static func isResourceReadCall(name: String) -> Bool {
         name == resourceReadName
+    }
+
+    static func isDownloadFetchCall(name: String) -> Bool {
+        name == downloadFetchName
+    }
+
+    static func parseDownloadFetchArguments(_ argumentsJSON: String) -> (url: String, serverName: String, saveToWorkspace: Bool) {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", "", false)
+        }
+        let url = (obj["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverName = (obj["server_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let saveToWorkspace = (obj["save_to_workspace"] as? Bool) ?? false
+        return (url, serverName, saveToWorkspace)
     }
 
     static func parseResourceReadArguments(_ argumentsJSON: String) -> (serverName: String, uri: String) {
