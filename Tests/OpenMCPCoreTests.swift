@@ -292,4 +292,67 @@ final class OpenMCPCoreTests: XCTestCase {
         XCTAssertEqual(att.resolvedMediaData(), sampleData)
         MediaStorageManager.shared.deleteMediaForConversation("conv_media_test")
     }
+
+    func testContextPrunerFoldsLargeDuplicateAndStaleExternalMCPOutputsOnly() {
+        let settings = OpenAISettings(modelName: "gpt-4o", contextWindowTokens: 1_000_000)
+        let bigFileV1 = String(repeating: "const line = 'version 1 payload';\n", count: 160) // > 4000 chars
+        let bigFileV2 = String(repeating: "const line = 'version 2 payload';\n", count: 160)
+        let smallResult = "short mcp status ok"
+
+        let callRead1 = ToolCallItem(
+            id: "c_read_1",
+            name: "github_get_file_contents",
+            arguments: "{\"repo\":\"OpenMCP\",\"owner\":\"Wu2200\",\"path\":\"Sources/App.swift\"}"
+        )
+        let callSmall1 = ToolCallItem(
+            id: "c_small_1",
+            name: "github_get_me",
+            arguments: "{}"
+        )
+        let callRead2 = ToolCallItem(
+            id: "c_read_2",
+            name: "github_get_file_contents",
+            arguments: "{\"path\":\"Sources/App.swift\",\"owner\":\"Wu2200\",\"repo\":\"OpenMCP\"}"
+        )
+        let callSmall2 = ToolCallItem(
+            id: "c_small_2",
+            name: "github_get_me",
+            arguments: "{}"
+        )
+        let callEdit = ToolCallItem(
+            id: "c_edit_1",
+            name: "github_push_files",
+            arguments: "{\"owner\":\"Wu2200\",\"repo\":\"OpenMCP\",\"branch\":\"main\",\"files\":[{\"path\":\"Sources/Other.swift\",\"content\":\"new\"}],\"message\":\"update\"}"
+        )
+        let callReadOther = ToolCallItem(
+            id: "c_read_other",
+            name: "github_get_file_contents",
+            arguments: "{\"owner\":\"Wu2200\",\"repo\":\"OpenMCP\",\"path\":\"Sources/Other.swift\"}"
+        )
+
+        let messages: [ChatMessage] = [
+            ChatMessage(id: "u1", role: .user, content: "Read files"),
+            ChatMessage(id: "a1", role: .assistant, content: "", toolCalls: [callRead1, callSmall1, callReadOther]),
+            ChatMessage(id: "t1", role: .tool, content: bigFileV1, toolCallId: "c_read_1"),
+            ChatMessage(id: "t_small_1", role: .tool, content: smallResult, toolCallId: "c_small_1"),
+            ChatMessage(id: "t_other", role: .tool, content: bigFileV1, toolCallId: "c_read_other"),
+            ChatMessage(id: "a2", role: .assistant, content: "Checked."),
+            ChatMessage(id: "u2", role: .user, content: "Read again and edit other"),
+            ChatMessage(id: "a3", role: .assistant, content: "", toolCalls: [callRead2, callSmall2, callEdit]),
+            ChatMessage(id: "t2", role: .tool, content: bigFileV2, toolCallId: "c_read_2"),
+            ChatMessage(id: "t_small_2", role: .tool, content: smallResult, toolCallId: "c_small_2"),
+            ChatMessage(id: "t_edit", role: .tool, content: "Updated file", toolCallId: "c_edit_1")
+        ]
+
+        let plan = ContextPruner.prepare(settings: settings, messages: messages, tools: nil)
+        let byId = Dictionary(uniqueKeysWithValues: plan.messages.map { ($0.id, $0.content) })
+
+        // 大体积同参数重复读取（即便 JSON key 顺序不同）：旧结果被折叠，最新结果完整保留
+        XCTAssertTrue(byId["t1"]?.hasPrefix("[已折叠重复工具输出：") == true)
+        XCTAssertEqual(byId["t2"], bigFileV2)
+        // 小体积重复调用：保持原样不改写，避免无谓破坏 Prefix Cache
+        XCTAssertEqual(byId["t_small_1"], smallResult)
+        // 远端同路径文件被写入修改后：此前的大体积读取快照自动折叠
+        XCTAssertTrue(byId["t_other"]?.hasPrefix("[已折叠过时远端文件读取：") == true)
+    }
 }
