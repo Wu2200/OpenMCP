@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 struct WorkspaceFilesSheet: View {
     private enum WorkspaceScope: String, CaseIterable {
