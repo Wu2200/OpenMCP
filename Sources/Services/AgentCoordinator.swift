@@ -983,6 +983,7 @@ class AgentCoordinator: ObservableObject {
         let staticSystemNotice = Self.combineExtraSystemNotices(
             mcpCatalogNotice,
             mcpResourceNotice,
+            LocalWorkspaceManager.staticSystemNotice,
             TaskPlanTools.systemNotice
         )
         var selectedMCPTools: [[String: Any]] = useDiscovery ? [] : availableMCPTools.map(\.definition)
@@ -998,16 +999,15 @@ class AgentCoordinator: ObservableObject {
                 includeLocalWorkspaceTools: true,
                 includeMCPResourceTool: hasMCPResources
             )
-            let initialWorkspaceNotice = await LocalWorkspaceManager.shared.catalogNoticeInBackground(
-                for: conversationId,
-                inputBudgetTokens: inputBudget
+            let initialWorkspaceReminder = await LocalWorkspaceManager.shared.workspaceIndexReminderInBackground(
+                for: conversationId
             )
             if isCancelledByUser || Task.isCancelled {
                 return
             }
             let initialNotice = Self.combineExtraSystemNotices(
                 staticSystemNotice,
-                initialWorkspaceNotice
+                initialWorkspaceReminder
             )
             let modelMessagesSnapshot = conversation.effectiveModelMessages
             let preflight = await Task.detached(priority: .userInitiated) {
@@ -1076,17 +1076,16 @@ class AgentCoordinator: ObservableObject {
                 }
                 return nil
             }()
-            // 将工作区文件目录与全文放入稳定的系统级前置上下文，有利于命中服务端 Prefix/Prompt Cache，同时每次编辑后原地刷新为最新单份
-            let workspaceNotice = await LocalWorkspaceManager.shared.catalogNoticeInBackground(
-                for: conversationId,
-                inputBudgetTokens: inputBudget
+            // system 提示词仅保持纯静态说明以吃满服务端 Prefix Cache；动态工作区目录索引放到请求尾部 <system-reminder>
+            let workspaceReminder = await LocalWorkspaceManager.shared.workspaceIndexReminderInBackground(
+                for: conversationId
             )
             if isCancelledByUser || Task.isCancelled {
                 return
             }
-            let stepSystemNotice = Self.combineExtraSystemNotices(
-                staticSystemNotice,
-                workspaceNotice
+            let stepDynamicReminder = Self.combineExtraSystemNotices(
+                workspaceReminder,
+                wrapUpNotice
             )
             let placeholderMsg = ChatMessage(
                 role: .assistant,
@@ -1106,8 +1105,8 @@ class AgentCoordinator: ObservableObject {
                     settings: effectiveSettings,
                     messages: contextMessages,
                     tools: requestTools,
-                    extraSystemNotice: stepSystemNotice,
-                    dynamicReminder: wrapUpNotice,
+                    extraSystemNotice: staticSystemNotice,
+                    dynamicReminder: stepDynamicReminder,
                     conversationId: conversationId,
                     conversationTitle: conversation.title,
                     turnId: turnId,
@@ -1658,7 +1657,7 @@ class AgentCoordinator: ObservableObject {
                         )
                         let nextExtraNotice = Self.combineExtraSystemNotices(
                             staticSystemNotice,
-                            LocalWorkspaceManager.shared.catalogNotice(for: conversationId, inputBudgetTokens: inputBudget)
+                            LocalWorkspaceManager.workspaceIndexReminder(for: conversationId)
                         )
                         ContextTokenStore.shared.refreshBaseline(
                             conversation: conversation,
@@ -1701,7 +1700,7 @@ class AgentCoordinator: ObservableObject {
                             settings: effectiveSettings,
                             messages: recoveryMessages,
                             tools: nil,
-                            extraSystemNotice: nil,
+                            extraSystemNotice: staticSystemNotice,
                             conversationId: conversationId,
                             conversationTitle: conversation.title,
                             turnId: turnId,
