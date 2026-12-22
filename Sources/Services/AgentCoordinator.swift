@@ -1782,14 +1782,36 @@ class AgentCoordinator: ObservableObject {
                 if isCancelledByUser || Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
                     return
                 }
+                let partial = streamingState.snapshotPartial()
                 streamingState.reset()
-                if msgIndex < conversation.messages.count,
-                   conversation.messages[msgIndex].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   (conversation.messages[msgIndex].toolCalls ?? []).isEmpty {
-                    conversation.messages.remove(at: msgIndex)
+                var preservedPartial = false
+                if msgIndex < conversation.messages.count {
+                    if conversation.messages[msgIndex].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       !partial.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        conversation.messages[msgIndex].content = partial.text
+                        preservedPartial = true
+                    }
+                    if (conversation.messages[msgIndex].reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       !partial.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        conversation.messages[msgIndex].reasoningContent = partial.reasoning
+                        conversation.messages[msgIndex].reasoningDuration = partial.reasoningDuration
+                        preservedPartial = true
+                    }
+                    if conversation.messages[msgIndex].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       (conversation.messages[msgIndex].reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       (conversation.messages[msgIndex].toolCalls ?? []).isEmpty {
+                        conversation.messages.remove(at: msgIndex)
+                    } else if preservedPartial {
+                        conversation.messages[msgIndex].generationDuration = max(0.1, Date().timeIntervalSince(turnStartDate))
+                        conversation.updatedAt = Date()
+                    }
                 }
                 DataStorage.shared.updateConversation(conversation, persistImmediately: true)
-                errorMessage = error.localizedDescription
+                if preservedPartial {
+                    errorMessage = "连接已中断，已保留已生成内容：\(error.localizedDescription)"
+                } else {
+                    errorMessage = error.localizedDescription
+                }
                 break
             }
         }
