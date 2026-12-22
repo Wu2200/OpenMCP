@@ -396,13 +396,47 @@ struct AttachmentFilePreviewSheet: View {
                 theme.background.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Label(liveSummaryLabel, systemImage: attachment.iconName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(theme.secondaryText)
-                            .lineLimit(1)
+                    HStack(spacing: 8) {
+                        if let kind = previewKind {
+                            HStack(spacing: 2) {
+                                Button {
+                                    showPreview = true
+                                } label: {
+                                    Text(kind == .svg ? "预览" : "运行")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(showPreview ? .white : theme.secondaryText)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 3.5)
+                                        .background(showPreview ? theme.accent : Color.clear)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
 
-                        Spacer()
+                                Button {
+                                    showPreview = false
+                                } label: {
+                                    Text("源码")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(!showPreview ? .white : theme.secondaryText)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 3.5)
+                                        .background(!showPreview ? theme.accent : Color.clear)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(2)
+                            .background(theme.cardBackground)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                        } else {
+                            Label(liveSummaryLabel, systemImage: attachment.iconName)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
 
                         if canSaveToWorkspace {
                             Button(action: {
