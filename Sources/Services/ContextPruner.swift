@@ -77,8 +77,10 @@ enum ContextPruner {
         var prepared = messages
         var didPrune = false
 
-        // 常态折叠过时或较早的本地工作区读/搜结果，避免单文件分段读取或跨轮次占用大量上下文
+        // 仅在“已被后续编辑淘汰”或“完全同参数重复读取”时折叠本地读/搜结果，避免无谓改写旧消息打断 Prefix Cache；
+        // 对外部大体积 MCP 工具输出做同参数覆盖去重与写后读失效，只保留最新一份大结果。
         foldStaleLocalWorkspaceResults(&prepared)
+        foldSupersededExternalToolResults(&prepared)
 
         func totalTokens(_ items: [ChatMessage]) -> Int {
             baseInstructionTokens
@@ -86,7 +88,7 @@ enum ContextPruner {
                 + (didPrune ? estimatedTokenCount(contextNotice) + 2 : 0)
         }
         if Double(totalTokens(prepared)) >= Double(inputBudget) * 0.8 {
-            didPrune = maskConsumedToolResults(&prepared)
+            didPrune = maskConsumedToolResults(&prepared, inputBudget: inputBudget)
         }
 
         if totalTokens(prepared) > inputBudget {
@@ -207,22 +209,29 @@ enum ContextPruner {
         )
     }
 
-    private static func maskConsumedToolResults(_ messages: inout [ChatMessage]) -> Bool {
+    private static func maskConsumedToolResults(_ messages: inout [ChatMessage], inputBudget: Int) -> Bool {
         var hasSubstantiveAssistantTextAfter = false
         var didMask = false
+        // 保护近期活跃工具输出窗口（借鉴 OpenCode PRUNE_PROTECT 并按上下文预算缩放），优先压缩更早的历史输出以兼顾工作记忆与前缀缓存
+        let protectedTailTokens = min(40_000, max(8_000, inputBudget / 12))
+        var recentToolTokens = 0
+
         for index in messages.indices.reversed() {
             let message = messages[index]
-            if message.role == .tool,
-               hasSubstantiveAssistantTextAfter,
-               message.content.count > 400 {
-                let compacted = String(message.content.prefix(180))
-                    + "\n…\n"
-                    + String(message.content.suffix(100))
-                    + "\n"
-                    + consumedToolResultNotice
-                if compacted.count < message.content.count {
-                    messages[index].content = compacted
-                    didMask = true
+            if message.role == .tool {
+                let msgTokens = estimatedTokens(for: message)
+                if recentToolTokens < protectedTailTokens {
+                    recentToolTokens += msgTokens
+                } else if hasSubstantiveAssistantTextAfter, message.content.count > 1_200 {
+                    let compacted = String(message.content.prefix(220))
+                        + "\n…\n"
+                        + String(message.content.suffix(120))
+                        + "\n"
+                        + consumedToolResultNotice
+                    if compacted.count < message.content.count {
+                        messages[index].content = compacted
+                        didMask = true
+                    }
                 }
             }
 
@@ -321,20 +330,13 @@ enum ContextPruner {
             lastModifiedIndexByPath[path] = idx
         }
 
-        let userIndices = messages.indices.filter { messages[$0].role == .user }
-        let lastUserIdx = userIndices.last ?? 0
-        let prevUserIdx = userIndices.count >= 2 ? userIndices[userIndices.count - 2] : 0
-
-        var readIndicesInCurrentTurn: [Int] = []
-        var searchIndicesInCurrentTurn: [Int] = []
-        var readIndicesInPrevTurn: [Int] = []
         var latestIndexByDedupKey: [String: Int] = [:]
         var staleEditedIndices: Set<Int> = []
+        let minLocalFoldChars = 1_200
 
         for idx in messages.indices where messages[idx].role == .tool {
             let content = messages[idx].content
-            guard content.count > 260,
-                  !content.hasPrefix("Error:"),
+            guard !Self.isToolErrorOutput(content),
                   let callId = messages[idx].toolCallId,
                   let meta = callMetaById[callId],
                   (meta.name == LocalWorkspaceTools.readFileName || meta.name == LocalWorkspaceTools.searchFilesName) else {
@@ -351,61 +353,12 @@ enum ContextPruner {
             if let key = meta.dedupKey {
                 latestIndexByDedupKey[key] = idx
             }
-
-            if meta.name == LocalWorkspaceTools.readFileName {
-                if idx >= lastUserIdx {
-                    readIndicesInCurrentTurn.append(idx)
-                } else if userIndices.count >= 2 && idx >= prevUserIdx {
-                    readIndicesInPrevTurn.append(idx)
-                }
-            } else if idx >= lastUserIdx {
-                searchIndicesInCurrentTurn.append(idx)
-            }
-        }
-
-        // 计算允许保留完整原文的索引集合
-        var keptIndices: Set<Int> = []
-
-        let activeCurrentReads = readIndicesInCurrentTurn.filter { idx in
-            guard let callId = messages[idx].toolCallId,
-                  let key = callMetaById[callId]?.dedupKey else { return true }
-            return latestIndexByDedupKey[key] == idx
-        }
-        if let newestRead = activeCurrentReads.last {
-            keptIndices.insert(newestRead)
-            if activeCurrentReads.count >= 2 {
-                let secondRead = activeCurrentReads[activeCurrentReads.count - 2]
-                if messages[newestRead].content.count + messages[secondRead].content.count <= 48_000 {
-                    keptIndices.insert(secondRead)
-                }
-            }
-        }
-
-        let activeCurrentSearches = searchIndicesInCurrentTurn.filter { idx in
-            guard let callId = messages[idx].toolCallId,
-                  let key = callMetaById[callId]?.dedupKey else { return true }
-            return latestIndexByDedupKey[key] == idx
-        }
-        if let newestSearch = activeCurrentSearches.last {
-            keptIndices.insert(newestSearch)
-        }
-
-        if activeCurrentReads.isEmpty {
-            let activePrevReads = readIndicesInPrevTurn.filter { idx in
-                guard let callId = messages[idx].toolCallId,
-                      let key = callMetaById[callId]?.dedupKey else { return true }
-                return latestIndexByDedupKey[key] == idx
-            }
-            if let lastPrevRead = activePrevReads.last,
-               messages[lastPrevRead].content.count <= 12_000 {
-                keptIndices.insert(lastPrevRead)
-            }
         }
 
         for idx in messages.indices where messages[idx].role == .tool {
             let content = messages[idx].content
-            guard content.count > 260,
-                  !content.hasPrefix("Error:"),
+            guard content.count >= minLocalFoldChars,
+                  !Self.isToolErrorOutput(content),
                   let callId = messages[idx].toolCallId,
                   let meta = callMetaById[callId],
                   (meta.name == LocalWorkspaceTools.readFileName || meta.name == LocalWorkspaceTools.searchFilesName) else {
@@ -413,13 +366,10 @@ enum ContextPruner {
             }
 
             let isStaleAfterEdit = staleEditedIndices.contains(idx)
-            if keptIndices.contains(idx) && !isStaleAfterEdit {
-                continue
-            }
-
             let isDuplicate = meta.dedupKey.flatMap { latestIndexByDedupKey[$0] != idx } ?? false
-            // 仅在被后续修改淘汰、重复读取，或超过 400 字且不在保留窗口内时折叠
-            if !isStaleAfterEdit && !isDuplicate && content.count <= 400 {
+            // 仅折叠“文件随后已被修改”或“后续被完全相同参数重新读取”的较大旧结果；
+            // 未修改且未重复读取的内容保持原样，避免跨轮次改写历史打断 Prefix Cache 及引发模型反复重读循环。
+            guard isStaleAfterEdit || isDuplicate else {
                 continue
             }
 
@@ -428,7 +378,196 @@ enum ContextPruner {
             if isStaleAfterEdit {
                 messages[idx].content = "[已折叠过时读取：\(label)（原 \(content.count) 字）— 该文件随后已被修改，如需最新内容请重新按需读取。]"
             } else {
-                messages[idx].content = "[已折叠历史本地读取：\(label)（原 \(content.count) 字）— 原文件仍在本地工作区，如需可按行号或搜索重新查看。]"
+                messages[idx].content = "[已折叠重复本地读取：\(label)（原 \(content.count) 字）— 已被后续相同调用的最新结果覆盖，仅保留最新一份。]"
+            }
+        }
+    }
+
+    private static func isToolErrorOutput(_ content: String) -> Bool {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("Error:")
+            || trimmed.hasPrefix("MCP 请求失败")
+            || trimmed.hasPrefix("Encountered error")
+    }
+
+    /// 对外部大体积 MCP 工具输出（≥ 4,000 字）执行同参数重复覆盖去重与远端文件写后读失效：
+    /// 小体积输出保持不动以保护服务端 Prefix Cache；大体积重复读取/已过时读取只保留最新单份。
+    private static func foldSupersededExternalToolResults(_ messages: inout [ChatMessage]) {
+        guard !messages.isEmpty else { return }
+
+        let minExternalFoldChars = 4_000
+        let builtInNames: Set<String> = [
+            LocalWorkspaceTools.listFilesName,
+            LocalWorkspaceTools.readFileName,
+            LocalWorkspaceTools.searchFilesName,
+            LocalWorkspaceTools.writeFileName,
+            LocalWorkspaceTools.editFileName,
+            LocalWorkspaceTools.deleteFileName,
+            MCPToolDiscovery.toolName,
+            MCPToolDiscovery.resourceReadToolName
+        ]
+
+        struct RemoteResourceRef {
+            let baseKey: String
+            let ref: String
+        }
+
+        struct ExternalCallMeta {
+            let name: String
+            let dedupKey: String
+            let readResource: RemoteResourceRef?
+            let readDisplayPath: String?
+            let writeResources: [RemoteResourceRef]
+        }
+
+        func canonicalArgsJSON(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  JSONSerialization.isValidJSONObject(obj),
+                  let sortedData = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                  let canonical = String(data: sortedData, encoding: .utf8) else {
+                return trimmed
+            }
+            return canonical
+        }
+
+        func cleanRemotePath(_ raw: String?) -> String? {
+            guard var p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
+                return nil
+            }
+            while p.hasPrefix("/") && p.count > 1 {
+                p.removeFirst()
+            }
+            return p.isEmpty ? nil : p
+        }
+
+        func makeResourceRef(toolName: String, args: [String: Any], path: String) -> RemoteResourceRef {
+            let owner = (args["owner"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let repo = (args["repo"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ref = ((args["branch"] as? String) ?? (args["ref"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !owner.isEmpty && !repo.isEmpty {
+                return RemoteResourceRef(baseKey: "repo::\(owner)/\(repo)::\(path)", ref: ref)
+            }
+            let prefix = toolName.split(separator: "_", maxSplits: 1).first.map(String.init) ?? toolName
+            return RemoteResourceRef(baseKey: "srv::\(prefix.lowercased())::\(path)", ref: ref)
+        }
+
+        func isRemoteReadTool(_ lowerName: String) -> Bool {
+            lowerName.hasSuffix("get_file_contents")
+                || lowerName.hasSuffix("read_file_lines")
+                || lowerName.hasSuffix("read_file")
+        }
+
+        func isRemoteWriteTool(_ lowerName: String) -> Bool {
+            lowerName.hasSuffix("edit_file")
+                || lowerName.hasSuffix("create_or_update_file")
+                || lowerName.hasSuffix("write_file")
+                || lowerName.hasSuffix("delete_file")
+                || lowerName.hasSuffix("push_files")
+        }
+
+        var metaByCallId: [String: ExternalCallMeta] = [:]
+        for message in messages where message.role == .assistant {
+            for call in message.toolCalls ?? [] {
+                let name = call.name
+                if builtInNames.contains(name) || TaskPlanTools.isTaskPlanTool(name) {
+                    continue
+                }
+                let lower = name.lowercased()
+                let canonical = canonicalArgsJSON(call.arguments)
+                let dedupKey = "\(name)::\(canonical)"
+
+                var parsedObj: [String: Any] = [:]
+                if let data = call.arguments.data(using: .utf8),
+                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    parsedObj = dict
+                }
+
+                var readRef: RemoteResourceRef? = nil
+                var readPath: String? = nil
+                var writeRefs: [RemoteResourceRef] = []
+
+                if isRemoteReadTool(lower), let path = cleanRemotePath(parsedObj["path"] as? String) {
+                    readPath = path
+                    readRef = makeResourceRef(toolName: name, args: parsedObj, path: path)
+                } else if isRemoteWriteTool(lower) {
+                    if let path = cleanRemotePath(parsedObj["path"] as? String) {
+                        writeRefs.append(makeResourceRef(toolName: name, args: parsedObj, path: path))
+                    }
+                    if let files = parsedObj["files"] as? [[String: Any]] {
+                        for file in files {
+                            if let fPath = cleanRemotePath(file["path"] as? String) {
+                                writeRefs.append(makeResourceRef(toolName: name, args: parsedObj, path: fPath))
+                            }
+                        }
+                    }
+                }
+
+                metaByCallId[call.id] = ExternalCallMeta(
+                    name: name,
+                    dedupKey: dedupKey,
+                    readResource: readRef,
+                    readDisplayPath: readPath,
+                    writeResources: writeRefs
+                )
+            }
+        }
+
+        guard !metaByCallId.isEmpty else { return }
+
+        var latestSuccessIndexByDedupKey: [String: Int] = [:]
+        var writeEventsByBaseKey: [String: [(index: Int, ref: String)]] = [:]
+
+        for idx in messages.indices where messages[idx].role == .tool {
+            let content = messages[idx].content
+            guard !Self.isToolErrorOutput(content),
+                  let callId = messages[idx].toolCallId,
+                  let meta = metaByCallId[callId] else {
+                continue
+            }
+            latestSuccessIndexByDedupKey[meta.dedupKey] = idx
+            for wRef in meta.writeResources {
+                writeEventsByBaseKey[wRef.baseKey, default: []].append((index: idx, ref: wRef.ref))
+            }
+        }
+
+        for idx in messages.indices where messages[idx].role == .tool {
+            let content = messages[idx].content
+            guard content.count >= minExternalFoldChars,
+                  !Self.isToolErrorOutput(content),
+                  let callId = messages[idx].toolCallId,
+                  let meta = metaByCallId[callId] else {
+                continue
+            }
+
+            let isStaleAfterRemoteWrite: Bool = {
+                guard let rRef = meta.readResource,
+                      let writes = writeEventsByBaseKey[rRef.baseKey] else {
+                    return false
+                }
+                return writes.contains { w in
+                    idx < w.index && (rRef.ref.isEmpty || w.ref.isEmpty || rRef.ref == w.ref)
+                }
+            }()
+
+            let isSupersededDuplicate: Bool = {
+                guard let latestIdx = latestSuccessIndexByDedupKey[meta.dedupKey] else {
+                    return false
+                }
+                return idx < latestIdx
+            }()
+
+            guard isStaleAfterRemoteWrite || isSupersededDuplicate else {
+                continue
+            }
+
+            if isStaleAfterRemoteWrite {
+                let label = meta.readDisplayPath ?? meta.name
+                messages[idx].content = "[已折叠过时远端文件读取：\(label)（原 \(content.count) 字）— 该文件随后已被修改，如需最新内容请重新读取。]"
+            } else {
+                messages[idx].content = "[已折叠重复工具输出：\(meta.name)（原 \(content.count) 字）— 已被后续相同参数调用的最新结果覆盖，仅保留最新一份。]"
             }
         }
     }
