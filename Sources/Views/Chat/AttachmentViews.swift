@@ -319,7 +319,23 @@ struct AttachmentFilePreviewSheet: View {
     @State private var isCopied: Bool = false
     @State private var savedToWorkspacePath: String? = nil
     @State private var wrapLines: Bool = true
+    @State private var showPreview: Bool = false
+    @State private var didInitializePreviewMode: Bool = false
+    @State private var shareExportFile: ShareableExportFile? = nil
     @State private var searchQuery: String = ""
+
+    private var previewKind: WebPreviewKind? {
+        WebPreviewKind.detect(fileName: attachment.fileName, content: fullText)
+    }
+
+    private var previewBaseURL: URL? {
+        guard let wp = attachment.workspacePath, !wp.isEmpty,
+              let normalized = try? LocalWorkspaceManager.normalizeRelativePath(wp),
+              let url = try? LocalWorkspaceManager.resolvedURL(for: normalized, conversationId: resolvedConversationScope(for: wp)) else {
+            return nil
+        }
+        return url.deletingLastPathComponent()
+    }
 
     private func resolvedConversationScope(for wp: String) -> String? {
         if let explicit = attachment.workspaceConversationId {
