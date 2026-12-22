@@ -1204,6 +1204,44 @@ final class LocalWorkspaceManager: ObservableObject {
         return baseMessage + "\n变更预览：\n" + diffBlocks.joined(separator: "\n")
     }
 
+    /// 纯静态工作区系统说明：放在 system 提示词中，绝不随文件编辑/增删变化，确保整段对话的 Prefix/Prompt Cache 100% 稳定命中。
+    nonisolated static let staticSystemNotice: String = """
+    [当前运行环境与本对话独立工作区]
+    你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用为当前对话独立分配了持久化本地文件工作区（默认与其他对话隔离，仅包含本对话文件及用户手动引入的文件；用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
+    自主文件协作规范：
+    1. 当你需要为用户编写脚本、配置文件、HTML/SVG、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并保存到当前对话工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
+    2. 工作区文件全文不会默认塞入系统提示词（以保护服务端 Prefix Cache 并节省上下文）：修改或分析已有文件前，若近期工具消息尚未包含最新相关片段，请先用 workspace_search_files 定位关键行号，再用 workspace_read_file（指定 start_line / end_line）按需局部读取；若近期消息已有最新内容，切勿重复读取；
+    3. 修改已有文件优先调用 workspace_edit_file 原地局部替换；同一文件需修改多处位置时，务必优先在单次 workspace_edit_file 调用中通过 edits 数组批量提交全部改动，不要拆成多次零碎调用；
+    4. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
+    """
+
+    /// 轻量级工作区目录尾部提示：仅在工作区存在文件时返回文件名、行数与体积索引（不读取/注入大文件全文），
+    /// 通过请求尾部的动态 <system-reminder> 发送，避免修改文件时推倒 system 前缀缓存。
+    nonisolated static func workspaceIndexReminder(for conversationId: String? = nil) -> String? {
+        let normalizedId = normalizedConversationId(conversationId)
+        ensureCachePopulated(for: normalizedId)
+        let entries = WorkspaceMetadataCacheBox.shared.allEntries(for: normalizedId)
+        guard !entries.isEmpty else { return nil }
+
+        // 按相对路径稳定排序，避免文件修改时间戳变化导致整个列表顺序抖动
+        let sorted = entries.sorted { $0.relativePath < $1.relativePath }
+        let listed = sorted.prefix(40).map { entry -> String in
+            let tag = entry.relativePath.hasPrefix("tool_outputs/") ? " [工具溢出结果，按需搜索/分段读取]" : ""
+            return "- \(entry.relativePath) (\(entry.lineCount) 行, \(formatByteSize(entry.fileSize)))\(tag)"
+        }
+        let extra = sorted.count > 40 ? "\n- ... 另有 \(sorted.count - 40) 个文件可通过 workspace_list_files 查看" : ""
+        return "[当前对话本地工作区文件目录（共 \(sorted.count) 个，按需用 workspace_search_files / workspace_read_file 局部读取，勿凭记忆猜测行号）]\n"
+            + listed.joined(separator: "\n")
+            + extra
+    }
+
+    func workspaceIndexReminderInBackground(for conversationId: String? = nil) async -> String? {
+        let normalizedId = Self.normalizedConversationId(conversationId)
+        return await Task.detached(priority: .userInitiated) {
+            Self.workspaceIndexReminder(for: normalizedId)
+        }.value
+    }
+
     func catalogNotice(for conversationId: String? = nil, inputBudgetTokens: Int = 128_000) -> String? {
         let normalizedId = Self.normalizedConversationId(conversationId)
         Self.ensureCachePopulated(for: normalizedId)
@@ -1214,12 +1252,7 @@ final class LocalWorkspaceManager: ObservableObject {
            cached.inputBudgetTokens == inputBudgetTokens {
             return cached.notice
         }
-        let scopedFiles = files(for: normalizedId)
-        let result = Self.buildCatalogNotice(
-            scopedFiles: scopedFiles,
-            normalizedId: normalizedId,
-            inputBudgetTokens: inputBudgetTokens
-        )
+        let result = Self.buildCatalogNotice(normalizedId: normalizedId)
         catalogNoticeCache[cacheKey] = CachedCatalogNotice(
             version: currentVersion,
             inputBudgetTokens: inputBudgetTokens,
@@ -1237,13 +1270,8 @@ final class LocalWorkspaceManager: ObservableObject {
            cached.inputBudgetTokens == inputBudgetTokens {
             return cached.notice
         }
-        let scopedFiles = files(for: normalizedId)
         let result = await Task.detached(priority: .userInitiated) {
-            Self.buildCatalogNotice(
-                scopedFiles: scopedFiles,
-                normalizedId: normalizedId,
-                inputBudgetTokens: inputBudgetTokens
-            )
+            Self.buildCatalogNotice(normalizedId: normalizedId)
         }.value
         guard !Task.isCancelled else { return result }
         catalogNoticeCache[cacheKey] = CachedCatalogNotice(
@@ -1254,90 +1282,11 @@ final class LocalWorkspaceManager: ObservableObject {
         return result
     }
 
-    nonisolated private static func buildCatalogNotice(
-        scopedFiles: [WorkspaceFileItem],
-        normalizedId: String?,
-        inputBudgetTokens: Int
-    ) -> String {
-        ensureCachePopulated(for: normalizedId)
-
-        let header = """
-        [当前运行环境与本对话独立工作区]
-        你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用为当前对话独立分配了持久化本地文件工作区（默认与其他对话隔离，仅包含本对话文件及用户手动引入的文件；用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
-        """
-
-        // 自动将当前对话中非溢出、可读且不超出上下文总预算的本地文件全文注入上下文
-        let autoInjectBudgetChars = max(16_000, inputBudgetTokens * 2)
-        var injectedCharTotal = 0
-        var injectedPaths: Set<String> = []
-        var injectedBlocks: [String] = []
-
-        let candidateFiles = scopedFiles
-            .filter { !$0.relativePath.hasPrefix("tool_outputs/") }
-            .sorted { $0.updatedAt > $1.updatedAt }
-
-        for file in candidateFiles {
-            guard file.fileSize <= autoInjectBudgetChars * 3,
-                  let normalized = try? normalizeRelativePath(file.relativePath),
-                  let url = try? resolvedURL(for: normalized, conversationId: normalizedId),
-                  let data = try? Data(contentsOf: url),
-                  let rawText = decodeText(from: data) else {
-                continue
-            }
-            let normalizedText = rawText.replacingOccurrences(of: "\r\n", with: "\n")
-            let lines = normalizedText.components(separatedBy: "\n")
-            var numberedLines: [String] = []
-            numberedLines.reserveCapacity(lines.count)
-            for (idx, line) in lines.enumerated() {
-                numberedLines.append("L\(idx + 1): \(line)")
-            }
-            let body = numberedLines.joined(separator: "\n")
-            let block = """
-            === 文件: \(file.relativePath) (共 \(file.lineCount) 行, \(file.formattedByteSize)) ===
-            \(body)
-            === 文件结束: \(file.relativePath) ===
-            """
-            guard block.count <= autoInjectBudgetChars,
-                  injectedCharTotal + block.count <= autoInjectBudgetChars else {
-                continue
-            }
-            injectedPaths.insert(file.relativePath)
-            injectedBlocks.append(block)
-            injectedCharTotal += block.count
+    nonisolated private static func buildCatalogNotice(normalizedId: String?) -> String {
+        if let indexReminder = workspaceIndexReminder(for: normalizedId) {
+            return staticSystemNotice + "\n\n" + indexReminder
         }
-
-        let filesSection: String
-        if scopedFiles.isEmpty {
-            filesSection = "当前对话工作区状态：暂无文件。"
-        } else {
-            let listed = scopedFiles.prefix(40).map { file in
-                let tag: String
-                if injectedPaths.contains(file.relativePath) {
-                    tag = " [全文已直接注入下文]"
-                } else if file.relativePath.hasPrefix("tool_outputs/") {
-                    tag = " [溢出结果，按需搜索/分段读取]"
-                } else {
-                    tag = " [未全文注入，按需搜索/局部读取]"
-                }
-                return "- \(file.relativePath) (\(file.lineCount) 行, \(file.formattedByteSize))\(tag)"
-            }
-            let extra = scopedFiles.count > 40 ? "\n- ... 另有 \(scopedFiles.count - 40) 个文件可通过 workspace_list_files 查看" : ""
-            filesSection = "当前对话工作区文件（\(scopedFiles.count) 个）：\n\(listed.joined(separator: "\n"))\(extra)"
-        }
-
-        let rules = """
-        自主文件协作规范：
-        1. 当你需要为用户编写脚本、配置文件、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并注入到当前对话工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
-        2. 对于下方「当前对话工作区文件全文」中已完整注入的文件，你已直接拥有最新完整内容与行号——严禁再调用 workspace_read_file 重复读取！请直接分析或调用 workspace_edit_file 原地局部修改；若同一文件需修改多处位置，务必优先在单次 workspace_edit_file 调用中通过 edits 数组批量提交全部改动，不要拆成几十次零碎调用；
-        3. 仅当目标文件未全文注入（如超大文件或 tool_outputs/ 溢出文件）时，先用 workspace_search_files 定位关键行号后再按需局部读取；
-        4. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
-        """
-
-        var sections = [header, filesSection, rules]
-        if !injectedBlocks.isEmpty {
-            sections.append("[当前对话工作区文件全文（实时最新内容）]\n" + injectedBlocks.joined(separator: "\n\n"))
-        }
-        return sections.joined(separator: "\n")
+        return staticSystemNotice
     }
 
     func urlForFile(relativePath: String, conversationId: String? = nil) -> URL? {
