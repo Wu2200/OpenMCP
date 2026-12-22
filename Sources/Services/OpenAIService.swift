@@ -533,9 +533,18 @@ class OpenAIService {
                 }
                 if Self.isTransientNetworkError(error), attempt < maxRetries {
                     attempt += 1
-                    let delay = pow(2.0, Double(attempt - 1)) + Double.random(in: 0.1...0.5)
-                    await onStatusUpdate?("网络波动，第 \(attempt) 次重连中...")
-                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    let waited = await Self.waitForNetworkIfOffline(maxWaitSeconds: 20) {
+                        await onStatusUpdate?("网络已断开，等待恢复后自动重连...")
+                    }
+                    try Task.checkCancellation()
+                    if waited {
+                        await onStatusUpdate?("网络已恢复，正在重连 (第 \(attempt) 次)...")
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                    } else {
+                        let delay = min(6.0, pow(2.0, Double(attempt - 1)) + Double.random(in: 0.1...0.5))
+                        await onStatusUpdate?("网络波动，第 \(attempt) 次重连中...")
+                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    }
                     continue
                 }
                 let nsErr = error as NSError
