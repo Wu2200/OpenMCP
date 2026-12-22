@@ -1421,7 +1421,8 @@ class OpenAIService {
         includeDiscoveryTool: Bool,
         includeLocalWorkspaceTools: Bool = true,
         includeTaskPlanTool: Bool = true,
-        includeMCPResourceTool: Bool = false
+        includeMCPResourceTool: Bool = false,
+        includeMCPDownloadTool: Bool = false
     ) -> [[String: Any]]? {
         var tools: [[String: Any]] = []
         if includeLocalWorkspaceTools {
@@ -1432,6 +1433,9 @@ class OpenAIService {
         }
         if includeMCPResourceTool {
             tools.append(MCPToolDiscovery.resourceReadDefinition)
+        }
+        if includeMCPDownloadTool {
+            tools.append(MCPToolDiscovery.downloadFetchDefinition)
         }
         tools.append(contentsOf: selectedMCPTools)
         if includeDiscoveryTool {
