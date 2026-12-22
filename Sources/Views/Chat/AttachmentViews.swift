@@ -579,6 +579,15 @@ struct AttachmentFilePreviewSheet: View {
                     }
                 }
             }
+            .onAppear {
+                if !didInitializePreviewMode {
+                    didInitializePreviewMode = true
+                    showPreview = (previewKind != nil)
+                }
+            }
+            .sheet(item: $shareExportFile) { file in
+                ActivityShareSheet(activityItems: [file.url])
+            }
         }
     }
 }
