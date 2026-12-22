@@ -267,6 +267,9 @@ class AgentCoordinator: ObservableObject {
         if MCPToolDiscovery.isResourceReadCall(name: rawName) {
             return "读取 MCP 资源"
         }
+        if MCPToolDiscovery.isDownloadFetchCall(name: rawName) {
+            return "拉取 MCP 下载内容"
+        }
         if LocalWorkspaceTools.isWorkspaceTool(rawName) {
             return LocalWorkspaceTools.readableName(rawName)
         }
@@ -980,6 +983,7 @@ class AgentCoordinator: ObservableObject {
         let mcpCatalogNotice = useDiscovery ? MCPToolDiscovery.catalogNotice(for: availableMCPTools) : nil
         let mcpResourceNotice = MCPToolDiscovery.resourceCatalogNotice(for: servers)
         let hasMCPResources = (mcpResourceNotice != nil)
+        let hasEnabledMCPServers = servers.contains(where: \.isEnabled)
         let staticSystemNotice = Self.combineExtraSystemNotices(
             mcpCatalogNotice,
             mcpResourceNotice,
@@ -997,7 +1001,8 @@ class AgentCoordinator: ObservableObject {
                 selectedMCPTools: selectedMCPTools,
                 includeDiscoveryTool: useDiscovery,
                 includeLocalWorkspaceTools: true,
-                includeMCPResourceTool: hasMCPResources
+                includeMCPResourceTool: hasMCPResources,
+                includeMCPDownloadTool: hasEnabledMCPServers
             )
             let initialWorkspaceReminder = await LocalWorkspaceManager.shared.workspaceIndexReminderInBackground(
                 for: conversationId
@@ -1065,7 +1070,8 @@ class AgentCoordinator: ObservableObject {
                     selectedMCPTools: selectedMCPTools,
                     includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
                     includeLocalWorkspaceTools: true,
-                    includeMCPResourceTool: hasMCPResources
+                    includeMCPResourceTool: hasMCPResources,
+                    includeMCPDownloadTool: hasEnabledMCPServers
                 )
             let wrapUpNotice: String? = {
                 if shouldForceFinalizeNextStep {
@@ -1337,7 +1343,7 @@ class AgentCoordinator: ObservableObject {
                             let call = executingCalls[i]
                             if TaskPlanTools.isTaskPlanTool(call.name) || LocalWorkspaceTools.isWorkspaceTool(call.name) {
                                 localIndices.append(i)
-                            } else if MCPToolDiscovery.isResourceReadCall(name: call.name) {
+                            } else if MCPToolDiscovery.isResourceReadCall(name: call.name) || MCPToolDiscovery.isDownloadFetchCall(name: call.name) {
                                 remoteIndices.append(i)
                             } else if toolServerMap[call.name] != nil {
                                 if !Set(selectedMCPTools.compactMap {
@@ -1413,6 +1419,7 @@ class AgentCoordinator: ObservableObject {
                         if !remoteIndices.isEmpty {
                             let snapshotCalls = executingCalls
                             let enabledServers = servers.filter(\.isEnabled)
+                            let targetConversationId = conversationId
                             let maxConcurrency = 8
                             await withTaskGroup(of: (Int, ToolOutcome).self) { group in
                                 var nextOffset = 0
@@ -1423,6 +1430,166 @@ class AgentCoordinator: ObservableObject {
                                     nextOffset += 1
                                     let call = snapshotCalls[idx]
                                     let args = call.arguments
+                                    if MCPToolDiscovery.isDownloadFetchCall(name: call.name) {
+                                        group.addTask {
+                                            let callStart = CFAbsoluteTimeGetCurrent()
+                                            let parsed = MCPToolDiscovery.parseDownloadFetchArguments(args)
+                                            guard !parsed.url.isEmpty else {
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: "Error: 缺少必填参数 url。",
+                                                        images: [],
+                                                        error: "缺少参数 url",
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: "MCP 下载",
+                                                        displayToolName: "mcp_download",
+                                                        isRemoteMCP: false
+                                                    )
+                                                )
+                                            }
+                                            guard let matched = MCPService.matchServer(
+                                                forRawURL: parsed.url,
+                                                serverName: parsed.serverName,
+                                                in: enabledServers
+                                            ) else {
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: "Error: 仅允许拉取与已启用 MCP 服务同源（相同协议、主机与端口）的下载链接，未匹配到来源服务：\(parsed.url)",
+                                                        images: [],
+                                                        error: "非同源或未匹配到服务",
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: parsed.serverName.isEmpty ? "MCP 下载" : parsed.serverName,
+                                                        displayToolName: "mcp_download",
+                                                        isRemoteMCP: false
+                                                    )
+                                                )
+                                            }
+                                            do {
+                                                let downloaded = try await MCPService.shared.fetchDownload(
+                                                    server: matched.server,
+                                                    url: matched.resolvedURL
+                                                )
+                                                let sizeText = ByteCountFormatter.string(fromByteCount: Int64(downloaded.data.count), countStyle: .file)
+                                                let truncatedNote = downloaded.truncated
+                                                    ? "\n[提示：文件超过 4 MB 上限，仅读取了前 4 MB]"
+                                                    : ""
+
+                                                func saveToWorkspace() async -> WorkspaceFileItem? {
+                                                    await MainActor.run {
+                                                        let preferred = "mcp_downloads/\(downloaded.suggestedFileName)"
+                                                        let uniquePath = LocalWorkspaceManager.shared.uniqueSuggestedPath(
+                                                            preferredName: preferred,
+                                                            conversationId: targetConversationId
+                                                        )
+                                                        return try? LocalWorkspaceManager.shared.saveFileData(
+                                                            relativePath: uniquePath,
+                                                            data: downloaded.data,
+                                                            conversationId: targetConversationId
+                                                        )
+                                                    }
+                                                }
+
+                                                if let imageMime = MCPService.normalizedImageMimeType(downloaded.mimeType), !downloaded.truncated {
+                                                    let img = MCPExtractedImage(
+                                                        mimeType: imageMime,
+                                                        base64Data: downloaded.data.base64EncodedString()
+                                                    )
+                                                    var summary = "[已拉取图片附件: \(downloaded.suggestedFileName) · \(sizeText) · \(imageMime)]"
+                                                    if parsed.saveToWorkspace, let saved = await saveToWorkspace() {
+                                                        summary += "\n已保存至当前对话工作区：`\(saved.relativePath)`"
+                                                    }
+                                                    return (
+                                                        idx,
+                                                        ToolOutcome(
+                                                            output: summary,
+                                                            images: [img],
+                                                            error: nil,
+                                                            duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                            serverName: matched.server.name,
+                                                            displayToolName: "mcp_download",
+                                                            isRemoteMCP: true
+                                                        )
+                                                    )
+                                                }
+
+                                                if MCPService.isTextLikeDownload(
+                                                    mimeType: downloaded.mimeType,
+                                                    contentType: downloaded.contentType,
+                                                    data: downloaded.data,
+                                                    truncated: downloaded.truncated
+                                                ), let text = MCPService.decodeUTF8Safely(downloaded.data, truncated: downloaded.truncated) {
+                                                    if parsed.saveToWorkspace, let saved = await saveToWorkspace() {
+                                                        let preview = String(text.prefix(1500))
+                                                        let suffix = text.count > 1500 ? "\n…（后续内容请使用 workspace_read_file 读取）" : ""
+                                                        let output = """
+                                                        [已保存 MCP 下载文件至工作区: \(saved.relativePath) · \(sizeText) · \(downloaded.mimeType)]\(truncatedNote)
+                                                        共 \(saved.lineCount) 行，前段预览：
+                                                        \(preview)\(suffix)
+                                                        """
+                                                        return (
+                                                            idx,
+                                                            ToolOutcome(
+                                                                output: output,
+                                                                images: [],
+                                                                error: nil,
+                                                                duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                                serverName: matched.server.name,
+                                                                displayToolName: "mcp_download",
+                                                                isRemoteMCP: true
+                                                            )
+                                                        )
+                                                    }
+                                                    let output = "[下载内容: \(downloaded.suggestedFileName) · \(sizeText) · \(downloaded.mimeType)]\(truncatedNote)\n\(text)"
+                                                    return (
+                                                        idx,
+                                                        ToolOutcome(
+                                                            output: output,
+                                                            images: [],
+                                                            error: nil,
+                                                            duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                            serverName: matched.server.name,
+                                                            displayToolName: "mcp_download",
+                                                            isRemoteMCP: true
+                                                        )
+                                                    )
+                                                }
+
+                                                let savedItem = await saveToWorkspace()
+                                                let savedDesc = savedItem.map { "已保存至当前对话工作区：`\($0.relativePath)`（可在「本地文件」中查看或分享）。" }
+                                                    ?? "保存至工作区失败。"
+                                                let output = "[已拉取二进制下载内容: \(downloaded.suggestedFileName) · \(sizeText) · \(downloaded.contentType)]\(truncatedNote)\n\(savedDesc)（二进制数据不直接展开为文本）"
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: output,
+                                                        images: [],
+                                                        error: nil,
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: matched.server.name,
+                                                        displayToolName: "mcp_download",
+                                                        isRemoteMCP: true
+                                                    )
+                                                )
+                                            } catch {
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: "Error: \(error.localizedDescription)",
+                                                        images: [],
+                                                        error: error.localizedDescription,
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: matched.server.name,
+                                                        displayToolName: "mcp_download",
+                                                        isRemoteMCP: true
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        return
+                                    }
+
                                     if MCPToolDiscovery.isResourceReadCall(name: call.name) {
                                         group.addTask {
                                             let callStart = CFAbsoluteTimeGetCurrent()
@@ -1653,7 +1820,8 @@ class AgentCoordinator: ObservableObject {
                             selectedMCPTools: selectedMCPTools,
                             includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
                             includeLocalWorkspaceTools: true,
-                            includeMCPResourceTool: hasMCPResources
+                            includeMCPResourceTool: hasMCPResources,
+                            includeMCPDownloadTool: hasEnabledMCPServers
                         )
                         let nextExtraNotice = Self.combineExtraSystemNotices(
                             staticSystemNotice,
