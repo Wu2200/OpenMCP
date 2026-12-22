@@ -2050,10 +2050,10 @@ class OpenAIService {
             return messages
         }
         var copy = messages
-        if let lastUserIdx = copy.lastIndex(where: { $0.role == .user }),
-           lastUserIdx == copy.count - 1 {
-            let existing = copy[lastUserIdx].content
-            copy[lastUserIdx].content = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if let lastIdx = copy.indices.last,
+           (copy[lastIdx].role == .user || copy[lastIdx].role == .tool) {
+            let existing = copy[lastIdx].content
+            copy[lastIdx].content = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? trimmed
                 : "\(existing)\n\n\(trimmed)"
         } else {
@@ -2371,6 +2371,32 @@ class OpenAIService {
                     "tool_use_id": msg.toolCallId ?? "",
                     "content": resultPayload
                 ]])
+            }
+        }
+
+        // 为消息历史添加最多 2 个滚动 ephemeral 缓存断点（配合 tools 1 个 + system 1 个，总计严格不超过 Anthropic 4 个断点上限）：
+        // 标记倒数第 4 条（上一轮已稳定的 assistant 边界，不受尾部动态 <system-reminder> 变动影响）与倒数第 2 条（本轮最新稳定边界），
+        // 让数十万 Token 的长对话历史也能稳定吃满 1 折 Prefix Cache。
+        let msgCount = anthropicMessages.count
+        let cacheBreakpointIndices: [Int] = {
+            if msgCount >= 4 {
+                return [msgCount - 4, msgCount - 2]
+            } else if msgCount >= 2 {
+                return [msgCount - 2, msgCount - 1]
+            } else if msgCount == 1 {
+                return [0]
+            } else {
+                return []
+            }
+        }()
+        for targetIdx in cacheBreakpointIndices where targetIdx >= 0 && targetIdx < anthropicMessages.count {
+            guard var blocks = anthropicMessages[targetIdx]["content"] as? [[String: Any]] else { continue }
+            if let blockIdx = blocks.indices.reversed().first(where: { idx in
+                let t = (blocks[idx]["type"] as? String) ?? ""
+                return t != "thinking" && t != "redacted_thinking"
+            }) {
+                blocks[blockIdx]["cache_control"] = ["type": "ephemeral"]
+                anthropicMessages[targetIdx]["content"] = blocks
             }
         }
 
