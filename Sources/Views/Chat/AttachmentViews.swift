@@ -467,22 +467,24 @@ struct AttachmentFilePreviewSheet: View {
                             .buttonStyle(.plain)
                         }
 
-                        Button(action: {
-                            wrapLines.toggle()
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: wrapLines ? "text.alignleft" : "arrow.left.and.right.text.vertical")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(wrapLines ? "自动换行" : "横向滚动")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                        if !(previewKind != nil && showPreview) {
+                            Button(action: {
+                                wrapLines.toggle()
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: wrapLines ? "text.alignleft" : "arrow.left.and.right.text.vertical")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(wrapLines ? "自动换行" : "横向滚动")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundColor(theme.accent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(theme.accent.opacity(0.12))
+                                .clipShape(Capsule())
                             }
-                            .foregroundColor(theme.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(theme.accent.opacity(0.12))
-                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
 
                         Button(action: {
                             UIPasteboard.general.string = fullText
