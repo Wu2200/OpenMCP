@@ -530,6 +530,147 @@ struct WorkspaceFilesSheet: View {
     }
 }
 
+enum WebPreviewKind: Equatable {
+    case svg
+    case html
+
+    static func detect(fileName: String, content: String = "") -> WebPreviewKind? {
+        let lower = fileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasSuffix(".svg") || lower.hasSuffix(".svgz") {
+            return .svg
+        }
+        if lower.hasSuffix(".html") || lower.hasSuffix(".htm") || lower.hasSuffix(".xhtml") {
+            return .html
+        }
+        let head = String(content.prefix(512)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if head.hasPrefix("<svg") || (head.hasPrefix("<?xml") && head.contains("<svg")) {
+            return .svg
+        }
+        return nil
+    }
+}
+
+struct WebContentPreviewView: UIViewRepresentable {
+    let kind: WebPreviewKind
+    let content: String
+    let theme: AppThemePalette
+    var baseURL: URL? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        let prefs = WKWebpagePreferences()
+        prefs.allowsContentJavaScript = (kind == .html)
+        config.defaultWebpagePreferences = prefs
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = UIColor(theme.background)
+        webView.scrollView.backgroundColor = UIColor(theme.background)
+        webView.scrollView.minimumZoomScale = 0.5
+        webView.scrollView.maximumZoomScale = 6.0
+        webView.scrollView.bouncesZoom = true
+        webView.scrollView.showsVerticalScrollIndicator = true
+        webView.scrollView.showsHorizontalScrollIndicator = true
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let signature = "\(kind)|\(theme.isDark ? 1 : 0)|\(content.utf8.count)|\(content.hashValue)|\(baseURL?.path ?? "")"
+        guard context.coordinator.lastSignature != signature else { return }
+        context.coordinator.lastSignature = signature
+
+        let bgColor = UIColor(theme.background)
+        webView.backgroundColor = bgColor
+        webView.scrollView.backgroundColor = bgColor
+        webView.configuration.defaultWebpagePreferences.allowsContentJavaScript = (kind == .html)
+
+        switch kind {
+        case .svg:
+            let html = Self.wrapSVG(content, isDark: theme.isDark)
+            webView.loadHTMLString(html, baseURL: nil)
+        case .html:
+            webView.loadHTMLString(content, baseURL: baseURL)
+        }
+    }
+
+    private static func wrapSVG(_ rawSVG: String, isDark: Bool) -> String {
+        let outerBg = isDark ? "#1C1C1E" : "#F3F1EC"
+        let checkerA = isDark ? "#2A2A2D" : "#FFFFFF"
+        let checkerB = isDark ? "#232326" : "#F2F2F4"
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=6.0, user-scalable=yes">
+        <style>
+          html, body {
+            margin: 0;
+            padding: 16px;
+            min-height: 100%;
+            box-sizing: border-box;
+            background: \(outerBg);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+          }
+          .canvas {
+            width: 100%;
+            max-width: 100%;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 2px 12px rgba(0, 0, 0, \(isDark ? "0.35" : "0.08"));
+            background-color: \(checkerA);
+            background-image:
+              linear-gradient(45deg, \(checkerB) 25%, transparent 25%),
+              linear-gradient(-45deg, \(checkerB) 25%, transparent 25%),
+              linear-gradient(45deg, transparent 75%, \(checkerB) 75%),
+              linear-gradient(-45deg, transparent 75%, \(checkerB) 75%);
+            background-size: 16px 16px;
+            background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+          }
+          .canvas > svg {
+            display: block;
+            width: 100%;
+            height: auto;
+            max-width: 100%;
+          }
+        </style>
+        </head>
+        <body>
+          <div class="canvas">\(rawSVG)</div>
+        </body>
+        </html>
+        """
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastSignature: String = ""
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
+}
+
 struct WorkspaceFileEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     let item: WorkspaceFileItem
@@ -539,9 +680,24 @@ struct WorkspaceFileEditorSheet: View {
 
     @State private var text: String = ""
     @State private var isEditing: Bool = false
+    @State private var showPreview: Bool = false
+    @State private var didInitializePreviewMode: Bool = false
     @State private var isCopied: Bool = false
     @State private var wrapLines: Bool = true
+    @State private var shareExportFile: ShareableExportFile? = nil
     @State private var errorMessage: String? = nil
+
+    private var previewKind: WebPreviewKind? {
+        WebPreviewKind.detect(fileName: item.name, content: text)
+    }
+
+    private var previewBaseURL: URL? {
+        guard let normalized = try? LocalWorkspaceManager.normalizeRelativePath(item.relativePath),
+              let url = try? LocalWorkspaceManager.resolvedURL(for: normalized, conversationId: fileScopeConversationId) else {
+            return nil
+        }
+        return url.deletingLastPathComponent()
+    }
 
     private var fileScopeConversationId: String? {
         item.conversationId
