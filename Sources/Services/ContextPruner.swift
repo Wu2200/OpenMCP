@@ -403,8 +403,8 @@ enum ContextPruner {
             LocalWorkspaceTools.writeFileName,
             LocalWorkspaceTools.editFileName,
             LocalWorkspaceTools.deleteFileName,
-            MCPToolDiscovery.toolName,
-            MCPToolDiscovery.resourceReadToolName
+            MCPToolDiscovery.functionName,
+            MCPToolDiscovery.resourceReadName
         ]
 
         struct RemoteResourceRef {
