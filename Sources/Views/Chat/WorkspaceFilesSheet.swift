@@ -877,6 +877,13 @@ struct WorkspaceFileEditorSheet: View {
                     relativePath: item.relativePath,
                     conversationId: fileScopeConversationId
                 ) ?? ""
+                if !didInitializePreviewMode {
+                    didInitializePreviewMode = true
+                    showPreview = (WebPreviewKind.detect(fileName: item.name, content: text) != nil)
+                }
+            }
+            .sheet(item: $shareExportFile) { file in
+                ActivityShareSheet(activityItems: [file.url])
             }
             .alert("保存失败", isPresented: Binding(
                 get: { errorMessage != nil },
