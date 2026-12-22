@@ -898,6 +898,19 @@ struct WorkspaceFileEditorSheet: View {
         }
     }
 
+    private func previewModeButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(isSelected ? .white : theme.secondaryText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(isSelected ? theme.accent : Color.clear)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func saveChanges() {
         do {
             try LocalWorkspaceManager.shared.saveFile(
@@ -906,6 +919,9 @@ struct WorkspaceFileEditorSheet: View {
                 conversationId: fileScopeConversationId
             )
             isEditing = false
+            if previewKind != nil {
+                showPreview = true
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
