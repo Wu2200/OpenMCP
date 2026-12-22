@@ -30,6 +30,12 @@ final class StreamingTurnState: ObservableObject {
         return max(0.1, end.timeIntervalSince(start))
     }
 
+    func snapshotPartial() -> (text: String, reasoning: String, reasoningDuration: TimeInterval?) {
+        let bestText = targetText.isEmpty ? displayedText : targetText
+        let bestReasoning = targetReasoning.isEmpty ? displayedReasoning : targetReasoning
+        return (bestText, bestReasoning, currentStepReasoningDuration)
+    }
+
     func begin(messageId: String) {
         stopFlushTimer()
         targetText = ""
