@@ -716,15 +716,30 @@ struct WorkspaceFileEditorSheet: View {
                 theme.background.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Label(item.metadataSummary, systemImage: item.iconName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(theme.secondaryText)
-                            .lineLimit(1)
+                    HStack(spacing: 8) {
+                        if let kind = previewKind, !isEditing {
+                            HStack(spacing: 2) {
+                                previewModeButton(title: kind == .svg ? "预览" : "运行", isSelected: showPreview) {
+                                    showPreview = true
+                                }
+                                previewModeButton(title: "源码", isSelected: !showPreview) {
+                                    showPreview = false
+                                }
+                            }
+                            .padding(2)
+                            .background(theme.cardBackground)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                        } else {
+                            Label(item.metadataSummary, systemImage: item.iconName)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
+                        }
 
-                        Spacer()
+                        Spacer(minLength: 4)
 
-                        if !isEditing {
+                        if !isEditing && !(previewKind != nil && showPreview) {
                             Button {
                                 wrapLines.toggle()
                             } label: {
@@ -762,6 +777,7 @@ struct WorkspaceFileEditorSheet: View {
                                 if isEditing {
                                     saveChanges()
                                 } else {
+                                    showPreview = false
                                     isEditing = true
                                 }
                             } label: {
@@ -787,6 +803,14 @@ struct WorkspaceFileEditorSheet: View {
                             .scrollContentBackground(.hidden)
                             .background(theme.background)
                             .padding(8)
+                    } else if let kind = previewKind, showPreview {
+                        WebContentPreviewView(
+                            kind: kind,
+                            content: text,
+                            theme: theme,
+                            baseURL: previewBaseURL
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         NativeCodeTextView(
                             text: text,
