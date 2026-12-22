@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 class OpenAIService {
     static let shared = OpenAIService()
