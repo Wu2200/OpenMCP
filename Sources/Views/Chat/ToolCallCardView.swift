@@ -205,14 +205,8 @@ struct AssistantProcessFoldView: View, Equatable {
         hasTools || hasReasoning
     }
 
-    private var hasSingleReasoningOnly: Bool {
-        guard hasReasoning && !hasTools else { return false }
-        let nonEmptyReasoningSteps = steps.reduce(0) { $0 + ($1.trimmedReasoning.isEmpty ? 0 : 1) }
-        return nonEmptyReasoningSteps <= 1
-    }
-
     private var isShowingLivePreview: Bool {
-        !isExpanded && isLiveGenerating && !hasBodyText && hasExpandableContent && !isLivePreviewDismissed && !hasSingleReasoningOnly
+        !isExpanded && isLiveGenerating && !hasBodyText && hasExpandableContent && !isLivePreviewDismissed
     }
 
     private var isContentVisible: Bool {
@@ -324,9 +318,6 @@ struct AssistantProcessFoldView: View, Equatable {
         guard isLiveGenerating, isContentVisible else { return false }
         let displayedEntries: [ProcessTimelineEntry]
         if isExpanded {
-            if !hasTools && entries.count == 1 {
-                return false
-            }
             let firstDisplayedIndex = isShowingAllCalls ? 0 : max(0, entries.count - Self.recentTimelineLimit)
             displayedEntries = entries.isEmpty ? [] : Array(entries[firstDisplayedIndex...])
         } else {
@@ -381,19 +372,15 @@ struct AssistantProcessFoldView: View, Equatable {
                     ForEach(displayedEntries) { entry in
                         switch entry {
                         case .reasoning(let id, let text, let durationSeconds, let liveStartDate, let isStreamingStep):
-                            if !hasTools && entries.count == 1 {
-                                reasoningContentView(text: text, isStreamingStep: isStreamingStep)
-                            } else {
-                                ReasoningTimelineRowView(
-                                    text: text,
-                                    durationSeconds: durationSeconds,
-                                    liveStartDate: liveStartDate,
-                                    isStreamingStep: isStreamingStep,
-                                    theme: theme,
-                                    isExpanded: expandedReasoningIds.contains(id),
-                                    onToggleExpanded: { onToggleReasoning(id) }
-                                )
-                            }
+                            ReasoningTimelineRowView(
+                                text: text,
+                                durationSeconds: durationSeconds,
+                                liveStartDate: liveStartDate,
+                                isStreamingStep: isStreamingStep,
+                                theme: theme,
+                                isExpanded: expandedReasoningIds.contains(id),
+                                onToggleExpanded: { onToggleReasoning(id) }
+                            )
                         case .toolCall(_, let globalIndex, let call):
                             ToolCallCardView(
                                 toolCall: call,
@@ -437,38 +424,6 @@ struct AssistantProcessFoldView: View, Equatable {
         .animation(nil, value: isShowingAllCalls)
         .transaction { transaction in
             transaction.animation = nil
-        }
-    }
-
-    @ViewBuilder
-    private func reasoningContentView(text: String, isStreamingStep: Bool) -> some View {
-        let displayReasoning = text.count > 8000
-            ? "...(仅显示末尾思考内容)\n" + String(text.suffix(8000))
-            : text
-
-        if isStreamingStep {
-            Text(displayReasoning)
-                .font(.system(size: 12.5))
-                .foregroundColor(theme.secondaryText)
-                .lineSpacing(3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            let attr = MarkdownRenderCache.shared.nsPlainText(
-                displayReasoning,
-                fontSize: 12.5,
-                weight: .regular,
-                lineSpacing: 3,
-                color: UIColor(theme.secondaryText)
-            )
-            let renderKey = "reason|\(theme.backgroundHex)|\(displayReasoning.utf8.count)|\(displayReasoning.hashValue)"
-            SelectableRichTextView(
-                attributedText: attr,
-                renderKey: renderKey,
-                accentColor: theme.accent,
-                wrapsLines: true
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
