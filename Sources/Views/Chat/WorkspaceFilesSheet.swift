@@ -92,11 +92,14 @@ struct WorkspaceFilesSheet: View {
                                         .listRowSeparator(.hidden)
                                         .listRowBackground(Color.clear)
                                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                            Button(role: .destructive) {
-                                                deletingFile = item
+                                            Button {
+                                                withTransaction(Transaction(animation: nil)) {
+                                                    deletingFile = item
+                                                }
                                             } label: {
                                                 Label("删除", systemImage: "trash")
                                             }
+                                            .tint(theme.isDark ? Color(red: 0.78, green: 0.24, blue: 0.29) : Color(red: 0.76, green: 0.12, blue: 0.16))
 
                                             Button {
                                                 renamePathText = item.relativePath
