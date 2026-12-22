@@ -562,7 +562,12 @@ struct AttachmentFilePreviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    ShareLink(item: fullText, subject: Text(attachment.fileName)) {
+                    Button {
+                        if let data = fullText.data(using: .utf8),
+                           let file = ShareableExportFile.makeTemporaryFile(named: attachment.fileName, content: data) {
+                            shareExportFile = file
+                        }
+                    } label: {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(theme.accent)
