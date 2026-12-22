@@ -436,43 +436,72 @@ actor MCPService {
 
         let serverId = server.id
         let hadExistingSession = (sessions[serverId] != nil)
-        let activeSession = try await session(for: server, url: url)
         var parsedArgs: Any = [String: Any]()
         if let argsData = argumentsJSON.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: argsData) {
             parsedArgs = obj
         }
 
-        let requestId = UUID().uuidString
-        let callPayload: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": requestId,
-            "method": "tools/call",
-            "params": [
-                "name": rawName,
-                "arguments": parsedArgs,
-                "_meta": [
-                    "progressToken": requestId
+        var didRetryPreConnect = false
+        var didRetryExpiredSession = false
+        let parsedResult: (response: Any, toolsListChanged: Bool)
+        while true {
+            try Task.checkCancellation()
+            let activeSession = try await session(for: server, url: url)
+            let requestId = UUID().uuidString
+            let callPayload: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": requestId,
+                "method": "tools/call",
+                "params": [
+                    "name": rawName,
+                    "arguments": parsedArgs,
+                    "_meta": [
+                        "progressToken": requestId
+                    ]
                 ]
             ]
-        ]
-        let request = try makeRequest(server: server, url: url, body: callPayload, session: activeSession, timeout: 90)
-        let parsedResult: (response: Any, toolsListChanged: Bool)
-        do {
-            parsedResult = try await sendToolCallStreaming(
-                request,
-                serverId: serverId,
-                expectedID: requestId,
-                onProgress: onProgress
-            )
-        } catch {
-            // 若因服务端重启/Session 过期导致 404，后台触发一次工具目录检查以便下一轮使用最新定义
-            if sessions[serverId] == nil {
-                Task { @MainActor in
-                    _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: true)
+            let request = try makeRequest(server: server, url: url, body: callPayload, session: activeSession, timeout: 90)
+            do {
+                parsedResult = try await sendToolCallStreaming(
+                    request,
+                    serverId: serverId,
+                    expectedID: requestId,
+                    onProgress: onProgress
+                )
+                break
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw error
                 }
+                // 仅在“会话过期 404”或“确认未发到服务端的建连/离线错误”时自动重试一次，避免副作用工具被重复执行
+                let nsErr = error as NSError
+                if nsErr.domain == "MCPService",
+                   nsErr.code == 404,
+                   !didRetryExpiredSession {
+                    didRetryExpiredSession = true
+                    sessions.removeValue(forKey: serverId)
+                    onProgress?("会话过期，重新连接中…")
+                    continue
+                }
+                if OpenAIService.isPreConnectNetworkError(error), !didRetryPreConnect {
+                    didRetryPreConnect = true
+                    onProgress?("网络断开，等待恢复后重连…")
+                    let waited = await OpenAIService.waitForNetworkIfOffline(maxWaitSeconds: 12)
+                    try Task.checkCancellation()
+                    if !waited {
+                        try await Task.sleep(nanoseconds: 800_000_000)
+                    }
+                    continue
+                }
+                // 若因服务端重启/Session 过期导致 404，后台触发一次工具目录检查以便下一轮使用最新定义
+                if sessions[serverId] == nil {
+                    Task { @MainActor in
+                        _ = await MCPToolSyncManager.shared.syncServer(id: serverId, force: true)
+                    }
+                }
+                throw error
             }
-            throw error
         }
 
         if parsedResult.toolsListChanged {
