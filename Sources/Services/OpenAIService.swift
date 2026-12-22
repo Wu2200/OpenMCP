@@ -475,7 +475,7 @@ class OpenAIService {
         req.httpBody = payloadData
         req.timeoutInterval = 300
 
-        let maxRetries = 2
+        let maxRetries = 3
         var attempt = 0
         var bytes: URLSession.AsyncBytes!
         var httpRes: HTTPURLResponse!
