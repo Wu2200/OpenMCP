@@ -134,6 +134,132 @@ class OpenAIService {
         return transientCodes.contains(nsErr.code)
     }
 
+    nonisolated static func isPreConnectNetworkError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain else { return false }
+        let preConnectCodes: Set<Int> = [
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorDNSLookupFailed,
+            NSURLErrorNotConnectedToInternet
+        ]
+        return preConnectCodes.contains(nsErr.code)
+    }
+
+    /// 若设备当前离线，等待网络恢复（最多 maxWaitSeconds 秒）或任务取消；
+    /// 若本就在线则立刻返回 false，若由离线恢复为在线则返回 true。
+    nonisolated static func waitForNetworkIfOffline(
+        maxWaitSeconds: TimeInterval = 20,
+        onWaiting: (@Sendable () async -> Void)? = nil
+    ) async -> Bool {
+        final class WaitHandle: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private var notifiedWaiting = false
+            private let monitor: NWPathMonitor
+            private var timeoutWork: DispatchWorkItem?
+            private let continuation: CheckedContinuation<Bool, Never>
+
+            init(monitor: NWPathMonitor, continuation: CheckedContinuation<Bool, Never>) {
+                self.monitor = monitor
+                self.continuation = continuation
+            }
+
+            func setTimeout(_ work: DispatchWorkItem) {
+                lock.lock()
+                if resumed {
+                    lock.unlock()
+                    work.cancel()
+                    return
+                }
+                timeoutWork = work
+                lock.unlock()
+            }
+
+            func markWaitingIfNeeded() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !resumed, !notifiedWaiting else { return false }
+                notifiedWaiting = true
+                return true
+            }
+
+            func finish(_ recovered: Bool) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                let work = timeoutWork
+                timeoutWork = nil
+                lock.unlock()
+                work?.cancel()
+                monitor.cancel()
+                continuation.resume(returning: recovered)
+            }
+        }
+
+        final class WaitSlot: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var handle: WaitHandle?
+
+            func attach(_ handle: WaitHandle) -> Bool {
+                lock.lock()
+                if cancelled {
+                    lock.unlock()
+                    handle.finish(false)
+                    return false
+                }
+                self.handle = handle
+                lock.unlock()
+                return true
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let active = handle
+                handle = nil
+                lock.unlock()
+                active?.finish(false)
+            }
+        }
+
+        let slot = WaitSlot()
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "openmcp.network.wait")
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let handle = WaitHandle(monitor: monitor, continuation: continuation)
+                guard slot.attach(handle) else { return }
+
+                monitor.pathUpdateHandler = { path in
+                    if path.status == .satisfied {
+                        handle.finish(handle.markWaitingIfNeeded() ? false : true)
+                    } else if handle.markWaitingIfNeeded() {
+                        if let onWaiting {
+                            Task {
+                                await onWaiting()
+                            }
+                        }
+                    }
+                }
+
+                let timeout = DispatchWorkItem {
+                    handle.finish(false)
+                }
+                handle.setTimeout(timeout)
+                queue.asyncAfter(deadline: .now() + maxWaitSeconds, execute: timeout)
+                monitor.start(queue: queue)
+            }
+        } onCancel: {
+            slot.cancel()
+        }
+    }
+
     nonisolated static func shouldOmitTemperature(modelName: String) -> Bool {
         let lower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
