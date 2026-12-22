@@ -825,7 +825,12 @@ struct WorkspaceFileEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    ShareLink(item: text, subject: Text(item.name)) {
+                    Button {
+                        if let data = text.data(using: .utf8),
+                           let file = ShareableExportFile.makeTemporaryFile(named: item.name, content: data) {
+                            shareExportFile = file
+                        }
+                    } label: {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(theme.accent)
