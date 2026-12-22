@@ -147,23 +147,51 @@ actor MCPService {
         return request
     }
 
-    private func send(_ request: URLRequest, serverId: String? = nil) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
-        guard (200...299).contains(httpResponse.statusCode) else {
-            if httpResponse.statusCode == 404, let serverId = serverId {
-                sessions.removeValue(forKey: serverId)
+    private func send(_ request: URLRequest, serverId: String? = nil, maxRetries: Int = 2) async throws -> (Data, HTTPURLResponse) {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    throw URLError(.badServerResponse)
+                }
+                if (200...299).contains(httpResponse.statusCode) {
+                    return (data, httpResponse)
+                }
+                if httpResponse.statusCode == 404, let serverId = serverId {
+                    sessions.removeValue(forKey: serverId)
+                }
+                if OpenAIService.isRetryableHTTPStatus(httpResponse.statusCode), attempt < maxRetries {
+                    attempt += 1
+                    let retryAfterSec = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+                    let delay = min(6.0, max(0.5, retryAfterSec ?? (pow(2.0, Double(attempt - 1)) * 0.8 + Double.random(in: 0.1...0.3))))
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    continue
+                }
+                let responseText = String(data: data, encoding: .utf8) ?? ""
+                throw NSError(
+                    domain: "MCPService",
+                    code: httpResponse.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"]
+                )
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw error
+                }
+                if OpenAIService.isTransientNetworkError(error), attempt < maxRetries {
+                    attempt += 1
+                    let waited = await OpenAIService.waitForNetworkIfOffline(maxWaitSeconds: 12)
+                    try Task.checkCancellation()
+                    if !waited {
+                        let delay = min(4.0, pow(2.0, Double(attempt - 1)) * 0.8 + Double.random(in: 0.1...0.3))
+                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    }
+                    continue
+                }
+                throw error
             }
-            let responseText = String(data: data, encoding: .utf8) ?? ""
-            throw NSError(
-                domain: "MCPService",
-                code: httpResponse.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "MCP 请求失败 (HTTP \(httpResponse.statusCode)): \(responseText.prefix(200))"]
-            )
         }
-        return (data, httpResponse)
     }
 
     private func rpcRequest(
@@ -173,29 +201,39 @@ actor MCPService {
         params: [String: Any],
         timeout: TimeInterval = 25
     ) async throws -> [String: Any] {
-        let activeSession = try await session(for: server, url: url)
-        let requestId = UUID().uuidString
-        let body: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": requestId,
-            "method": method,
-            "params": params
-        ]
-        let req = try makeRequest(server: server, url: url, body: body, session: activeSession, timeout: timeout)
-        let (data, _) = try await send(req, serverId: server.id)
-        let parsedJSON = try parseResponse(data: data, expectedID: requestId).response
-        guard let dict = parsedJSON as? [String: Any] else {
-            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 返回数据格式无效"])
+        var didResetSession = false
+        while true {
+            let activeSession = try await session(for: server, url: url)
+            let requestId = UUID().uuidString
+            let body: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": requestId,
+                "method": method,
+                "params": params
+            ]
+            let req = try makeRequest(server: server, url: url, body: body, session: activeSession, timeout: timeout)
+            let data: Data
+            do {
+                (data, _) = try await send(req, serverId: server.id)
+            } catch let nsErr as NSError where nsErr.domain == "MCPService" && nsErr.code == 404 && !didResetSession {
+                didResetSession = true
+                sessions.removeValue(forKey: server.id)
+                continue
+            }
+            let parsedJSON = try parseResponse(data: data, expectedID: requestId).response
+            guard let dict = parsedJSON as? [String: Any] else {
+                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 返回数据格式无效"])
+            }
+            if let error = dict["error"] as? [String: Any] {
+                let code = (error["code"] as? Int) ?? (error["code"] as? NSNumber)?.intValue ?? -1
+                let message = error["message"] as? String ?? "未知 JSON-RPC 错误"
+                throw NSError(domain: "MCPService", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            guard let result = dict["result"] as? [String: Any] else {
+                throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 响应缺少 result"])
+            }
+            return result
         }
-        if let error = dict["error"] as? [String: Any] {
-            let code = (error["code"] as? Int) ?? (error["code"] as? NSNumber)?.intValue ?? -1
-            let message = error["message"] as? String ?? "未知 JSON-RPC 错误"
-            throw NSError(domain: "MCPService", code: code, userInfo: [NSLocalizedDescriptionKey: message])
-        }
-        guard let result = dict["result"] as? [String: Any] else {
-            throw NSError(domain: "MCPService", code: -1, userInfo: [NSLocalizedDescriptionKey: "MCP 响应缺少 result"])
-        }
-        return result
     }
 
     private func fetchPaginatedItems(
