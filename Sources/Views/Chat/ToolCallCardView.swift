@@ -205,8 +205,14 @@ struct AssistantProcessFoldView: View, Equatable {
         hasTools || hasReasoning
     }
 
+    private var hasSingleReasoningOnly: Bool {
+        guard hasReasoning && !hasTools else { return false }
+        let nonEmptyReasoningSteps = steps.reduce(0) { $0 + ($1.trimmedReasoning.isEmpty ? 0 : 1) }
+        return nonEmptyReasoningSteps <= 1
+    }
+
     private var isShowingLivePreview: Bool {
-        !isExpanded && isLiveGenerating && !hasBodyText && hasExpandableContent && !isLivePreviewDismissed
+        !isExpanded && isLiveGenerating && !hasBodyText && hasExpandableContent && !isLivePreviewDismissed && !hasSingleReasoningOnly
     }
 
     private var isContentVisible: Bool {
