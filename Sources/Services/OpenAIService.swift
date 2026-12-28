@@ -260,6 +260,21 @@ class OpenAIService {
         }
     }
 
+    nonisolated static func supportsPromptCacheKey(baseURL: String) -> Bool {
+        guard let host = URL(string: baseURL)?.host?.lowercased() else { return false }
+        return host == "api.openai.com" || host.hasSuffix(".api.openai.com")
+    }
+
+    nonisolated static func formatByteCount(_ count: Int) -> String {
+        if count >= 1_048_576 {
+            return String(format: "%.2f MB", Double(count) / 1_048_576.0)
+        }
+        if count >= 1_024 {
+            return String(format: "%.1f KB", Double(count) / 1_024.0)
+        }
+        return "\(count) B"
+    }
+
     nonisolated static func shouldOmitTemperature(modelName: String) -> Bool {
         let lower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
@@ -332,6 +347,8 @@ class OpenAIService {
         }
 
         // 将上下文裁剪、消息转换与 JSON 序列化放到后台线程，避免长上下文发送瞬间阻塞主线程 UI
+        let baseURLSnapshot = base
+        let prepStartTime = CFAbsoluteTimeGetCurrent()
         let preparedPayload = try await Task.detached(priority: .userInitiated) { () throws -> (
             contextPlan: ContextPruningResult,
             payloadData: Data,
@@ -408,11 +425,21 @@ class OpenAIService {
                 if let tools = tools, !tools.isEmpty {
                     payload["tools"] = tools
                 }
+                if let conversationId, !conversationId.isEmpty, Self.supportsPromptCacheKey(baseURL: baseURLSnapshot) {
+                    payload["prompt_cache_key"] = "openmcp-\(conversationId)"
+                }
                 payload["stream_options"] = ["include_usage": true]
                 webSearchSummary = self.applyWebSearchInjection(to: &payload, settings: settings)
             }
 
-            let payloadData = try JSONSerialization.data(withJSONObject: payload)
+            if protocolMode == .openAIResponses,
+               let conversationId, !conversationId.isEmpty,
+               Self.supportsPromptCacheKey(baseURL: baseURLSnapshot) {
+                payload["prompt_cache_key"] = "openmcp-\(conversationId)"
+            }
+
+            // 强制 .sortedKeys 确保同一会话（以及跨 App 重启后）JSON 字段顺序完全一致，避免破坏服务端 Prefix Cache
+            let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
             let toolCount = (payload["tools"] as? [[String: Any]])?.count ?? (tools?.count ?? 0)
             let effectiveModel = (payload["model"] as? String) ?? settings.modelName
             let messagesCount = (payload["messages"] as? [Any])?.count ?? (payload["input"] as? [Any])?.count ?? openAIMessages.count
@@ -437,17 +464,19 @@ class OpenAIService {
             )
         )
 
+        let prepElapsedMs = Int(((CFAbsoluteTimeGetCurrent() - prepStartTime) * 1000.0).rounded())
+        let payloadSizeText = Self.formatByteCount(payloadData.count)
         let profileName = settings.activeProfile?.name ?? "默认配置"
         let stepPrefix = stepIndex.map { "第 \($0) 步 · " } ?? ""
         let webSearchLogLine = webSearchSummary.map { "\nWeb Search: \($0)" } ?? ""
-        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProtocol: \(protocolMode.rawValue)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nReasoning Effort: \(settings.reasoningEffort.rawValue)\nMessages Count: \(messagesCount)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count)"
+        let requestHeaderDetails = "Endpoint: \(fullEndpoint)\nProtocol: \(protocolMode.rawValue)\nProfile: \(profileName)\nModel: \(effectiveModel)\nTemperature: \(settings.temperature)\nReasoning Effort: \(settings.reasoningEffort.rawValue)\nMessages Count: \(messagesCount)\nTools Enabled: \(toolCount)\nEstimated Input Tokens: \(contextPlan.estimatedInputTokens) / \(contextPlan.inputBudgetTokens)\nEstimated Tool Schema Tokens: \(contextPlan.toolSchemaTokens)\nContext Pruned: \(contextPlan.didPrune ? "Yes" : "No")\(webSearchLogLine)\nPayload Bytes: \(payloadData.count) (\(payloadSizeText))\nClient Prep Time: \(prepElapsedMs)ms"
 
         let requestLogId = await MainActor.run {
             AppLogManager.shared.log(
                 category: .aiRequest,
                 level: .info,
                 title: "\(stepPrefix)发起 AI 请求 [\(settings.modelName)]",
-                summary: "配置: \(profileName) · 消息数: \(messagesCount) · 工具数: \(toolCount) · 请求体: \(payloadData.count) B",
+                summary: "配置: \(profileName) · 消息: \(messagesCount) · 工具: \(toolCount) · 请求体: \(payloadSizeText) · 准备: \(prepElapsedMs)ms",
                 details: requestHeaderDetails,
                 conversationId: conversationId,
                 conversationTitle: conversationTitle,
@@ -479,6 +508,8 @@ class OpenAIService {
         var attempt = 0
         var bytes: URLSession.AsyncBytes!
         var httpRes: HTTPURLResponse!
+        let networkRequestStart = CFAbsoluteTimeGetCurrent()
+        var responseHeadersElapsed: TimeInterval? = nil
 
         while true {
             try Task.checkCancellation()
@@ -488,6 +519,7 @@ class OpenAIService {
                     throw URLError(.badServerResponse)
                 }
                 if (200...299).contains(parsedHTTP.statusCode) {
+                    responseHeadersElapsed = CFAbsoluteTimeGetCurrent() - networkRequestStart
                     bytes = fetchedBytes
                     httpRes = parsedHTTP
                     break
@@ -597,6 +629,21 @@ class OpenAIService {
                     await onPartialUpdate?(text)
                 }
                 let elapsed = String(format: "%.2fs", CFAbsoluteTimeGetCurrent() - startTime)
+                let headersStr = responseHeadersElapsed.map { String(format: "%.2fs", $0) } ?? "-"
+                var cacheLogSuffix = ""
+                var cacheDetailsLine = ""
+                if let usage = json["usage"] as? [String: Any] {
+                    let cacheMetrics = extractCacheTokenMetrics(from: usage)
+                    let pCount = contextInputTokenCount(from: usage) ?? 0
+                    if let cached = cacheMetrics.cached {
+                        let pct = pCount > 0 ? min(100, Int((Double(cached) / Double(pCount) * 100.0).rounded())) : 0
+                        cacheLogSuffix = " · 缓存: \(pct)% (\(cached)/\(pCount))"
+                        cacheDetailsLine = "\nCached Tokens: \(cached) / \(pCount) (\(pct)%)"
+                    }
+                    if let created = cacheMetrics.cacheCreated, created > 0 {
+                        cacheDetailsLine += "\nCache Creation Tokens: \(created)"
+                    }
+                }
                 let isTruncatedNonStream = (finishReason == "length" || finishReason == "max_tokens" || finishReason.contains("incomplete") || ((parsed.content ?? "").isEmpty && (parsed.toolCalls ?? []).isEmpty))
                 await MainActor.run {
                     AppLogManager.shared.updateLog(
@@ -604,8 +651,8 @@ class OpenAIService {
                         category: isTruncatedNonStream ? .aiTruncated : .aiStop,
                         level: isTruncatedNonStream ? .warning : .info,
                         title: isTruncatedNonStream ? "\(stepPrefix)非流式响应截断 [\(settings.modelName)]" : "\(stepPrefix)非流式响应完成 [\(settings.modelName)]",
-                        summary: "耗时: \(elapsed) · finish_reason: \(finishReason) · 正文: \(parsed.content?.count ?? 0) 字 · 工具调用: \(parsed.toolCalls?.count ?? 0)",
-                        details: "\(requestHeaderDetails)\n\nHTTP Status: \(httpRes.statusCode)\nContent-Type: \(contentType)\nFinish Reason: \(finishReason)\nRaw Bytes: \(rawData.count)"
+                        summary: "耗时: \(elapsed) · 响应头: \(headersStr) · 准备: \(prepElapsedMs)ms\(cacheLogSuffix) · finish_reason: \(finishReason) · 正文: \(parsed.content?.count ?? 0) 字 · 工具: \(parsed.toolCalls?.count ?? 0)",
+                        details: "\(requestHeaderDetails)\n\nHTTP Status: \(httpRes.statusCode)\nContent-Type: \(contentType)\nHeaders Time: \(headersStr)\nFinish Reason: \(finishReason)\(cacheDetailsLine)\nRaw Bytes: \(rawData.count)"
                     )
                 }
                 return parsed
@@ -632,12 +679,16 @@ class OpenAIService {
         var usageSummary: String = ""
         var lastUsagePromptTokens: Int? = nil
         var lastUsageCompletionTokens: Int? = nil
+        var lastUsageCachedTokens: Int? = nil
+        var lastUsageCacheCreationTokens: Int? = nil
+        var firstTokenElapsed: TimeInterval? = nil
         var lastRawDataLine: String = ""
         var lastYieldTime = CFAbsoluteTimeGetCurrent()
         var lastReasoningYieldTime = CFAbsoluteTimeGetCurrent()
         var lastFlushedLength = 0
         var lastFlushedReasoningLength = 0
         var lineBuffer = Data()
+        lineBuffer.reserveCapacity(4096)
         var accumulatedThinkingSignature = ""
         var webSearchQueries: [String] = []
         var webSearchCitations: [(title: String, url: String)] = []
@@ -843,7 +894,22 @@ class OpenAIService {
                 let p = contextInputTokenCount(from: usage) ?? 0
                 let c = lastUsageCompletionTokens ?? 0
                 let t = usage["total_tokens"] ?? (p + c)
-                usageSummary = "prompt: \(p), completion: \(c), total: \(t)"
+                let cacheMetrics = extractCacheTokenMetrics(from: usage)
+                if let cached = cacheMetrics.cached {
+                    lastUsageCachedTokens = cached
+                }
+                if let created = cacheMetrics.cacheCreated {
+                    lastUsageCacheCreationTokens = created
+                }
+                var cachePart = ""
+                if let cached = lastUsageCachedTokens {
+                    let pct = p > 0 ? min(100, Int((Double(cached) / Double(p) * 100.0).rounded())) : 0
+                    cachePart = ", cached: \(cached) (\(pct)%)"
+                }
+                if let created = lastUsageCacheCreationTokens, created > 0 {
+                    cachePart += ", cache_write: \(created)"
+                }
+                usageSummary = "prompt: \(p), completion: \(c), total: \(t)\(cachePart)"
             }
 
             let eventType = json["type"] as? String ?? ""
@@ -1138,11 +1204,14 @@ class OpenAIService {
             }
 
             if let rPiece = reasoningPiece, !rPiece.isEmpty {
+                if firstTokenElapsed == nil {
+                    firstTokenElapsed = CFAbsoluteTimeGetCurrent() - networkRequestStart
+                }
                 let wasEmpty = (lastFlushedReasoningLength == 0)
                 accumulatedReasoning += rPiece
                 let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = now - lastReasoningYieldTime
-                if wasEmpty || elapsed >= 0.03 || lastFinishReason != nil {
+                if wasEmpty || elapsed >= 0.05 || lastFinishReason != nil {
                     lastReasoningYieldTime = now
                     lastFlushedReasoningLength = accumulatedReasoning.count
                     await onReasoningUpdate?(accumulatedReasoning)
@@ -1150,24 +1219,33 @@ class OpenAIService {
             }
 
             if let piece = contentPiece, !piece.isEmpty {
+                if firstTokenElapsed == nil {
+                    firstTokenElapsed = CFAbsoluteTimeGetCurrent() - networkRequestStart
+                }
                 let wasEmpty = (lastFlushedLength == 0)
                 accumulatedContent += piece
                 let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = now - lastYieldTime
-                if wasEmpty || elapsed >= 0.03 || lastFinishReason != nil {
+                if wasEmpty || elapsed >= 0.05 || lastFinishReason != nil {
                     lastYieldTime = now
                     lastFlushedLength = accumulatedContent.count
                     await onPartialUpdate?(accumulatedContent)
                 }
             }
 
+            if firstTokenElapsed == nil && !toolCallsByIndex.isEmpty {
+                firstTokenElapsed = CFAbsoluteTimeGetCurrent() - networkRequestStart
+            }
+
             return false
         }
 
         do {
+            var bytesSinceCancelCheck = 0
             for try await byte in bytes {
-                try Task.checkCancellation()
                 if byte == 0x0A {
+                    try Task.checkCancellation()
+                    bytesSinceCancelCheck = 0
                     if lineBuffer.last == 0x0D {
                         lineBuffer.removeLast()
                     }
@@ -1177,6 +1255,11 @@ class OpenAIService {
                     if shouldBreak { break }
                 } else {
                     lineBuffer.append(byte)
+                    bytesSinceCancelCheck += 1
+                    if bytesSinceCancelCheck >= 4096 {
+                        try Task.checkCancellation()
+                        bytesSinceCancelCheck = 0
+                    }
                 }
             }
 
@@ -1324,15 +1407,23 @@ class OpenAIService {
         }
 
         let tailPreview = String(accumulatedContent.suffix(160))
-        let summarySuffix = toolCallCountResult > 0 ? " · 触发工具: \(toolCallCountResult) 个" : ""
+        let summarySuffix = toolCallCountResult > 0 ? " · 工具: \(toolCallCountResult) 个" : ""
+        let headersStr = responseHeadersElapsed.map { String(format: "%.2fs", $0) } ?? "-"
+        let ttftStr = firstTokenElapsed.map { String(format: "%.2fs", $0) } ?? "-"
+        let cacheSummaryPart: String = {
+            guard let cached = lastUsageCachedTokens else { return "" }
+            let p = lastUsagePromptTokens ?? 0
+            let pct = p > 0 ? min(100, Int((Double(cached) / Double(p) * 100.0).rounded())) : 0
+            return " · 缓存: \(pct)% (\(cached)/\(p))"
+        }()
         await MainActor.run {
             AppLogManager.shared.updateLog(
                 id: requestLogId,
                 category: isAbnormalTruncation ? .aiTruncated : .aiStop,
                 level: isAbnormalTruncation ? .warning : .info,
                 title: logTitle,
-                summary: "耗时: \(elapsedStr) · 原因: \(fr) · [DONE]: \(receivedDoneMarker ? "是" : "否") · 正文: \(accumulatedContent.count) 字 · 帧数: \(sseChunkCount)\(summarySuffix)",
-                details: "\(diagnosisNote)\n\n--- 请求参数 ---\n\(requestHeaderDetails)\n\n--- 流式响应统计 ---\nSSE Frames: \(sseChunkCount)\nFinish Reason: \(fr)\nReceived [DONE]: \(receivedDoneMarker)\nUsage: \(usageSummary.isEmpty ? "未返回" : usageSummary)\nContent Length: \(accumulatedContent.count) chars\nReasoning Length: \(accumulatedReasoning.count) chars\nTool Calls: \(toolCallCountResult)\nContent Tail (最后160字):\n\(tailPreview)\n\nLast SSE Data Frame:\n\(lastRawDataLine)"
+                summary: "首字(TTFT): \(ttftStr) · 总耗时: \(elapsedStr) · 响应头: \(headersStr) · 准备: \(prepElapsedMs)ms\(cacheSummaryPart) · 正文: \(accumulatedContent.count) 字\(summarySuffix)",
+                details: "\(diagnosisNote)\n\n--- 请求参数 ---\n\(requestHeaderDetails)\n\n--- 流式响应统计 ---\nHeaders Time: \(headersStr)\nTTFT (First Token): \(ttftStr)\nTotal Time: \(elapsedStr)\nSSE Frames: \(sseChunkCount)\nFinish Reason: \(fr)\nReceived [DONE]: \(receivedDoneMarker)\nUsage: \(usageSummary.isEmpty ? "未返回" : usageSummary)\nContent Length: \(accumulatedContent.count) chars\nReasoning Length: \(accumulatedReasoning.count) chars\nTool Calls: \(toolCallCountResult)\nContent Tail (最后160字):\n\(tailPreview)\n\nLast SSE Data Frame:\n\(lastRawDataLine)"
             )
         }
 
@@ -1437,10 +1528,11 @@ class OpenAIService {
         if includeMCPDownloadTool {
             tools.append(MCPToolDiscovery.downloadFetchDefinition)
         }
-        tools.append(contentsOf: selectedMCPTools)
+        // 将 discovery 工具固定在动态 selectedMCPTools 之前，避免每次加载新 MCP 工具时破坏前面内置工具区的 Prefix Cache
         if includeDiscoveryTool {
             tools.append(MCPToolDiscovery.definition)
         }
+        tools.append(contentsOf: selectedMCPTools)
         return tools.isEmpty ? nil : tools
     }
 
@@ -1961,6 +2053,30 @@ class OpenAIService {
             return nil
         }
         return str
+    }
+
+    private func extractCacheTokenMetrics(from usage: [String: Any]) -> (cached: Int?, cacheCreated: Int?) {
+        var cached: Int? = nil
+        var cacheCreated: Int? = nil
+
+        if let details = usage["prompt_tokens_details"] as? [String: Any],
+           let c = details["cached_tokens"].flatMap(tokenCount) {
+            cached = c
+        } else if let details = usage["input_tokens_details"] as? [String: Any],
+                  let c = details["cached_tokens"].flatMap(tokenCount) {
+            cached = c
+        } else if let c = usage["cache_read_input_tokens"].flatMap(tokenCount) {
+            cached = c
+        } else if let c = usage["cached_tokens"].flatMap(tokenCount) {
+            cached = c
+        } else if let c = usage["cachedContentTokenCount"].flatMap(tokenCount) {
+            cached = c
+        }
+
+        if let cc = usage["cache_creation_input_tokens"].flatMap(tokenCount) {
+            cacheCreated = cc
+        }
+        return (cached, cacheCreated)
     }
 
     private func contextInputTokenCount(from usage: [String: Any]) -> Int? {
