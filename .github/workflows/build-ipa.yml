@@ -4,32 +4,28 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Runner image (auto races across macOS pools)
+        description: Runner image
         required: false
-        default: auto
+        default: macos-latest
         type: choice
         options:
-          - auto
           - macos-latest
           - macos-15
+          - macos-26
           - macos-15-intel
+          - macos-26-intel
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  actions: write
   contents: write
 
 jobs:
   build:
     name: Build IPA
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.runner == 'macos-latest' && '["macos-latest"]' || inputs.runner == 'macos-15' && '["macos-15"]' || inputs.runner == 'macos-15-intel' && '["macos-15-intel"]' || '["macos-latest","macos-15","macos-15-intel"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
 
     steps:
       - name: Checkout Code
@@ -96,25 +92,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             2>&1 | tee xcodebuild.log
 
-      - name: Check Existing Build Log
-        if: always()
-        id: check_log
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '[.artifacts[] | select(.name == "OpenMCP-build-log" and .expired == false)] | length' 2>/dev/null || echo 0)
-          echo "exists=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
       - name: Upload Build Log
-        if: always() && !cancelled() && steps.check_log.outputs.exists != 'true'
-        continue-on-error: true
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: OpenMCP-build-log
           path: xcodebuild.log
           retention-days: 14
           if-no-files-found: ignore
-          overwrite: false
 
       - name: Package IPA
         run: |
@@ -128,46 +113,24 @@ jobs:
           zip -qr OpenMCP.ipa Payload
           ls -lh OpenMCP.ipa
 
-      - name: Check Existing IPA Artifact
-        id: check_ipa
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '[.artifacts[] | select(.name == "OpenMCP-ipa" and .expired == false)] | length')
-          echo "exists=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
       - name: Upload IPA Artifact
-        id: upload_ipa
-        if: steps.check_ipa.outputs.exists != 'true'
-        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: OpenMCP-ipa
           path: OpenMCP.ipa
           retention-days: 14
-          overwrite: false
 
-      - name: Claim Winner and Create Release
-        id: release
-        if: github.ref == 'refs/heads/main' && steps.upload_ipa.outcome == 'success'
+      - name: Create Release and Upload IPA
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: OpenMCP v1.0.${{ github.run_number }}
+          body: |
+            OpenMCP iOS 客户端自动构建发布包。
+            - 支持自定义 OpenAI 兼容接口
+            - 支持直接挂载与多轮调度 MCP 工具
+            - 原生 SwiftUI 架构与流畅对话体验
+          files: OpenMCP.ipa
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="v1.0.${{ github.run_number }}"
-          NOTES="OpenMCP iOS 客户端自动构建发布包。
-          - 支持自定义 OpenAI 兼容接口
-          - 支持直接挂载与多轮调度 MCP 工具
-          - 原生 SwiftUI 架构与流畅对话体验"
-          if gh release create "$TAG" OpenMCP.ipa --title "OpenMCP $TAG" --notes "$NOTES"; then
-            echo "won=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Release $TAG already created by another runner; skipping."
-            echo "won=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cancel Other Runners
-        if: (github.ref == 'refs/heads/main' && steps.release.outputs.won == 'true') || (github.ref != 'refs/heads/main' && steps.upload_ipa.outcome == 'success')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
