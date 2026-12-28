@@ -1068,7 +1068,8 @@ class AgentCoordinator: ObservableObject {
                 ? nil
                 : OpenAIService.shared.buildRequestTools(
                     selectedMCPTools: selectedMCPTools,
-                    includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
+                    // 保持 discovery 工具定义全程稳定不中途移除，避免搜满上限时炸掉整个 Prefix Cache；上限在返回结果里提示
+                    includeDiscoveryTool: useDiscovery,
                     includeLocalWorkspaceTools: true,
                     includeMCPResourceTool: hasMCPResources,
                     includeMCPDownloadTool: hasEnabledMCPServers
@@ -1212,39 +1213,54 @@ class AgentCoordinator: ObservableObject {
                     var requestResultsByCallId: [String: ChatMessage] = [:]
 
                     if let discoveryCall = discoveryCalls.first {
-                        statusText = "检索相关工具中"
-                        discoveryAttempts = min(
-                            MCPToolDiscovery.maximumSearchRounds,
-                            discoveryAttempts + discoveryCalls.count
-                        )
-                        let query = MCPToolDiscovery.query(from: discoveryCall.arguments)
-                        let selection = MCPToolDiscovery.selectTools(
-                            query: query,
-                            allTools: availableMCPTools,
-                            existingTools: selectedMCPTools
-                        )
-                        selectedMCPTools = selection.selected
-                        for tool in selectedMCPTools {
-                            if let name = (tool["function"] as? [String: Any])?["name"] as? String {
-                                exposedToolNames.insert(name)
-                            }
-                        }
-                        requestResultsByCallId[discoveryCall.id] = ChatMessage(
-                            role: .tool,
-                            content: MCPToolDiscovery.result(
-                                query: query,
-                                newlyLoaded: selection.newlyLoaded,
-                                selectedTools: selectedMCPTools,
-                                allTools: availableMCPTools
-                            ),
-                            toolCallId: discoveryCall.id
-                        )
-                        for extraCall in discoveryCalls.dropFirst() {
-                            requestResultsByCallId[extraCall.id] = ChatMessage(
+                        if discoveryAttempts >= MCPToolDiscovery.maximumSearchRounds {
+                            requestResultsByCallId[discoveryCall.id] = ChatMessage(
                                 role: .tool,
-                                content: "本轮已处理一个工具搜索请求；如需其他工具，请在下一轮继续搜索。",
-                                toolCallId: extraCall.id
+                                content: "已达到本轮工具检索次数上限（\(MCPToolDiscovery.maximumSearchRounds) 次）。请勿继续搜索，直接基于目前已加载的工具继续执行或向用户总结回答。",
+                                toolCallId: discoveryCall.id
                             )
+                            for extraCall in discoveryCalls.dropFirst() {
+                                requestResultsByCallId[extraCall.id] = ChatMessage(
+                                    role: .tool,
+                                    content: "已达到本轮工具检索次数上限，请直接使用已加载工具或总结回答。",
+                                    toolCallId: extraCall.id
+                                )
+                            }
+                        } else {
+                            statusText = "检索相关工具中"
+                            discoveryAttempts = min(
+                                MCPToolDiscovery.maximumSearchRounds,
+                                discoveryAttempts + discoveryCalls.count
+                            )
+                            let query = MCPToolDiscovery.query(from: discoveryCall.arguments)
+                            let selection = MCPToolDiscovery.selectTools(
+                                query: query,
+                                allTools: availableMCPTools,
+                                existingTools: selectedMCPTools
+                            )
+                            selectedMCPTools = selection.selected
+                            for tool in selectedMCPTools {
+                                if let name = (tool["function"] as? [String: Any])?["name"] as? String {
+                                    exposedToolNames.insert(name)
+                                }
+                            }
+                            requestResultsByCallId[discoveryCall.id] = ChatMessage(
+                                role: .tool,
+                                content: MCPToolDiscovery.result(
+                                    query: query,
+                                    newlyLoaded: selection.newlyLoaded,
+                                    selectedTools: selectedMCPTools,
+                                    allTools: availableMCPTools
+                                ),
+                                toolCallId: discoveryCall.id
+                            )
+                            for extraCall in discoveryCalls.dropFirst() {
+                                requestResultsByCallId[extraCall.id] = ChatMessage(
+                                    role: .tool,
+                                    content: "本轮已处理一个工具搜索请求；如需其他工具，请在下一轮继续搜索。",
+                                    toolCallId: extraCall.id
+                                )
+                            }
                         }
                     }
 
@@ -1818,7 +1834,7 @@ class AgentCoordinator: ObservableObject {
 
                         let nextToolsPreview = OpenAIService.shared.buildRequestTools(
                             selectedMCPTools: selectedMCPTools,
-                            includeDiscoveryTool: useDiscovery && discoveryAttempts < MCPToolDiscovery.maximumSearchRounds,
+                            includeDiscoveryTool: useDiscovery,
                             includeLocalWorkspaceTools: true,
                             includeMCPResourceTool: hasMCPResources,
                             includeMCPDownloadTool: hasEnabledMCPServers
