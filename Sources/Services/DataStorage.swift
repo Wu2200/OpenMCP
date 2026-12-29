@@ -7,7 +7,7 @@ class DataStorage: ObservableObject {
     static let shared = DataStorage()
 
     private enum SecureStore {
-        private enum LoadResult {
+        enum LoadResult {
             case found(String)
             case notFound
             case failed(OSStatus)
