@@ -355,4 +355,80 @@ final class OpenMCPCoreTests: XCTestCase {
         // 远端同路径文件被写入修改后：此前的大体积读取快照自动折叠
         XCTAssertTrue(byId["t_other"]?.hasPrefix("[已折叠过时远端文件读取：") == true)
     }
+
+    func testFinalizeMessagesOnUserStopPreservesPartialOutputAndClosesExecutingTools() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let stopTime = Date(timeIntervalSince1970: 1_005)
+
+        // 1. 有流式正文与思考时保留内容并记录时长
+        var messagesWithPartial: [ChatMessage] = [
+            ChatMessage(id: "u1", role: .user, content: "Explain Swift actors"),
+            ChatMessage(id: "a1", role: .assistant, content: "", reasoningContent: nil, toolCalls: nil)
+        ]
+        let partialOutcome = AgentCoordinator.finalizeMessagesOnUserStop(
+            messages: &messagesWithPartial,
+            generatedIds: ["a1"],
+            activeMessageId: "a1",
+            partialText: "Swift actors isolate mutable state",
+            partialReasoning: "Need a clear summary",
+            partialReasoningDuration: 1.8,
+            turnStartDate: start,
+            now: stopTime
+        )
+        XCTAssertTrue(partialOutcome.didMutate)
+        XCTAssertFalse(partialOutcome.removedEmptyPlaceholder)
+        XCTAssertEqual(partialOutcome.keptCount, 1)
+        XCTAssertEqual(messagesWithPartial.count, 2)
+        XCTAssertEqual(messagesWithPartial[1].content, "Swift actors isolate mutable state")
+        XCTAssertEqual(messagesWithPartial[1].reasoningContent, "Need a clear summary")
+        XCTAssertEqual(messagesWithPartial[1].reasoningDuration, 1.8)
+        XCTAssertEqual(messagesWithPartial[1].generationDuration, 5.0)
+
+        // 2. 尚无任何内容时仅移除空白占位消息，不误删前序步骤
+        var messagesWithEmptyStep2: [ChatMessage] = [
+            ChatMessage(id: "u1", role: .user, content: "Search"),
+            ChatMessage(id: "a1", role: .assistant, content: "Checking...", toolCalls: [
+                ToolCallItem(id: "call_1", name: "lookup", arguments: "{}", result: "ok", isExecuting: false)
+            ]),
+            ChatMessage(id: "t1", role: .tool, content: "ok", toolCallId: "call_1"),
+            ChatMessage(id: "a2", role: .assistant, content: "")
+        ]
+        let emptyOutcome = AgentCoordinator.finalizeMessagesOnUserStop(
+            messages: &messagesWithEmptyStep2,
+            generatedIds: ["a1", "t1", "a2"],
+            activeMessageId: "a2",
+            partialText: "   ",
+            partialReasoning: "",
+            partialReasoningDuration: nil,
+            turnStartDate: start,
+            now: stopTime
+        )
+        XCTAssertTrue(emptyOutcome.removedEmptyPlaceholder)
+        XCTAssertEqual(emptyOutcome.keptCount, 2)
+        XCTAssertEqual(messagesWithEmptyStep2.map(\.id), ["u1", "a1", "t1"])
+
+        // 3. 工具执行中被手动停止：保留 assistant 消息、终止 isExecuting 并补齐缺失的 tool 响应
+        var messagesWithRunningTool: [ChatMessage] = [
+            ChatMessage(id: "u1", role: .user, content: "Run tool"),
+            ChatMessage(id: "a1", role: .assistant, content: "Calling tool", toolCalls: [
+                ToolCallItem(id: "call_run", name: "fetch_data", arguments: "{}", isExecuting: true)
+            ])
+        ]
+        let toolOutcome = AgentCoordinator.finalizeMessagesOnUserStop(
+            messages: &messagesWithRunningTool,
+            generatedIds: ["a1"],
+            activeMessageId: "a1",
+            partialText: "Calling tool",
+            partialReasoning: "",
+            partialReasoningDuration: nil,
+            turnStartDate: start,
+            now: stopTime
+        )
+        XCTAssertTrue(toolOutcome.didMutate)
+        XCTAssertEqual(messagesWithRunningTool.count, 3)
+        XCTAssertEqual(messagesWithRunningTool[1].toolCalls?.first?.isExecuting, false)
+        XCTAssertEqual(messagesWithRunningTool[1].toolCalls?.first?.error, "用户已手动停止")
+        XCTAssertEqual(messagesWithRunningTool[2].role, .tool)
+        XCTAssertEqual(messagesWithRunningTool[2].toolCallId, "call_run")
+    }
 }
