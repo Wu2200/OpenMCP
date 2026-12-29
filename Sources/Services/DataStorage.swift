@@ -7,7 +7,49 @@ class DataStorage: ObservableObject {
     static let shared = DataStorage()
 
     private enum SecureStore {
-        static func load(key: String) -> String? {
+        private enum LoadResult {
+            case found(String)
+            case notFound
+            case failed(OSStatus)
+        }
+
+        private static let lock = NSLock()
+        private static var unreadableKeys: Set<String> = []
+        private static var diagnosticNotes: [String] = []
+
+        private static func recordUnreadable(key: String, status: OSStatus) {
+            lock.lock()
+            unreadableKeys.insert(key)
+            let note = "Keychain 读取失败 (\(key)): OSStatus \(status)"
+            if !diagnosticNotes.contains(note) {
+                diagnosticNotes.append(note)
+            }
+            lock.unlock()
+            NSLog("[OpenMCP][SecureStore] %@", note)
+        }
+
+        private static func clearUnreadable(key: String) {
+            lock.lock()
+            unreadableKeys.remove(key)
+            lock.unlock()
+        }
+
+        private static func isUnreadable(key: String) -> Bool {
+            lock.lock()
+            let blocked = unreadableKeys.contains(key)
+            lock.unlock()
+            return blocked
+        }
+
+        static func consumeDiagnosticNotes() -> [String] {
+            lock.lock()
+            let notes = diagnosticNotes
+            diagnosticNotes.removeAll()
+            lock.unlock()
+            return notes
+        }
+
+        static func loadResult(key: String) -> LoadResult {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: Bundle.main.bundleIdentifier ?? "OpenMCP",
@@ -16,12 +58,36 @@ class DataStorage: ObservableObject {
                 kSecMatchLimit as String: kSecMatchLimitOne
             ]
             var result: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-                  let data = result as? Data else { return nil }
-            return String(data: data, encoding: .utf8)
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecSuccess {
+                guard let data = result as? Data,
+                      let string = String(data: data, encoding: .utf8) else {
+                    recordUnreadable(key: key, status: errSecDecode)
+                    return .failed(errSecDecode)
+                }
+                clearUnreadable(key: key)
+                return .found(string)
+            }
+            if status == errSecItemNotFound {
+                clearUnreadable(key: key)
+                return .notFound
+            }
+            recordUnreadable(key: key, status: status)
+            return .failed(status)
+        }
+
+        static func load(key: String) -> String? {
+            if case .found(let value) = loadResult(key: key) {
+                return value
+            }
+            return nil
         }
 
         static func save(_ value: String, key: String) -> Bool {
+            // 若该键在启动读取时发生非 NotFound 错误（如锁屏/权限/签名变更临时不可读），拒绝用空值覆盖真实密钥
+            if value.isEmpty && isUnreadable(key: key) {
+                return false
+            }
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: Bundle.main.bundleIdentifier ?? "OpenMCP",
@@ -31,22 +97,37 @@ class DataStorage: ObservableObject {
             let attributes: [String: Any] = [kSecValueData as String: data]
             let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
             if status == errSecSuccess {
+                if !value.isEmpty {
+                    clearUnreadable(key: key)
+                }
                 return true
             }
             guard status == errSecItemNotFound else { return false }
             var insertQuery = query
             insertQuery[kSecValueData as String] = data
             insertQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(insertQuery as CFDictionary, nil) == errSecSuccess
+            let addStatus = SecItemAdd(insertQuery as CFDictionary, nil)
+            if addStatus == errSecSuccess {
+                if !value.isEmpty {
+                    clearUnreadable(key: key)
+                }
+                return true
+            }
+            return false
         }
 
-        static func remove(key: String) {
+        static func remove(key: String, force: Bool = false) {
+            // 自动持久化时拒绝删除启动读取失败的 Keychain 项，防止临时故障永久抹掉用户密钥或请求头
+            if !force && isUnreadable(key: key) {
+                return
+            }
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: Bundle.main.bundleIdentifier ?? "OpenMCP",
                 kSecAttrAccount as String: key
             ]
             SecItemDelete(query as CFDictionary)
+            clearUnreadable(key: key)
         }
     }
 
@@ -71,33 +152,63 @@ class DataStorage: ObservableObject {
 
     private init() {
         let loadedSettings: OpenAISettings
-        if let data = UserDefaults.standard.data(forKey: settingsKey),
-           let decoded = try? JSONDecoder().decode(OpenAISettings.self, from: data) {
-            var migratedSettings = decoded
-            Self.migrateSettingsCredentials(&migratedSettings)
-            loadedSettings = migratedSettings
-            var persistedSettings = migratedSettings
-            Self.saveSettingsCredentials(&persistedSettings)
-            if let encoded = try? JSONEncoder().encode(persistedSettings) {
-                UserDefaults.standard.set(encoded, forKey: settingsKey)
+        var startupDiagnostics: [String] = []
+        if let data = UserDefaults.standard.data(forKey: settingsKey) {
+            if let decoded = try? JSONDecoder().decode(OpenAISettings.self, from: data) {
+                var migratedSettings = decoded
+                let didMigrate = Self.migrateSettingsCredentials(&migratedSettings)
+                loadedSettings = migratedSettings
+                // 仅当 UserDefaults 中确实存在旧版明文密钥需迁移时才写回 Keychain，避免启动时把不可读项覆盖为空
+                if didMigrate {
+                    var persistedSettings = migratedSettings
+                    Self.saveSettingsCredentials(&persistedSettings)
+                    if let encoded = try? JSONEncoder().encode(persistedSettings) {
+                        UserDefaults.standard.set(encoded, forKey: settingsKey)
+                    }
+                }
+            } else {
+                UserDefaults.standard.set(data, forKey: "\(settingsKey).corrupt_backup")
+                startupDiagnostics.append("settings 解码失败，已将原始字节备份至 \(settingsKey).corrupt_backup")
+                loadedSettings = OpenAISettings()
             }
         } else {
             loadedSettings = OpenAISettings()
         }
         self.settings = loadedSettings
 
-        if let data = UserDefaults.standard.data(forKey: serversKey),
-           let decoded = try? JSONDecoder().decode([MCPServer].self, from: data) {
-            var migratedServers = decoded
-            Self.migrateServerCredentials(&migratedServers)
-            self.servers = migratedServers
-            var persistedServers = migratedServers
-            Self.saveServerCredentials(&persistedServers)
-            if let encoded = try? JSONEncoder().encode(persistedServers) {
-                UserDefaults.standard.set(encoded, forKey: serversKey)
+        if let data = UserDefaults.standard.data(forKey: serversKey) {
+            if let decoded = try? JSONDecoder().decode([MCPServer].self, from: data) {
+                var migratedServers = decoded
+                let didMigrate = Self.migrateServerCredentials(&migratedServers)
+                self.servers = migratedServers
+                if didMigrate {
+                    var persistedServers = migratedServers
+                    Self.saveServerCredentials(&persistedServers)
+                    if let encoded = try? JSONEncoder().encode(persistedServers) {
+                        UserDefaults.standard.set(encoded, forKey: serversKey)
+                    }
+                }
+            } else {
+                UserDefaults.standard.set(data, forKey: "\(serversKey).corrupt_backup")
+                startupDiagnostics.append("servers 解码失败，已将原始字节备份至 \(serversKey).corrupt_backup")
+                self.servers = []
             }
         } else {
             self.servers = []
+        }
+
+        startupDiagnostics.append(contentsOf: SecureStore.consumeDiagnosticNotes())
+        if !startupDiagnostics.isEmpty {
+            let details = startupDiagnostics.joined(separator: "\n")
+            DispatchQueue.main.async {
+                _ = AppLogManager.shared.log(
+                    category: .error,
+                    level: .warning,
+                    title: "启动读取配置或 Keychain 异常",
+                    summary: startupDiagnostics.first ?? "部分密钥读取失败（已保护避免被空值覆盖）",
+                    details: details
+                )
+            }
         }
 
         let loadedConversations = Self.loadConversationsFromDiskOrLegacy(
@@ -171,21 +282,28 @@ class DataStorage: ObservableObject {
         }
     }
 
-    private static func migrateSettingsCredentials(_ value: inout OpenAISettings) {
-        if let saved = SecureStore.load(key: "settings.apiKey") {
+    @discardableResult
+    private static func migrateSettingsCredentials(_ value: inout OpenAISettings) -> Bool {
+        var didMigratePlaintext = false
+        if case .found(let saved) = SecureStore.loadResult(key: "settings.apiKey") {
             value.apiKey = saved
         } else if !value.apiKey.isEmpty {
-            SecureStore.save(value.apiKey, key: "settings.apiKey")
+            if SecureStore.save(value.apiKey, key: "settings.apiKey") {
+                didMigratePlaintext = true
+            }
         }
         for index in value.providerProfiles.indices {
             let key = "profile.\(value.providerProfiles[index].id).apiKey"
-            if let saved = SecureStore.load(key: key) {
+            if case .found(let saved) = SecureStore.loadResult(key: key) {
                 value.providerProfiles[index].apiKey = saved
             } else if !value.providerProfiles[index].apiKey.isEmpty {
-                SecureStore.save(value.providerProfiles[index].apiKey, key: key)
+                if SecureStore.save(value.providerProfiles[index].apiKey, key: key) {
+                    didMigratePlaintext = true
+                }
             }
         }
         value.syncActiveProfileFromTopLevel()
+        return didMigratePlaintext
     }
 
     private static func saveServerCredentials(_ value: inout [MCPServer]) {
@@ -206,29 +324,35 @@ class DataStorage: ObservableObject {
         }
     }
 
-    private static func migrateServerCredentials(_ value: inout [MCPServer]) {
+    @discardableResult
+    private static func migrateServerCredentials(_ value: inout [MCPServer]) -> Bool {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
+        var didMigratePlaintext = false
         for index in value.indices {
             let key = "server.\(value[index].id).token"
-            if let saved = SecureStore.load(key: key) {
+            if case .found(let saved) = SecureStore.loadResult(key: key) {
                 value[index].token = saved
             } else if !value[index].token.isEmpty {
-                SecureStore.save(value[index].token, key: key)
+                if SecureStore.save(value[index].token, key: key) {
+                    didMigratePlaintext = true
+                }
             }
 
             let headerKey = "server.\(value[index].id).customHeaders"
             if !value[index].customHeaders.isEmpty {
                 if let data = try? encoder.encode(value[index].customHeaders),
-                   let json = String(data: data, encoding: .utf8) {
-                    SecureStore.save(json, key: headerKey)
+                   let json = String(data: data, encoding: .utf8),
+                   SecureStore.save(json, key: headerKey) {
+                    didMigratePlaintext = true
                 }
-            } else if let savedJSON = SecureStore.load(key: headerKey),
+            } else if case .found(let savedJSON) = SecureStore.loadResult(key: headerKey),
                       let data = savedJSON.data(using: .utf8),
                       let decodedHeaders = try? decoder.decode([MCPHeaderItem].self, from: data) {
                 value[index].customHeaders = decodedHeaders
             }
         }
+        return didMigratePlaintext
     }
 
     private static func appSupportRootURL() -> URL {
@@ -842,8 +966,8 @@ class DataStorage: ObservableObject {
 
     func deleteServer(id: String) {
         servers.removeAll { $0.id == id }
-        SecureStore.remove(key: "server.\(id).token")
-        SecureStore.remove(key: "server.\(id).customHeaders")
+        SecureStore.remove(key: "server.\(id).token", force: true)
+        SecureStore.remove(key: "server.\(id).customHeaders", force: true)
     }
 
     func moveServers(fromOffsets offsets: IndexSet, toOffset destination: Int) {
