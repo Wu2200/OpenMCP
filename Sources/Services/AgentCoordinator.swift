@@ -1201,14 +1201,13 @@ class AgentCoordinator: ObservableObject {
         var consecutiveRepeatCount = 0
         var recentBatchSignatures: [String] = []
         var consecutiveFailedSteps = 0
-        var shouldForceFinalizeNextStep = false
         let spilloverThreshold = Self.spilloverThresholdCharacters(forInputBudgetTokens: inputBudget)
 
         while true {
             if isCancelledByUser || Task.isCancelled {
                 return
             }
-            let isForceWrapUpStep = shouldForceFinalizeNextStep || (stepIndex >= maxSteps)
+            let isForceWrapUpStep = stepIndex >= maxSteps
             stepIndex += 1
             let contextMessages = requestMessages
             let requestTools: [[String: Any]]? = isForceWrapUpStep
@@ -1221,15 +1220,9 @@ class AgentCoordinator: ObservableObject {
                     includeMCPResourceTool: hasMCPResources,
                     includeMCPDownloadTool: hasEnabledMCPServers
                 )
-            let wrapUpNotice: String? = {
-                if shouldForceFinalizeNextStep {
-                    return "重要提醒：已触发连续重复调用熔断，请立即停止继续调用工具，直接基于目前已获取的信息给出完整中文结论或说明卡点。"
-                }
-                if isForceWrapUpStep {
-                    return "重要提醒：已达到单轮最大工具执行步数（\(maxSteps) 步），请立即停用工具，直接基于目前已掌握的资料整理并输出完整中文总结与后续建议。"
-                }
-                return nil
-            }()
+            let wrapUpNotice: String? = isForceWrapUpStep
+                ? "重要提醒：已达到单轮最大工具执行步数（\(maxSteps) 步），请立即停用工具，直接基于目前已掌握的资料整理并输出完整中文总结与后续建议。"
+                : nil
             // system 提示词仅保持纯静态说明以吃满服务端 Prefix Cache；动态工作区目录索引放到请求尾部 <system-reminder>
             let workspaceReminder = await LocalWorkspaceManager.shared.workspaceIndexReminderInBackground(
                 for: conversationId
@@ -1452,42 +1445,7 @@ class AgentCoordinator: ObservableObject {
                         return false
                     }()
 
-                    if consecutiveRepeatCount >= 3 && !executingCalls.isEmpty {
-                        shouldForceFinalizeNextStep = true
-                        let loopError = "检测到连续 3 次重复调用完全相同的工具与参数，已触发防死循环熔断。"
-                        let modelCircuitMsg = "Error: \(loopError) 请立即停止调用工具，直接基于此前已取得的结果向用户作答或说明问题。"
-                        for i in executingCalls.indices {
-                            let call = executingCalls[i]
-                            executingCalls[i].isExecuting = false
-                            executingCalls[i].error = loopError
-                            executingCalls[i].result = modelCircuitMsg
-                            executingCalls[i].durationSeconds = 0
-                            AppLogManager.shared.logToolCall(
-                                conversationId: conversationId,
-                                conversationTitle: conversation.title,
-                                turnId: turnId,
-                                turnPrompt: turnPrompt,
-                                stepIndex: stepIndex,
-                                toolName: Self.readableToolName(call.name),
-                                serverName: "熔断保护",
-                                elapsed: "0.00s",
-                                isSuccess: false,
-                                summary: loopError,
-                                arguments: call.arguments,
-                                outputPreview: modelCircuitMsg
-                            )
-                            let toolMsg = ChatMessage(
-                                role: .tool,
-                                content: modelCircuitMsg,
-                                toolCallId: call.id
-                            )
-                            currentRunGeneratedMessageIds.insert(toolMsg.id)
-                            conversation.messages.append(toolMsg)
-                            requestResultsByCallId[call.id] = toolMsg
-                        }
-                        conversation.messages[msgIndex].toolCalls = executingCalls
-                        DataStorage.shared.updateConversation(conversation, persistImmediately: false)
-                    } else if !executingCalls.isEmpty {
+                    if !executingCalls.isEmpty {
                         struct ToolOutcome {
                             let output: String
                             let images: [MCPExtractedImage]
@@ -1934,10 +1892,10 @@ class AgentCoordinator: ObservableObject {
                             }
 
                             if i == lastOutcomeIndex {
-                                if consecutiveRepeatCount == 2 {
-                                    modelToolOutput += "\n\n[系统提醒：检测到连续 2 次重复调用相同工具与参数。若未获得新信息，请改用其他参数、其他工具或直接总结回答。]"
+                                if consecutiveRepeatCount >= 3 {
+                                    modelToolOutput += "\n\n[系统提醒：已连续 \(consecutiveRepeatCount) 次以相同参数调用同一工具。如非在轮询等待状态变化，请结合已有结果调整策略或向用户说明情况。]"
                                 } else if detectedPeriodicLoop {
-                                    modelToolOutput += "\n\n[系统提醒：检测到工具调用出现周期性交替重复（如 A→B→A→B）。请停止按原方式循环试错，先分析当前状态或报错原因，改用新策略或直接向用户说明卡点。]"
+                                    modelToolOutput += "\n\n[系统提醒：检测到工具调用出现周期性交替重复（如 A→B→A→B）。如非在轮询等待状态变化，请先分析当前状态或报错原因，改用新策略或向用户说明卡点。]"
                                 } else if consecutiveFailedSteps >= 3 {
                                     modelToolOutput += "\n\n[系统提醒：已连续 \(consecutiveFailedSteps) 步出现工具执行失败。请先暂停重试，定位失败根因并调整方案；若外部条件不支持，请直接向用户说明原因。]"
                                 }
