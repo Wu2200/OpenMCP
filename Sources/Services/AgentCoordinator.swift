@@ -250,6 +250,7 @@ class AgentCoordinator: ObservableObject {
     private var activeConversationId: String? = nil
     private var activeTurnId: String? = nil
     private var activeTurnPrompt: String? = nil
+    private var activeTurnStartDate: Date? = nil
     private var currentRunGeneratedMessageIds: Set<String> = []
     private var isCancelledByUser: Bool = false
     private var lastContextStreamUpdateTime: CFAbsoluteTime = 0
@@ -749,6 +750,123 @@ class AgentCoordinator: ObservableObject {
         }
     }
 
+    nonisolated static func finalizeMessagesOnUserStop(
+        messages: inout [ChatMessage],
+        generatedIds: Set<String>,
+        activeMessageId: String?,
+        partialText: String,
+        partialReasoning: String,
+        partialReasoningDuration: TimeInterval?,
+        turnStartDate: Date?,
+        now: Date = Date()
+    ) -> (keptCount: Int, removedEmptyPlaceholder: Bool, didMutate: Bool) {
+        var didMutate = false
+        var removedEmptyPlaceholder = false
+
+        let trimmedPartialText = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPartialReasoning = partialReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. 将尚未落盘的流式正文/思考内容回写到当前占位消息；若仍完全为空则仅移除该空白占位消息
+        if let activeId = activeMessageId,
+           let msgIdx = messages.firstIndex(where: { $0.id == activeId }) {
+            var preservedPartial = false
+            if messages[msgIdx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !trimmedPartialText.isEmpty {
+                messages[msgIdx].content = partialText
+                preservedPartial = true
+                didMutate = true
+            }
+            if (messages[msgIdx].reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !trimmedPartialReasoning.isEmpty {
+                messages[msgIdx].reasoningContent = partialReasoning
+                messages[msgIdx].reasoningDuration = partialReasoningDuration
+                preservedPartial = true
+                didMutate = true
+            }
+
+            let hasContent = !messages[msgIdx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasReasoning = !(messages[msgIdx].reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasToolCalls = !(messages[msgIdx].toolCalls ?? []).isEmpty
+
+            if !hasContent && !hasReasoning && !hasToolCalls {
+                messages.remove(at: msgIdx)
+                removedEmptyPlaceholder = true
+                didMutate = true
+            } else if preservedPartial, let start = turnStartDate, messages[msgIdx].generationDuration == nil {
+                messages[msgIdx].generationDuration = max(0.1, now.timeIntervalSince(start))
+                didMutate = true
+            }
+        }
+
+        // 2. 收尾本轮处于执行中的工具调用，并补齐缺失的 tool 响应消息，避免后续请求因 tool_call_id 不配对报错
+        var existingToolResultIds = Set(messages.compactMap { msg -> String? in
+            msg.role == .tool ? msg.toolCallId : nil
+        })
+
+        var idx = 0
+        while idx < messages.count {
+            let msg = messages[idx]
+            guard msg.role == .assistant,
+                  generatedIds.contains(msg.id),
+                  var calls = msg.toolCalls,
+                  !calls.isEmpty else {
+                idx += 1
+                continue
+            }
+
+            var callsChanged = false
+            var missingToolMessages: [ChatMessage] = []
+            let callIdSet = Set(calls.map(\.id))
+
+            for i in calls.indices {
+                if calls[i].isExecuting {
+                    calls[i].isExecuting = false
+                    if calls[i].error == nil && calls[i].result == nil {
+                        calls[i].error = "用户已手动停止"
+                        calls[i].result = "用户已手动停止，未完成此工具调用。"
+                    }
+                    callsChanged = true
+                }
+                if !existingToolResultIds.contains(calls[i].id) {
+                    existingToolResultIds.insert(calls[i].id)
+                    missingToolMessages.append(
+                        ChatMessage(
+                            role: .tool,
+                            content: "Error: 用户已手动停止，未完成此工具调用。",
+                            toolCallId: calls[i].id
+                        )
+                    )
+                }
+            }
+
+            if callsChanged {
+                messages[idx].toolCalls = calls
+                didMutate = true
+            }
+
+            if !missingToolMessages.isEmpty {
+                var insertIndex = idx + 1
+                while insertIndex < messages.count,
+                      messages[insertIndex].role == .tool,
+                      let tcId = messages[insertIndex].toolCallId,
+                      callIdSet.contains(tcId) {
+                    insertIndex += 1
+                }
+                messages.insert(contentsOf: missingToolMessages, at: insertIndex)
+                didMutate = true
+                idx += 1
+                continue
+            }
+
+            idx += 1
+        }
+
+        let keptCount = messages.reduce(0) { count, msg in
+            count + (generatedIds.contains(msg.id) ? 1 : 0)
+        }
+        return (keptCount, removedEmptyPlaceholder, didMutate)
+    }
+
     func stopGeneration() {
         guard isGenerating else { return }
         isCancelledByUser = true
@@ -759,16 +877,43 @@ class AgentCoordinator: ObservableObject {
         let convId = activeConversationId
         let currentTurnId = activeTurnId
         let currentTurnPrompt = activeTurnPrompt
-        let partialLength = streamingState.displayedText.count
-        let idsToDelete = currentRunGeneratedMessageIds
+        let turnStart = activeTurnStartDate
+        let activeMsgId = streamingState.activeMessageId
+        let partial = streamingState.snapshotPartial()
+        let partialTextLength = partial.text.count
+        let partialReasoningLength = partial.reasoning.count
+        let generatedIds = currentRunGeneratedMessageIds
         currentRunGeneratedMessageIds.removeAll()
         streamingState.reset()
 
+        var updatedConversation: Conversation? = nil
+        var resultSummary: (keptCount: Int, removedEmptyPlaceholder: Bool, didMutate: Bool) = (0, false, false)
+
+        if let convId = convId,
+           var conversation = DataStorage.shared.conversations.first(where: { $0.id == convId }) {
+            let outcome = Self.finalizeMessagesOnUserStop(
+                messages: &conversation.messages,
+                generatedIds: generatedIds,
+                activeMessageId: activeMsgId,
+                partialText: partial.text,
+                partialReasoning: partial.reasoning,
+                partialReasoningDuration: partial.reasoningDuration,
+                turnStartDate: turnStart
+            )
+            resultSummary = outcome
+            if outcome.didMutate {
+                conversation.updatedAt = Date()
+                updatedConversation = conversation
+            }
+        }
+
+        let reasoningNote = partialReasoningLength > 0 ? "，思考 \(partialReasoningLength) 字" : ""
+        let placeholderNote = resultSummary.removedEmptyPlaceholder ? "，已移除空白占位消息" : ""
         AppLogManager.shared.log(
             category: .aiStop,
             level: .info,
             title: "用户手动停止输出",
-            summary: "已清理本轮生成消息 (\(idsToDelete.count) 条)，停止前已显示 \(partialLength) 字",
+            summary: "已保留本轮已生成内容 (\(resultSummary.keptCount) 条消息，正文 \(partialTextLength) 字\(reasoningNote)\(placeholderNote))",
             conversationId: convId,
             turnId: currentTurnId,
             turnPrompt: currentTurnPrompt
@@ -777,8 +922,8 @@ class AgentCoordinator: ObservableObject {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            if let convId = convId, !idsToDelete.isEmpty {
-                DataStorage.shared.deleteMessageTurn(conversationId: convId, messageIds: Array(idsToDelete))
+            if let updated = updatedConversation {
+                DataStorage.shared.updateConversation(updated, persistImmediately: true)
             }
             if let convId = convId {
                 ContextTokenStore.shared.endLiveSession(conversationId: convId)
@@ -793,6 +938,7 @@ class AgentCoordinator: ObservableObject {
         activeConversationId = nil
         activeTurnId = nil
         activeTurnPrompt = nil
+        activeTurnStartDate = nil
         if !isCompacting {
             endBackgroundTaskIfNeeded()
         }
@@ -956,6 +1102,7 @@ class AgentCoordinator: ObservableObject {
         activeConversationId = conversationId
         activeTurnId = turnId
         activeTurnPrompt = turnPrompt
+        activeTurnStartDate = turnStartDate
         currentRunGeneratedMessageIds.removeAll()
         errorMessage = nil
         isGenerating = true
@@ -2041,6 +2188,7 @@ class AgentCoordinator: ObservableObject {
             activeConversationId = nil
             activeTurnId = nil
             activeTurnPrompt = nil
+            activeTurnStartDate = nil
         }
     }
 
