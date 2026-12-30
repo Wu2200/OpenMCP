@@ -431,4 +431,59 @@ final class OpenMCPCoreTests: XCTestCase {
         XCTAssertEqual(messagesWithRunningTool[2].role, .tool)
         XCTAssertEqual(messagesWithRunningTool[2].toolCallId, "call_run")
     }
+
+    func testTruncateMessagesForRetryWithCompactionCheckpoint() {
+        // 1. 重试较早压缩点之后的 assistant 消息：先前在 removeSubrange 后访问 messages[idx] 会越界崩溃
+        var msgs1: [ChatMessage] = [
+            ChatMessage(id: "u1", role: .user, content: "first"),
+            ChatMessage(id: "a1", role: .assistant, content: "first reply"),
+            ChatMessage(id: "u2", role: .user, content: "second"),
+            ChatMessage(id: "a2", role: .assistant, content: "second reply")
+        ]
+        var cp1: CompactionCheckpoint? = CompactionCheckpoint(
+            compactedThroughMessageId: "a1",
+            compactedMessageCount: 2,
+            summaryContent: "summary"
+        )
+        XCTAssertTrue(AgentCoordinator.truncateMessagesForRetry(
+            messages: &msgs1,
+            compactionCheckpoint: &cp1,
+            messageId: "a2"
+        ))
+        XCTAssertEqual(msgs1.map(\.id), ["u1", "a1", "u2"])
+        XCTAssertNotNil(cp1)
+
+        // 2. 重试的 assistant 所属 user 恰好位于压缩点处（或更早）：清空失效压缩点且不越界
+        var msgs2 = msgs1 + [ChatMessage(id: "a2", role: .assistant, content: "second reply")]
+        var cp2: CompactionCheckpoint? = CompactionCheckpoint(
+            compactedThroughMessageId: "u2",
+            compactedMessageCount: 3,
+            summaryContent: "summary"
+        )
+        XCTAssertTrue(AgentCoordinator.truncateMessagesForRetry(
+            messages: &msgs2,
+            compactionCheckpoint: &cp2,
+            messageId: "a2"
+        ))
+        XCTAssertEqual(msgs2.map(\.id), ["u1", "a1", "u2"])
+        XCTAssertNil(cp2)
+
+        // 3. 重试无前置 user 的 assistant 消息：删除 idx..<count 且保留仍存在的更早压缩点
+        var msgs3: [ChatMessage] = [
+            ChatMessage(id: "s0", role: .assistant, content: "orphan 0"),
+            ChatMessage(id: "s1", role: .assistant, content: "orphan 1")
+        ]
+        var cp3: CompactionCheckpoint? = CompactionCheckpoint(
+            compactedThroughMessageId: "s0",
+            compactedMessageCount: 1,
+            summaryContent: "summary"
+        )
+        XCTAssertTrue(AgentCoordinator.truncateMessagesForRetry(
+            messages: &msgs3,
+            compactionCheckpoint: &cp3,
+            messageId: "s1"
+        ))
+        XCTAssertEqual(msgs3.map(\.id), ["s0"])
+        XCTAssertNotNil(cp3)
+    }
 }
