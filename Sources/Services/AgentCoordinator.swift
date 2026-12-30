@@ -1006,6 +1006,61 @@ class AgentCoordinator: ObservableObject {
         await runGenerationLoop(conversationId: conversationId, settings: settings, servers: servers, turnStartDate: turnStartDate)
     }
 
+    nonisolated static func truncateMessagesForRetry(
+        messages: inout [ChatMessage],
+        compactionCheckpoint: inout CompactionCheckpoint?,
+        messageId: String,
+        newPrompt: String? = nil
+    ) -> Bool {
+        guard let idx = messages.firstIndex(where: { $0.id == messageId }) else { return false }
+
+        let targetIsUser = (messages[idx].role == .user)
+        let keptThroughIndex: Int?
+        let checkpointInvalidationIndex: Int
+
+        if targetIsUser {
+            if let updated = newPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !updated.isEmpty {
+                let nonLongAttachments = (messages[idx].attachments ?? []).filter { $0.kind != .longText }
+                if ChatAttachment.shouldPackageAsLongText(updated) {
+                    var newAtts = nonLongAttachments
+                    newAtts.append(ChatAttachment.makeLongTextAttachment(from: updated))
+                    messages[idx].content = ""
+                    messages[idx].attachments = newAtts
+                } else {
+                    messages[idx].content = updated
+                    messages[idx].attachments = nonLongAttachments.isEmpty ? nil : nonLongAttachments
+                }
+            }
+            keptThroughIndex = idx
+            checkpointInvalidationIndex = idx
+        } else if let userIdx = messages[0...idx].lastIndex(where: { $0.role == .user }) {
+            keptThroughIndex = userIdx
+            checkpointInvalidationIndex = userIdx
+        } else {
+            keptThroughIndex = nil
+            checkpointInvalidationIndex = idx
+        }
+
+        if let keptThroughIndex {
+            if keptThroughIndex + 1 < messages.count {
+                messages.removeSubrange((keptThroughIndex + 1)..<messages.count)
+            }
+        } else {
+            messages.removeSubrange(idx..<messages.count)
+        }
+
+        if let cp = compactionCheckpoint {
+            if let cpIdx = messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
+                if cpIdx >= checkpointInvalidationIndex {
+                    compactionCheckpoint = nil
+                }
+            } else {
+                compactionCheckpoint = nil
+            }
+        }
+        return true
+    }
+
     func retryFromMessage(
         conversationId: String,
         messageId: String,
@@ -1015,48 +1070,13 @@ class AgentCoordinator: ObservableObject {
         turnStartDate: Date = Date()
     ) async {
         guard var conversation = DataStorage.shared.conversations.first(where: { $0.id == conversationId }) else { return }
-        guard let idx = conversation.messages.firstIndex(where: { $0.id == messageId }) else { return }
+        guard Self.truncateMessagesForRetry(
+            messages: &conversation.messages,
+            compactionCheckpoint: &conversation.compactionCheckpoint,
+            messageId: messageId,
+            newPrompt: newPrompt
+        ) else { return }
 
-        if conversation.messages[idx].role == .user {
-            if let updated = newPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !updated.isEmpty {
-                let nonLongAttachments = (conversation.messages[idx].attachments ?? []).filter { $0.kind != .longText }
-                if ChatAttachment.shouldPackageAsLongText(updated) {
-                    var newAtts = nonLongAttachments
-                    newAtts.append(ChatAttachment.makeLongTextAttachment(from: updated))
-                    conversation.messages[idx].content = ""
-                    conversation.messages[idx].attachments = newAtts
-                } else {
-                    conversation.messages[idx].content = updated
-                    conversation.messages[idx].attachments = nonLongAttachments.isEmpty ? nil : nonLongAttachments
-                }
-            }
-            if idx + 1 < conversation.messages.count {
-                conversation.messages.removeSubrange((idx + 1)..<conversation.messages.count)
-            }
-        } else {
-            if let userIdx = conversation.messages[0...idx].lastIndex(where: { $0.role == .user }) {
-                if userIdx + 1 < conversation.messages.count {
-                    conversation.messages.removeSubrange((userIdx + 1)..<conversation.messages.count)
-                }
-            } else {
-                conversation.messages.removeSubrange(idx..<conversation.messages.count)
-            }
-        }
-
-        if let cp = conversation.compactionCheckpoint {
-            if let cpIdx = conversation.messages.firstIndex(where: { $0.id == cp.compactedThroughMessageId }) {
-                if cpIdx >= idx {
-                    conversation.compactionCheckpoint = nil
-                } else if conversation.messages[idx].role != .user {
-                    let userIdx = conversation.messages[0...idx].lastIndex(where: { $0.role == .user }) ?? idx
-                    if cpIdx >= userIdx {
-                        conversation.compactionCheckpoint = nil
-                    }
-                }
-            } else {
-                conversation.compactionCheckpoint = nil
-            }
-        }
         conversation.updatedAt = Date()
         DataStorage.shared.updateConversation(conversation)
 
