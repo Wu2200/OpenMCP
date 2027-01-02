@@ -267,6 +267,13 @@ final class RuntimeInspectionService {
     private init() {}
 
     @MainActor
+    func clearSession(for conversationId: String?) {
+        let trimmed = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = trimmed.isEmpty ? "__default__" : trimmed
+        sessionStores.removeValue(forKey: key)
+    }
+
+    @MainActor
     private func websiteDataStore(conversationId: String?, persist: Bool, reset: Bool) -> WKWebsiteDataStore {
         let trimmed = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let key = trimmed.isEmpty ? "__default__" : trimmed
@@ -567,6 +574,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
+        config.mediaTypesRequiringUserActionForPlayback = .all
         let contentController = WKUserContentController()
         contentController.add(self, name: "openmcpLog")
         let hookScript = WKUserScript(
