@@ -417,6 +417,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         self.maxOutputChars = maxOutputChars
 
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         let contentController = WKUserContentController()
         contentController.add(self, name: "openmcpLog")
         let hookScript = WKUserScript(
