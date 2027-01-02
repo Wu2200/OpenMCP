@@ -270,6 +270,7 @@ struct OpenAISettings: Codable, Equatable {
     var activeProfileId: String = ""
     var systemPrompt: String = "You are a helpful assistant with tool calling capabilities."
     var promptPresets: [SystemPromptPreset] = SystemPromptPreset.builtInDefaults
+    var selectedPromptPresetId: String? = nil
     var contextWindowTokens: Int = 1_000_000
     private var contextWindowTokensMigrationVersion: Int = 1
     var autoCompactionEnabled: Bool = true
@@ -296,6 +297,7 @@ struct OpenAISettings: Codable, Equatable {
         activeProfileId: String = "",
         systemPrompt: String = "You are a helpful assistant with tool calling capabilities.",
         promptPresets: [SystemPromptPreset] = SystemPromptPreset.builtInDefaults,
+        selectedPromptPresetId: String? = nil,
         contextWindowTokens: Int = 1_000_000,
         autoCompactionEnabled: Bool = true,
         maxAgentSteps: Int = 50,
@@ -314,6 +316,7 @@ struct OpenAISettings: Codable, Equatable {
         self.enabledModels = enabledModels
         self.systemPrompt = systemPrompt
         self.promptPresets = promptPresets
+        self.selectedPromptPresetId = selectedPromptPresetId
         self.contextWindowTokens = max(4_096, contextWindowTokens)
         self.contextWindowTokensMigrationVersion = 1
         self.autoCompactionEnabled = autoCompactionEnabled
@@ -361,6 +364,7 @@ struct OpenAISettings: Codable, Equatable {
         self.enabledModels = decodedEnabled
         self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? "You are a helpful assistant with tool calling capabilities."
         self.promptPresets = try container.decodeIfPresent([SystemPromptPreset].self, forKey: .promptPresets) ?? SystemPromptPreset.builtInDefaults
+        self.selectedPromptPresetId = try container.decodeIfPresent(String.self, forKey: .selectedPromptPresetId)
         let decodedContextWindowTokens = try container.decodeIfPresent(Int.self, forKey: .contextWindowTokens) ?? 1_000_000
         let decodedContextWindowTokensMigrationVersion = try container.decodeIfPresent(Int.self, forKey: .contextWindowTokensMigrationVersion) ?? 0
         self.contextWindowTokens = max(
