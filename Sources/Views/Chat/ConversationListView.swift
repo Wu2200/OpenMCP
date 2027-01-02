@@ -458,12 +458,12 @@ private struct ConversationRowCardView: View, Equatable {
         lhs.theme == rhs.theme
     }
 
-    private var rowSummary: (nonToolCount: Int, hasTools: Bool, previewText: String?) {
-        var nonToolCount = 0
+    private var rowSummary: (turnCount: Int, hasTools: Bool, previewText: String?) {
+        var turnCount = 0
         var hasTools = false
         for m in conv.messages {
-            if m.role != .tool {
-                nonToolCount += 1
+            if m.role == .user {
+                turnCount += 1
             }
             if !hasTools, let tc = m.toolCalls, !tc.isEmpty {
                 hasTools = true
@@ -487,7 +487,7 @@ private struct ConversationRowCardView: View, Equatable {
                 break
             }
         }
-        return (nonToolCount, hasTools, preview)
+        return (turnCount, hasTools, preview)
     }
 
     var body: some View {
@@ -572,7 +572,7 @@ private struct ConversationRowCardView: View, Equatable {
                         .background(theme.accent.opacity(0.12))
                         .clipShape(Capsule())
 
-                        Text("\(info.nonToolCount) 条对话")
+                        Text("\(info.turnCount) 轮对话")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(theme.secondaryText)
                             .padding(.horizontal, 8)
