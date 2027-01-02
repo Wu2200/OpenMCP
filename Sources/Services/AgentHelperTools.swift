@@ -7,16 +7,36 @@ struct PendingUserPrompt: Identifiable, Equatable {
     let isSecret: Bool
     let allowCustomInput: Bool
     let placeholder: String
+    let deadline: Date?
+
+    init(
+        id: String,
+        question: String,
+        options: [String],
+        isSecret: Bool,
+        allowCustomInput: Bool,
+        placeholder: String,
+        deadline: Date? = nil
+    ) {
+        self.id = id
+        self.question = question
+        self.options = options
+        self.isSecret = isSecret
+        self.allowCustomInput = allowCustomInput
+        self.placeholder = placeholder
+        self.deadline = deadline
+    }
 }
 
 enum UserPromptTools {
     static let askUserName = "openmcp_ask_user"
+    static let defaultTimeoutSeconds: TimeInterval = 15
 
     static let definition: [String: Any] = [
         "type": "function",
         "function": [
             "name": askUserName,
-            "description": "当任务需要用户做明确选择、确认关键偏好，或提供仅用户知道的 Token/密码/API 密钥时调用此工具。客户端会弹出原生快捷选择卡片或安全输入框（is_secret=true 时使用密文输入并在聊天记录中脱敏），用户操作后立即继续执行，减少来回打字回合。非必要不要频繁打断用户。",
+            "description": "仅在任务确实无法继续且没有安全合理默认方案时才调用（例如：不可逆破坏性操作需确认、缺少仅用户知道的 Token/密码/API 密钥、或核心需求存在无法推断的根本歧义）。常规技术选型、实现细节、可逆改动与偏好差异一律自行采取最稳妥方案直接推进，非必要不要咨询或打断用户。调用后若用户 15 秒内未回复会自动超时，届时请由你自行决定策略继续执行。",
             "parameters": [
                 "type": "object",
                 "properties": [
