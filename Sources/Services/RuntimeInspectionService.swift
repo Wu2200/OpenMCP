@@ -53,7 +53,7 @@ enum RuntimeInspectionTools {
             "type": "function",
             "function": [
                 "name": webInspectName,
-                "description": "使用 iOS 内置纯内存 WKWebView（不留磁盘缓存/Cookie）渲染本地工作区 HTML/SVG 页面或指定 http(s) 网页，自动捕获 console 日志、JS 报错、页面标题与渲染正文；支持 include_html（上限 64 KB）/selector 查看真实 DOM 结构、支持 await Promise 的异步 eval_js（上限 64 KB），以及可选截图回传和 mobile/desktop Safari UA 切换。",
+                "description": "使用 iOS 内置纯内存 WKWebView（默认按对话复用内存 Cookie/Storage，不落盘，支持 reset_session 重置）渲染本地工作区 HTML/SVG 页面或指定 http(s) 网页，自动挂载至隐藏宿主视图以正常触发 IntersectionObserver 与懒加载；自动捕获 console 日志、JS 报错、页面标题及滚动锁定/全屏遮罩弹窗诊断；支持 scroll_steps 分步滚动、include_text 控制正文输出、include_html/selector 查看真实 DOM 结构、异步 eval_js（上限 64 KB），以及可选截图和 mobile/desktop Safari UA 切换。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -67,7 +67,11 @@ enum RuntimeInspectionTools {
                         ],
                         "wait_ms": [
                             "type": "integer",
-                            "description": "可选：页面加载完成后额外等待异步 JS 渲染的毫秒数（默认 300，范围 0-3000）。"
+                            "description": "可选：页面加载完成后额外等待异步 JS 渲染的毫秒数（默认 300，范围 0-10000）。"
+                        ],
+                        "scroll_steps": [
+                            "type": "integer",
+                            "description": "可选：加载完成后自动分步向下滚动至底部的步数（默认 0，范围 0-12），每步触发 scroll 与 requestAnimationFrame 并等待 320ms，适合触发懒加载列表与分页控件；执行顺序为 wait_ms -> scroll_steps -> eval_js。"
                         ],
                         "include_links": [
                             "type": "boolean",
@@ -76,6 +80,10 @@ enum RuntimeInspectionTools {
                         "include_html": [
                             "type": "boolean",
                             "description": "可选：是否返回精简后的页面 HTML 结构（自动剥离 script/style/noscript 并折叠 svg 内部，单次上限 64 KB / 65536 字；默认 false）。"
+                        ],
+                        "include_text": [
+                            "type": "boolean",
+                            "description": "可选：是否附加渲染正文（默认在未传 eval_js/selector/include_html 时为 true，传入结构化查询参数时默认为 false 以节省上下文；可显式覆盖）。"
                         ],
                         "selector": [
                             "type": "string",
@@ -92,6 +100,14 @@ enum RuntimeInspectionTools {
                         "user_agent": [
                             "type": "string",
                             "description": "可选：\"mobile\"（默认，iPhone Safari UA 与 390x844 视口）或 \"desktop\"（macOS Safari UA 与 1280x800 视口）。"
+                        ],
+                        "persist_session": [
+                            "type": "boolean",
+                            "description": "可选：是否在当前对话内复用内存 Cookie/localStorage（不落盘，默认 true）。设为 false 可使用完全空白的临时会话。"
+                        ],
+                        "reset_session": [
+                            "type": "boolean",
+                            "description": "可选：设为 true 时先清空当前对话复用的内存 Cookie/localStorage 再加载页面（默认 false）。"
                         ]
                     ]
                 ]
@@ -157,22 +173,34 @@ enum RuntimeInspectionTools {
             let rawURL = (args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let workspacePath = (args["workspace_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let rawWait = intValue(args["wait_ms"]) ?? 300
-            let waitMs = max(0, min(3_000, rawWait))
+            let waitMs = max(0, min(10_000, rawWait))
+            let rawScrollSteps = intValue(args["scroll_steps"]) ?? 0
+            let scrollSteps = max(0, min(12, rawScrollSteps))
             let includeLinks = (args["include_links"] as? Bool) ?? false
             let includeHTML = (args["include_html"] as? Bool) ?? false
             let includeScreenshot = (args["include_screenshot"] as? Bool) ?? false
             let selector = (args["selector"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let evalJS = (args["eval_js"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSelector = (selector?.isEmpty == false) ? selector : nil
+            let normalizedEvalJS = (evalJS?.isEmpty == false) ? evalJS : nil
+            let rawIncludeText = args["include_text"] as? Bool
+            let includeText = rawIncludeText ?? (normalizedEvalJS == nil && normalizedSelector == nil && !includeHTML)
+            let persistSession = (args["persist_session"] as? Bool) ?? true
+            let resetSession = (args["reset_session"] as? Bool) ?? false
             let rawUA = (args["user_agent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "mobile"
             let useDesktopUA = (rawUA == "desktop")
             let options = WebInspectOptions(
                 waitMs: waitMs,
+                scrollSteps: scrollSteps,
                 includeLinks: includeLinks,
                 includeHTML: includeHTML,
+                includeText: includeText,
                 includeScreenshot: includeScreenshot,
-                selector: (selector?.isEmpty == false) ? selector : nil,
-                evalJS: (evalJS?.isEmpty == false) ? evalJS : nil,
-                useDesktopUA: useDesktopUA
+                selector: normalizedSelector,
+                evalJS: normalizedEvalJS,
+                useDesktopUA: useDesktopUA,
+                persistSession: persistSession,
+                resetSession: resetSession
             )
 
             if !workspacePath.isEmpty {
@@ -185,6 +213,7 @@ enum RuntimeInspectionTools {
             if !rawURL.isEmpty {
                 return await RuntimeInspectionService.shared.inspectRemoteURL(
                     rawURL: rawURL,
+                    conversationId: conversationId,
                     options: options
                 )
             }
@@ -215,12 +244,16 @@ enum RuntimeInspectionTools {
 
 struct WebInspectOptions {
     let waitMs: Int
+    let scrollSteps: Int
     let includeLinks: Bool
     let includeHTML: Bool
+    let includeText: Bool
     let includeScreenshot: Bool
     let selector: String?
     let evalJS: String?
     let useDesktopUA: Bool
+    let persistSession: Bool
+    let resetSession: Bool
 }
 
 final class RuntimeInspectionService {
@@ -229,8 +262,27 @@ final class RuntimeInspectionService {
     private let maxLogEntries = 80
     private let maxOutputChars = 80_000
     private let jsQueue = DispatchQueue(label: "com.wu.openmcp.jsc-sandbox", qos: .userInitiated)
+    @MainActor private var sessionStores: [String: WKWebsiteDataStore] = [:]
 
     private init() {}
+
+    @MainActor
+    private func websiteDataStore(conversationId: String?, persist: Bool, reset: Bool) -> WKWebsiteDataStore {
+        let trimmed = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = trimmed.isEmpty ? "__default__" : trimmed
+        if reset {
+            sessionStores.removeValue(forKey: key)
+        }
+        guard persist else {
+            return .nonPersistent()
+        }
+        if let existing = sessionStores[key] {
+            return existing
+        }
+        let store = WKWebsiteDataStore.nonPersistent()
+        sessionStores[key] = store
+        return store
+    }
 
     func evaluateJavaScript(
         code: String,
@@ -397,6 +449,11 @@ final class RuntimeInspectionService {
         let readAccessRoot = LocalWorkspaceManager.rootURL(for: conversationId)
         let ext = fileURL.pathExtension.lowercased()
         let inspector = HeadlessWebInspector()
+        let dataStore = websiteDataStore(
+            conversationId: conversationId,
+            persist: options.persistSession,
+            reset: options.resetSession
+        )
         // 对于不依赖同目录相对资源的单文件 HTML，使用虚拟 https 同源加载，避免 WKWebView file:// 将运行时报错遮蔽为 "Script error."
         if (ext == "html" || ext == "htm"),
            let html = LocalWorkspaceManager.shared.readRawText(relativePath: normalized, conversationId: conversationId),
@@ -404,12 +461,14 @@ final class RuntimeInspectionService {
             return await inspector.inspect(
                 source: .htmlString(html: html, baseURL: URL(string: "https://openmcp.local/"), label: normalized),
                 options: options,
+                dataStore: dataStore,
                 maxOutputChars: maxOutputChars
             )
         }
         return await inspector.inspect(
             source: .file(fileURL: fileURL, readAccessURL: readAccessRoot, label: normalized),
             options: options,
+            dataStore: dataStore,
             maxOutputChars: maxOutputChars
         )
     }
@@ -422,6 +481,7 @@ final class RuntimeInspectionService {
     @MainActor
     func inspectRemoteURL(
         rawURL: String,
+        conversationId: String? = nil,
         options: WebInspectOptions
     ) async -> RuntimeInspectionResult {
         guard let url = URL(string: rawURL),
@@ -431,9 +491,15 @@ final class RuntimeInspectionService {
             return RuntimeInspectionResult(output: "Error: \(msg)", error: msg)
         }
         let inspector = HeadlessWebInspector()
+        let dataStore = websiteDataStore(
+            conversationId: conversationId,
+            persist: options.persistSession,
+            reset: options.resetSession
+        )
         return await inspector.inspect(
             source: .remote(url: url),
             options: options,
+            dataStore: dataStore,
             maxOutputChars: maxOutputChars
         )
     }
@@ -451,27 +517,48 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
     private var webView: WKWebView?
+    private var hiddenHostView: UIView?
     private var continuation: CheckedContinuation<RuntimeInspectionResult, Never>?
     private var consoleLogs: [String] = []
     private var pageErrors: [String] = []
     private var didFinishResuming = false
     private var options = WebInspectOptions(
         waitMs: 300,
+        scrollSteps: 0,
         includeLinks: false,
         includeHTML: false,
+        includeText: true,
         includeScreenshot: false,
         selector: nil,
         evalJS: nil,
-        useDesktopUA: false
+        useDesktopUA: false,
+        persistSession: true,
+        resetSession: false
     )
     private var evalResultText: String? = nil
     private var maxOutputChars = 80_000
     private var sourceLabel = ""
     private var timeoutTask: Task<Void, Never>?
 
+    private static func activeKeyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScenes = scenes.filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+        let candidates = activeScenes.isEmpty ? scenes : activeScenes
+        for scene in candidates {
+            if let key = scene.windows.first(where: { $0.isKeyWindow }) {
+                return key
+            }
+            if let visible = scene.windows.first(where: { !$0.isHidden }) {
+                return visible
+            }
+        }
+        return nil
+    }
+
     func inspect(
         source: Source,
         options: WebInspectOptions,
+        dataStore: WKWebsiteDataStore,
         maxOutputChars: Int
     ) async -> RuntimeInspectionResult {
         self.options = options
@@ -479,7 +566,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         self.evalResultText = nil
 
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = dataStore
         let contentController = WKUserContentController()
         contentController.add(self, name: "openmcpLog")
         let hookScript = WKUserScript(
@@ -532,13 +619,28 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         let wv = WKWebView(frame: viewport, configuration: config)
         wv.customUserAgent = selectedUA
         wv.navigationDelegate = self
+        // 挂载到当前窗口最底层隐藏容器，确保 WebKit 正常触发 IntersectionObserver、rAF 与懒加载渲染
+        if let window = Self.activeKeyWindow() {
+            let host = UIView(frame: viewport)
+            host.backgroundColor = .clear
+            host.isOpaque = false
+            host.alpha = 0.01
+            host.isUserInteractionEnabled = false
+            host.accessibilityElementsHidden = true
+            host.clipsToBounds = true
+            host.addSubview(wv)
+            window.insertSubview(host, at: 0)
+            self.hiddenHostView = host
+        }
         self.webView = wv
 
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
 
             self.timeoutTask = Task { @MainActor [weak self] in
-                let timeoutSeconds: UInt64 = options.evalJS != nil ? 20 : 15
+                let scrollBudget = options.scrollSteps > 0 ? (options.scrollSteps + 3) : 0
+                let baseTimeout = options.evalJS != nil ? 20 : 15
+                let timeoutSeconds = UInt64(min(45, max(baseTimeout, (options.waitMs / 1000) + scrollBudget + (options.evalJS != nil ? 15 : 10))))
                 try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
                 guard let self = self, !self.didFinishResuming else { return }
                 self.finish(output: "Error: 页面加载/执行超时（\(timeoutSeconds) 秒）：\(self.sourceLabel)", error: "页面加载超时")
@@ -588,11 +690,51 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 try? await Task.sleep(nanoseconds: delayNs)
             }
             guard let self = self, !self.didFinishResuming else { return }
-            if let evalCode = self.options.evalJS {
-                self.runEvalJSThenSnapshot(evalCode)
-            } else {
-                self.extractSnapshot()
+            let afterScroll = { [weak self] in
+                guard let self = self, !self.didFinishResuming else { return }
+                if let evalCode = self.options.evalJS {
+                    self.runEvalJSThenSnapshot(evalCode)
+                } else {
+                    self.extractSnapshot()
+                }
             }
+            if self.options.scrollSteps > 0 {
+                self.runScrollSteps(self.options.scrollSteps, completion: afterScroll)
+            } else {
+                afterScroll()
+            }
+        }
+    }
+
+    private func runScrollSteps(_ steps: Int, completion: @escaping () -> Void) {
+        guard let wv = webView, !didFinishResuming, steps > 0 else {
+            completion()
+            return
+        }
+        let scrollJS = """
+        const totalSteps = Math.max(1, Math.min(12, Number(steps) || 0));
+        const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        await raf();
+        for (let i = 1; i <= totalSteps; i++) {
+            const docH = Math.max(
+                document.documentElement ? document.documentElement.scrollHeight : 0,
+                document.body ? document.body.scrollHeight : 0
+            );
+            const maxY = Math.max(0, docH - window.innerHeight);
+            const targetY = Math.round(maxY * (i / totalSteps));
+            window.scrollTo(0, targetY);
+            window.dispatchEvent(new Event('scroll'));
+            document.dispatchEvent(new Event('scroll'));
+            await raf();
+            await sleep(320);
+        }
+        await raf();
+        return 'OK';
+        """
+        wv.callAsyncJavaScript(scrollJS, arguments: ["steps": steps], in: nil, in: .page) { [weak self] _ in
+            guard let self = self, !self.didFinishResuming else { return }
+            completion()
         }
     }
 
@@ -660,13 +802,51 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         guard let wv = webView, !didFinishResuming else { return }
         let wantLinks = options.includeLinks ? "true" : "false"
         let wantHTML = options.includeHTML ? "true" : "false"
+        let wantText = options.includeText ? "true" : "false"
         let selectorExpr = options.selector.map { Self.jsonStringLiteral($0) } ?? "null"
         let js = """
         (function() {
             var title = document.title || '';
             var url = location.href || '';
-            var text = document.body ? (document.body.innerText || '') : (document.documentElement ? (document.documentElement.textContent || '') : '');
-            text = text.replace(/\\n{3,}/g, '\\n\\n').trim();
+            var text = '';
+            var textLen = 0;
+            if (\(wantText)) {
+                var rawText = document.body ? (document.body.innerText || '') : (document.documentElement ? (document.documentElement.textContent || '') : '');
+                rawText = rawText.replace(/\\n{3,}/g, '\\n\\n').trim();
+                textLen = rawText.length;
+                text = rawText.slice(0, \(options.includeHTML || options.selector != nil ? 4000 : 12000));
+            }
+            var htmlCS = document.documentElement ? getComputedStyle(document.documentElement) : null;
+            var bodyCS = document.body ? getComputedStyle(document.body) : null;
+            var htmlOv = htmlCS ? (htmlCS.overflowY || htmlCS.overflow || '') : '';
+            var bodyOv = bodyCS ? (bodyCS.overflowY || bodyCS.overflow || '') : '';
+            var htmlLocked = htmlOv === 'hidden' || htmlOv === 'clip';
+            var bodyLocked = bodyOv === 'hidden' || bodyOv === 'clip';
+            var bodyClass = document.body ? String(document.body.className || '').slice(0, 80) : '';
+            var vw = window.innerWidth || 0;
+            var vh = window.innerHeight || 0;
+            var scrollY = Math.round(window.scrollY || 0);
+            var docH = Math.max(
+                document.documentElement ? document.documentElement.scrollHeight : 0,
+                document.body ? document.body.scrollHeight : 0
+            );
+            var overlayHint = '';
+            if (vw > 0 && vh > 0) {
+                var fixedEls = document.querySelectorAll('dialog[open], [role="dialog"], [style*="position: fixed"], [class*="modal"], [class*="overlay"], [class*="gate"], [class*="popup"]');
+                for (var k = 0; k < Math.min(fixedEls.length, 60); k++) {
+                    var fe = fixedEls[k];
+                    var cs = getComputedStyle(fe);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                    if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+                    var r = fe.getBoundingClientRect();
+                    if (r.width >= vw * 0.75 && r.height >= vh * 0.75) {
+                        var cls = String(fe.className || '').trim().slice(0, 60);
+                        var txt = (fe.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 50);
+                        overlayHint = fe.tagName.toLowerCase() + (cls ? '.' + cls.split(/\\s+/).slice(0, 2).join('.') : '') + (txt ? ' "' + txt + '"' : '');
+                        break;
+                    }
+                }
+            }
             var links = [];
             if (\(wantLinks)) {
                 var nodes = document.querySelectorAll('a[href]');
@@ -710,8 +890,18 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
             return JSON.stringify({
                 title: title,
                 url: url,
-                text: text.slice(0, \(options.includeHTML || options.selector != nil ? 4000 : 12000)),
-                textLength: text.length,
+                text: text,
+                textLength: textLen,
+                viewportW: vw,
+                viewportH: vh,
+                scrollY: scrollY,
+                scrollHeight: docH,
+                htmlOverflow: htmlOv,
+                bodyOverflow: bodyOv,
+                htmlLocked: htmlLocked,
+                bodyLocked: bodyLocked,
+                bodyClass: bodyClass,
+                overlayHint: overlayHint,
                 links: links,
                 html: htmlOut,
                 htmlLength: htmlTotal,
@@ -735,6 +925,16 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 let finalURL = (obj["url"] as? String) ?? ""
                 let text = (obj["text"] as? String) ?? ""
                 let textLen = (obj["textLength"] as? Int) ?? text.count
+                let vw = (obj["viewportW"] as? Int) ?? 0
+                let vh = (obj["viewportH"] as? Int) ?? 0
+                let scrollY = (obj["scrollY"] as? Int) ?? 0
+                let scrollH = (obj["scrollHeight"] as? Int) ?? 0
+                let htmlOv = (obj["htmlOverflow"] as? String) ?? ""
+                let bodyOv = (obj["bodyOverflow"] as? String) ?? ""
+                let htmlLocked = (obj["htmlLocked"] as? Bool) ?? false
+                let bodyLocked = (obj["bodyLocked"] as? Bool) ?? false
+                let bodyClass = (obj["bodyClass"] as? String) ?? ""
+                let overlayHint = (obj["overlayHint"] as? String) ?? ""
                 let links = (obj["links"] as? [String]) ?? []
                 let html = (obj["html"] as? String) ?? ""
                 let htmlLen = (obj["htmlLength"] as? Int) ?? html.count
@@ -742,7 +942,26 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 let selItems = (obj["selectorItems"] as? [String]) ?? []
                 let selError = (obj["selectorError"] as? String) ?? ""
 
-                parts.append("标题：\(title.isEmpty ? "（无标题）" : title)\n地址：\(finalURL)")
+                var stateItems: [String] = ["视口 \(vw)x\(vh)", "文档高 \(scrollH)px", "scrollY \(scrollY)px", "会话复用: \(self.options.persistSession ? "开" : "关")"]
+                if self.hiddenHostView != nil {
+                    stateItems.append("宿主挂载: 已挂载")
+                }
+                if self.options.scrollSteps > 0 {
+                    stateItems.append("分步滚动: \(self.options.scrollSteps)步")
+                }
+                var warnings: [String] = []
+                if htmlLocked || bodyLocked {
+                    var lockDesc: [String] = []
+                    if htmlLocked { lockDesc.append("html overflow:\(htmlOv)") }
+                    if bodyLocked { lockDesc.append("body overflow:\(bodyOv)") }
+                    if !bodyClass.isEmpty { lockDesc.append("class=\"\(bodyClass)\"") }
+                    warnings.append("⚠️ 检测到滚动锁定（\(lockDesc.joined(separator: ", "))），懒加载/滚动翻页可能被弹窗或年龄门阻塞")
+                }
+                if !overlayHint.isEmpty {
+                    warnings.append("⚠️ 检测到疑似全屏遮罩/弹窗：\(overlayHint)")
+                }
+
+                parts.append("标题：\(title.isEmpty ? "（无标题）" : title)\n地址：\(finalURL)\n状态：\(stateItems.joined(separator: " · "))" + (warnings.isEmpty ? "" : "\n" + warnings.joined(separator: "\n")))
                 if let evalOut = self.evalResultText {
                     parts.append("eval_js 执行结果：\n\(evalOut)")
                 }
@@ -768,11 +987,13 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                     let truncatedHint = htmlLen > html.count ? "\n…（精简 HTML 共 \(htmlLen) 字，已截取前 \(html.count) 字；如需底部或特定节点请用 selector 或 eval_js 查询）" : ""
                     parts.append("精简 HTML：\n\(html)\(truncatedHint)")
                 }
-                if !text.isEmpty {
-                    let truncatedHint = textLen > text.count ? "\n…（正文共 \(textLen) 字，已截取前 \(text.count) 字）" : ""
-                    parts.append("渲染正文：\n\(text)\(truncatedHint)")
-                } else {
-                    parts.append("渲染正文：（空）")
+                if self.options.includeText {
+                    if !text.isEmpty {
+                        let truncatedHint = textLen > text.count ? "\n…（正文共 \(textLen) 字，已截取前 \(text.count) 字）" : ""
+                        parts.append("渲染正文：\n\(text)\(truncatedHint)")
+                    } else {
+                        parts.append("渲染正文：（空）")
+                    }
                 }
                 if !links.isEmpty {
                     parts.append("页面链接（前 \(links.count) 条）：\n" + links.joined(separator: "\n"))
@@ -814,6 +1035,9 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "openmcpLog")
+        webView?.removeFromSuperview()
+        hiddenHostView?.removeFromSuperview()
+        hiddenHostView = nil
         webView = nil
         let cont = continuation
         continuation = nil
