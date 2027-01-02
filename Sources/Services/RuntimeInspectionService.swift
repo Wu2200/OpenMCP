@@ -496,6 +496,12 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
               let body = message.body as? [String: Any] else { return }
         let level = (body["level"] as? String) ?? "log"
         let text = String(((body["message"] as? String) ?? "").prefix(800))
+        if level == "log" || level == "info" {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "Polyfills scripts started." || trimmed == "Polyfills scripts-post started." {
+                return
+            }
+        }
         if level == "pageerror" || level == "error" {
             if pageErrors.count < 40 {
                 pageErrors.append("[\(level)] \(text)")
