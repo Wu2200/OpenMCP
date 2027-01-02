@@ -1045,6 +1045,18 @@ struct ChatDetailView: View {
                         .environment(\.chatConversationId, conversationId)
                 }
             }
+            .sheet(item: $coordinator.pendingUserPrompt) { prompt in
+                UserPromptSheet(
+                    prompt: prompt,
+                    theme: theme,
+                    onSubmit: { value in
+                        coordinator.resolvePendingUserPrompt(value: value)
+                    },
+                    onCancel: {
+                        coordinator.cancelPendingUserPrompt()
+                    }
+                )
+            }
             .alert("确认删除此条消息？", isPresented: Binding(
                 get: { pendingDeleteTurn != nil },
                 set: { if !$0 { pendingDeleteTurn = nil } }
