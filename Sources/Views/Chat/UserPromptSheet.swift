@@ -27,6 +27,24 @@ struct UserPromptSheet: View {
                                     .font(.system(size: 12, weight: .semibold))
                                 Text(prompt.isSecret ? "需要安全输入" : "AI 提问")
                                     .font(.system(size: 12, weight: .semibold))
+
+                                Spacer(minLength: 8)
+
+                                if let deadline = prompt.deadline {
+                                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                        let remaining = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
+                                        Text("\(remaining)s 后由 AI 决定")
+                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundColor(remaining <= 5 ? .orange : theme.secondaryText)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                (remaining <= 5 ? Color.orange : theme.mutedText).opacity(0.14)
+                                            )
+                                            .clipShape(Capsule())
+                                    }
+                                }
                             }
                             .foregroundColor(theme.accent)
 
