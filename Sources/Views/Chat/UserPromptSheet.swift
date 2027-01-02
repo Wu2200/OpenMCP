@@ -19,65 +19,84 @@ struct UserPromptSheet: View {
                 theme.background.ignoresSafeArea()
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: prompt.isSecret ? "key.fill" : "questionmark.bubble.fill")
-                                .font(.system(size: 18))
-                                .foregroundColor(theme.accent)
-                                .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 16) {
+                        // 问题区：直接排版在背景上，不加卡片底色和边框，避免与下方可点击选项混淆
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: prompt.isSecret ? "key.fill" : "sparkles")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(prompt.isSecret ? "需要安全输入" : "AI 提问")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(theme.accent)
 
                             Text(prompt.question)
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(theme.primaryText)
+                                .lineSpacing(3)
                                 .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(theme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(theme.border, lineWidth: 1)
-                        )
 
-                        if prompt.isSecret {
-                            HStack(spacing: 6) {
-                                Image(systemName: "lock.shield")
-                                    .font(.system(size: 12))
-                                Text("内容将在聊天记录中脱敏隐藏，但会发送给当前对话所使用的 AI 模型。")
-                                    .font(.system(size: 11.5))
-                                    .fixedSize(horizontal: false, vertical: true)
+                            if prompt.isSecret {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "lock.shield")
+                                        .font(.system(size: 12))
+                                        .padding(.top, 1)
+                                    Text("内容将在聊天记录中脱敏隐藏，但会发送给当前对话所使用的 AI 模型。")
+                                        .font(.system(size: 11.5))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .foregroundColor(theme.secondaryText)
+                                .padding(.top, 2)
                             }
-                            .foregroundColor(theme.secondaryText)
-                            .padding(.horizontal, 4)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 2)
+                        .padding(.top, 2)
+
+                        Divider()
+                            .overlay(theme.border.opacity(0.6))
 
                         if !prompt.options.isEmpty && !prompt.isSecret {
-                            VStack(spacing: 8) {
-                                ForEach(prompt.options, id: \.self) { option in
+                            VStack(alignment: .leading, spacing: 9) {
+                                Text("请选择一项")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(theme.secondaryText)
+                                    .padding(.horizontal, 2)
+
+                                ForEach(Array(prompt.options.enumerated()), id: \.offset) { index, option in
                                     Button {
                                         onSubmit(option)
                                     } label: {
-                                        HStack {
+                                        HStack(spacing: 10) {
+                                            Text("\(index + 1)")
+                                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                                .foregroundColor(theme.accent)
+                                                .frame(width: 24, height: 24)
+                                                .background(theme.accent.opacity(0.12))
+                                                .clipShape(Circle())
+
                                             Text(option)
                                                 .font(.system(size: 14, weight: .medium))
                                                 .foregroundColor(theme.primaryText)
                                                 .multilineTextAlignment(.leading)
-                                            Spacer()
+                                                .fixedSize(horizontal: false, vertical: true)
+
+                                            Spacer(minLength: 4)
+
                                             Image(systemName: "chevron.right")
                                                 .font(.system(size: 12, weight: .semibold))
-                                                .foregroundColor(theme.accent)
+                                                .foregroundColor(theme.accent.opacity(0.85))
                                         }
-                                        .padding(.horizontal, 14)
+                                        .padding(.horizontal, 12)
                                         .padding(.vertical, 12)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .background(theme.cardBackground)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            RoundedRectangle(cornerRadius: 13, style: .continuous)
                                                 .stroke(theme.accent.opacity(0.35), lineWidth: 1)
                                         )
-                                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -85,7 +104,15 @@ struct UserPromptSheet: View {
                         }
 
                         if prompt.allowCustomInput || prompt.options.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 9) {
+                                if !prompt.options.isEmpty && !prompt.isSecret {
+                                    Text("或自行输入答复")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(theme.secondaryText)
+                                        .padding(.horizontal, 2)
+                                        .padding(.top, 2)
+                                }
+
                                 if prompt.isSecret {
                                     SecureField(prompt.placeholder, text: $inputText)
                                         .focused($isFocused)
@@ -123,7 +150,7 @@ struct UserPromptSheet: View {
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundColor(.white)
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
+                                        .padding(.vertical, 12)
                                         .background(trimmedInput.isEmpty ? theme.mutedText : theme.accent)
                                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
@@ -132,7 +159,9 @@ struct UserPromptSheet: View {
                             }
                         }
                     }
-                    .padding(16)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 24)
                 }
             }
             .navigationTitle(prompt.isSecret ? "安全输入" : "等待你的选择")
@@ -143,7 +172,7 @@ struct UserPromptSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.75), .large])
         .interactiveDismissDisabled(true)
         .onAppear {
             if prompt.options.isEmpty || prompt.isSecret {
