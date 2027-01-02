@@ -858,7 +858,10 @@ final class ContextTokenStore: ObservableObject {
 
         let prepared = OpenAIService.shared.prepareTools(servers: servers)
         let availableTools = prepared.tools
-        let builtInDefs = LocalWorkspaceTools.allDefinitions + [TaskPlanTools.definition]
+        let builtInDefs = LocalWorkspaceTools.allDefinitions
+            + [TaskPlanTools.definition]
+            + RuntimeInspectionTools.allDefinitions
+            + [SubtaskDelegationTools.definition, UserPromptTools.definition]
         let schemaTokens: Int
         let mcpNotice: String?
 
@@ -868,7 +871,9 @@ final class ContextTokenStore: ObservableObject {
         } else {
             let useDiscovery = MCPToolDiscovery.shouldUseDiscovery(tools: availableTools, inputBudgetTokens: inputBudget)
             if useDiscovery {
-                schemaTokens = ContextPruner.toolSchemaTokens(builtInDefs + [MCPToolDiscovery.definition])
+                schemaTokens = ContextPruner.toolSchemaTokens(
+                    builtInDefs + [MCPToolDiscovery.definition, MCPToolDiscovery.callToolDefinition]
+                )
                 mcpNotice = MCPToolDiscovery.catalogNotice(for: availableTools)
             } else {
                 schemaTokens = ContextPruner.toolSchemaTokens(builtInDefs + availableTools.map(\.definition))
