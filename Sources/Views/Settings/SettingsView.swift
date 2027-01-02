@@ -1890,6 +1890,43 @@ private struct SystemPromptPresetManagerSheet: View {
 
     @State private var newName: String = ""
     @State private var newPrompt: String = ""
+    @State private var editingPresetId: String? = nil
+    @State private var editingName: String = ""
+    @State private var editingPrompt: String = ""
+
+    private var trimmedEditingName: String {
+        editingName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedEditingPrompt: String {
+        editingPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSaveEditingPreset: Bool {
+        !trimmedEditingName.isEmpty && !trimmedEditingPrompt.isEmpty
+    }
+
+    private func beginEditing(_ preset: SystemPromptPreset) {
+        editingPresetId = preset.id
+        editingName = preset.name
+        editingPrompt = preset.prompt
+    }
+
+    private func cancelEditing() {
+        editingPresetId = nil
+        editingName = ""
+        editingPrompt = ""
+    }
+
+    private func saveEditing(for presetId: String) {
+        guard canSaveEditingPreset,
+              let idx = storage.settings.promptPresets.firstIndex(where: { $0.id == presetId }) else {
+            return
+        }
+        storage.settings.promptPresets[idx].name = trimmedEditingName
+        storage.settings.promptPresets[idx].prompt = trimmedEditingPrompt
+        cancelEditing()
+    }
 
     var body: some View {
         NavigationStack {
@@ -1956,33 +1993,98 @@ private struct SystemPromptPresetManagerSheet: View {
                         )
 
                         ForEach(storage.settings.promptPresets) { preset in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(preset.name)
-                                        .font(.system(size: 14, weight: .bold))
-                                        .foregroundColor(theme.primaryText)
-                                    Spacer()
-                                    Button("设为全局") {
-                                        storage.settings.systemPrompt = preset.prompt
-                                    }
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(theme.accent)
+                            VStack(alignment: .leading, spacing: 8) {
+                                if editingPresetId == preset.id {
+                                    Text("编辑预设")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundColor(theme.accent)
 
-                                    if storage.settings.promptPresets.count > 1 {
-                                        Button(role: .destructive) {
-                                            storage.settings.promptPresets.removeAll { $0.id == preset.id }
+                                    TextField("预设名称（如 代码审查 / 英文翻译）", text: $editingName)
+                                        .font(.system(size: 13.5))
+                                        .foregroundColor(theme.primaryText)
+                                        .padding(10)
+                                        .background(theme.elevatedBackground)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                    TextField("输入系统提示词内容...", text: $editingPrompt, axis: .vertical)
+                                        .lineLimit(3...12)
+                                        .font(.system(size: 13.5))
+                                        .foregroundColor(theme.primaryText)
+                                        .padding(10)
+                                        .background(theme.elevatedBackground)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            cancelEditing()
                                         } label: {
-                                            Image(systemName: "trash")
-                                                .font(.system(size: 12))
-                                                .foregroundColor(.red.opacity(0.85))
+                                            Text("取消")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(theme.secondaryText)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(theme.elevatedBackground)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         }
-                                        .padding(.leading, 6)
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            saveEditing(for: preset.id)
+                                        } label: {
+                                            Text("保存修改")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(canSaveEditingPreset ? theme.accent : theme.mutedText)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!canSaveEditingPreset)
                                     }
+                                } else {
+                                    HStack(spacing: 10) {
+                                        Text(preset.name)
+                                            .font(.system(size: 14, weight: .bold))
+                                            .foregroundColor(theme.primaryText)
+                                        Spacer()
+                                        Button("设为全局") {
+                                            storage.settings.systemPrompt = preset.prompt
+                                        }
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(theme.accent)
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            beginEditing(preset)
+                                        } label: {
+                                            Image(systemName: "pencil")
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundColor(theme.secondaryText)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("编辑预设")
+
+                                        if storage.settings.promptPresets.count > 1 {
+                                            Button(role: .destructive) {
+                                                if editingPresetId == preset.id {
+                                                    cancelEditing()
+                                                }
+                                                storage.settings.promptPresets.removeAll { $0.id == preset.id }
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 12))
+                                                    .foregroundColor(.red.opacity(0.85))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("删除预设")
+                                        }
+                                    }
+                                    Text(preset.prompt)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(theme.secondaryText)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Text(preset.prompt)
-                                    .font(.system(size: 12))
-                                    .foregroundColor(theme.secondaryText)
-                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1990,7 +2092,7 @@ private struct SystemPromptPresetManagerSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(theme.border, lineWidth: 1)
+                                    .stroke(editingPresetId == preset.id ? theme.accent.opacity(0.6) : theme.border, lineWidth: 1)
                             )
                         }
                     }
