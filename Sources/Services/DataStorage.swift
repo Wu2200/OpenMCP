@@ -14,8 +14,19 @@ class DataStorage: ObservableObject {
         }
 
         private static let lock = NSLock()
+        private static let expectedTokenServerIdsKey = "OpenMCP_MCPServerTokenIds"
         private static var unreadableKeys: Set<String> = []
+        private static var explicitTokenClears: Set<String> = []
         private static var diagnosticNotes: [String] = []
+
+        private static func recordNote(_ note: String) {
+            lock.lock()
+            if !diagnosticNotes.contains(note) {
+                diagnosticNotes.append(note)
+            }
+            lock.unlock()
+            NSLog("[OpenMCP][SecureStore] %@", note)
+        }
 
         private static func recordUnreadable(key: String, status: OSStatus) {
             lock.lock()
@@ -26,6 +37,26 @@ class DataStorage: ObservableObject {
             }
             lock.unlock()
             NSLog("[OpenMCP][SecureStore] %@", note)
+        }
+
+        static func recordMissingToken(key: String, reason: String) {
+            recordNote("Keychain 缺失已保存令牌 (\(key)): \(reason)")
+        }
+
+        private static func recordSaveFailure(key: String, operation: String, status: OSStatus) {
+            let note = "Keychain 写入失败 (\(key), \(operation)): OSStatus \(status)"
+            recordNote(note)
+            DispatchQueue.main.async {
+                let notes = consumeDiagnosticNotes()
+                guard !notes.isEmpty else { return }
+                _ = AppLogManager.shared.log(
+                    category: .error,
+                    level: .warning,
+                    title: "Keychain 写入或读取异常",
+                    summary: notes.first ?? "密钥存储操作失败",
+                    details: notes.joined(separator: "\n")
+                )
+            }
         }
 
         private static func clearUnreadable(key: String) {
@@ -41,6 +72,54 @@ class DataStorage: ObservableObject {
             return blocked
         }
 
+        static func hasUnreadableKeys() -> Bool {
+            lock.lock()
+            let hasAny = !unreadableKeys.isEmpty
+            lock.unlock()
+            return hasAny
+        }
+
+        static func isTokenExpected(forServerId id: String) -> Bool {
+            lock.lock()
+            let list = UserDefaults.standard.stringArray(forKey: expectedTokenServerIdsKey) ?? []
+            lock.unlock()
+            return list.contains(id)
+        }
+
+        static func setTokenExpected(_ expected: Bool, forServerId id: String) {
+            lock.lock()
+            var ids = Set(UserDefaults.standard.stringArray(forKey: expectedTokenServerIdsKey) ?? [])
+            if expected {
+                if ids.insert(id).inserted {
+                    UserDefaults.standard.set(Array(ids).sorted(), forKey: expectedTokenServerIdsKey)
+                }
+            } else {
+                if ids.remove(id) != nil {
+                    UserDefaults.standard.set(Array(ids).sorted(), forKey: expectedTokenServerIdsKey)
+                }
+            }
+            lock.unlock()
+        }
+
+        static func markExplicitTokenClear(serverId: String) {
+            lock.lock()
+            explicitTokenClears.insert(serverId)
+            lock.unlock()
+        }
+
+        static func clearExplicitTokenClear(serverId: String) {
+            lock.lock()
+            explicitTokenClears.remove(serverId)
+            lock.unlock()
+        }
+
+        static func consumeExplicitTokenClear(serverId: String) -> Bool {
+            lock.lock()
+            let removed = explicitTokenClears.remove(serverId) != nil
+            lock.unlock()
+            return removed
+        }
+
         static func consumeDiagnosticNotes() -> [String] {
             lock.lock()
             let notes = diagnosticNotes
@@ -49,7 +128,7 @@ class DataStorage: ObservableObject {
             return notes
         }
 
-        static func loadResult(key: String) -> LoadResult {
+        static func loadResult(key: String, silent: Bool = false) -> LoadResult {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: Bundle.main.bundleIdentifier ?? "OpenMCP",
@@ -62,7 +141,9 @@ class DataStorage: ObservableObject {
             if status == errSecSuccess {
                 guard let data = result as? Data,
                       let string = String(data: data, encoding: .utf8) else {
-                    recordUnreadable(key: key, status: errSecDecode)
+                    if !silent {
+                        recordUnreadable(key: key, status: errSecDecode)
+                    }
                     return .failed(errSecDecode)
                 }
                 clearUnreadable(key: key)
@@ -72,7 +153,9 @@ class DataStorage: ObservableObject {
                 clearUnreadable(key: key)
                 return .notFound
             }
-            recordUnreadable(key: key, status: status)
+            if !silent {
+                recordUnreadable(key: key, status: status)
+            }
             return .failed(status)
         }
 
@@ -102,7 +185,10 @@ class DataStorage: ObservableObject {
                 }
                 return true
             }
-            guard status == errSecItemNotFound else { return false }
+            guard status == errSecItemNotFound else {
+                recordSaveFailure(key: key, operation: "update", status: status)
+                return false
+            }
             var insertQuery = query
             insertQuery[kSecValueData as String] = data
             insertQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -113,6 +199,7 @@ class DataStorage: ObservableObject {
                 }
                 return true
             }
+            recordSaveFailure(key: key, operation: "add", status: addStatus)
             return false
         }
 
@@ -145,6 +232,7 @@ class DataStorage: ObservableObject {
     private let conversationsKey = "OpenMCP_Conversations"
     private let persistenceQueue = DispatchQueue(label: "OpenMCP.DataStorage.persistence", qos: .utility)
     private var pendingServersSave: DispatchWorkItem?
+    private var suppressNextServersSave: Bool = false
     private var pendingConversationsSave: DispatchWorkItem?
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var lastPersistedById: [String: Conversation] = [:]
@@ -235,7 +323,14 @@ class DataStorage: ObservableObject {
         ) { [weak self] _ in
             self?.flushPendingSavesSynchronously()
         }
-        lifecycleObservers = [resignObserver, terminateObserver]
+        let activeObserver = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reloadUnreadableCredentialsIfNeeded()
+        }
+        lifecycleObservers = [resignObserver, terminateObserver, activeObserver]
     }
 
     deinit {
@@ -253,6 +348,7 @@ class DataStorage: ObservableObject {
     }
 
     func saveServers() {
+        guard !suppressNextServersSave else { return }
         pendingServersSave?.cancel()
         let snapshot = servers
         let key = serversKey
@@ -268,6 +364,40 @@ class DataStorage: ObservableObject {
         }
         pendingServersSave = item
         persistenceQueue.asyncAfter(deadline: .now() + 0.25, execute: item)
+    }
+
+    private func flushServersSaveSynchronously() {
+        pendingServersSave?.cancel()
+        pendingServersSave = nil
+        let snapshot = servers
+        let key = serversKey
+        persistenceQueue.sync {
+            var persistedServers = snapshot
+            DataStorage.saveServerCredentials(&persistedServers)
+            if let data = try? JSONEncoder().encode(persistedServers) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
+        }
+    }
+
+    private func reloadUnreadableCredentialsIfNeeded() {
+        guard SecureStore.hasUnreadableKeys() else { return }
+        var updatedServers = servers
+        var serversChanged = false
+        for index in updatedServers.indices where updatedServers[index].token.isEmpty {
+            let serverId = updatedServers[index].id
+            let key = "server.\(serverId).token"
+            if case .found(let saved) = SecureStore.loadResult(key: key, silent: true), !saved.isEmpty {
+                updatedServers[index].token = saved
+                SecureStore.setTokenExpected(true, forServerId: serverId)
+                serversChanged = true
+            }
+        }
+        if serversChanged {
+            suppressNextServersSave = true
+            servers = updatedServers
+            suppressNextServersSave = false
+        }
     }
 
     private static func saveSettingsCredentials(_ value: inout OpenAISettings) {
@@ -309,11 +439,20 @@ class DataStorage: ObservableObject {
     private static func saveServerCredentials(_ value: inout [MCPServer]) {
         let encoder = JSONEncoder()
         for index in value.indices {
-            let key = "server.\(value[index].id).token"
-            if SecureStore.save(value[index].token, key: key) {
-                value[index].token = ""
+            let serverId = value[index].id
+            let key = "server.\(serverId).token"
+            let currentToken = value[index].token
+            if !currentToken.isEmpty {
+                SecureStore.clearExplicitTokenClear(serverId: serverId)
+                if SecureStore.save(currentToken, key: key) {
+                    value[index].token = ""
+                    SecureStore.setTokenExpected(true, forServerId: serverId)
+                }
+            } else if SecureStore.consumeExplicitTokenClear(serverId: serverId) {
+                SecureStore.remove(key: key, force: true)
+                SecureStore.setTokenExpected(false, forServerId: serverId)
             }
-            let headerKey = "server.\(value[index].id).customHeaders"
+            let headerKey = "server.\(serverId).customHeaders"
             if value[index].customHeaders.isEmpty {
                 SecureStore.remove(key: headerKey)
             } else if let data = try? encoder.encode(value[index].customHeaders),
@@ -330,16 +469,40 @@ class DataStorage: ObservableObject {
         let decoder = JSONDecoder()
         var didMigratePlaintext = false
         for index in value.indices {
-            let key = "server.\(value[index].id).token"
-            if case .found(let saved) = SecureStore.loadResult(key: key) {
-                value[index].token = saved
-            } else if !value[index].token.isEmpty {
-                if SecureStore.save(value[index].token, key: key) {
-                    didMigratePlaintext = true
+            let serverId = value[index].id
+            let key = "server.\(serverId).token"
+            switch SecureStore.loadResult(key: key) {
+            case .found(let saved):
+                if !saved.isEmpty {
+                    value[index].token = saved
+                    SecureStore.setTokenExpected(true, forServerId: serverId)
+                } else if !value[index].token.isEmpty {
+                    if SecureStore.save(value[index].token, key: key) {
+                        SecureStore.setTokenExpected(true, forServerId: serverId)
+                        didMigratePlaintext = true
+                    }
+                } else if SecureStore.isTokenExpected(forServerId: serverId) {
+                    SecureStore.recordMissingToken(key: key, reason: "Keychain 中该令牌为空字符串")
+                }
+            case .notFound:
+                if !value[index].token.isEmpty {
+                    if SecureStore.save(value[index].token, key: key) {
+                        SecureStore.setTokenExpected(true, forServerId: serverId)
+                        didMigratePlaintext = true
+                    }
+                } else if SecureStore.isTokenExpected(forServerId: serverId) {
+                    SecureStore.recordMissingToken(key: key, reason: "OSStatus -25300 (errSecItemNotFound)")
+                }
+            case .failed:
+                if !value[index].token.isEmpty {
+                    if SecureStore.save(value[index].token, key: key) {
+                        SecureStore.setTokenExpected(true, forServerId: serverId)
+                        didMigratePlaintext = true
+                    }
                 }
             }
 
-            let headerKey = "server.\(value[index].id).customHeaders"
+            let headerKey = "server.\(serverId).customHeaders"
             if !value[index].customHeaders.isEmpty {
                 if let data = try? encoder.encode(value[index].customHeaders),
                    let json = String(data: data, encoding: .utf8),
@@ -957,15 +1120,30 @@ class DataStorage: ObservableObject {
         )
     }
 
-    func addOrUpdateServer(_ server: MCPServer) {
+    func addOrUpdateServer(_ server: MCPServer, persistImmediately: Bool = false, allowClearingToken: Bool = false) {
+        let trimmedToken = server.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if allowClearingToken && trimmedToken.isEmpty {
+            SecureStore.markExplicitTokenClear(serverId: server.id)
+        } else if !trimmedToken.isEmpty {
+            SecureStore.clearExplicitTokenClear(serverId: server.id)
+        }
+        if persistImmediately {
+            suppressNextServersSave = true
+        }
         if let idx = servers.firstIndex(where: { $0.id == server.id }) {
             servers[idx] = server
         } else {
             servers.append(server)
         }
+        if persistImmediately {
+            suppressNextServersSave = false
+            flushServersSaveSynchronously()
+        }
     }
 
     func deleteServer(id: String) {
+        SecureStore.clearExplicitTokenClear(serverId: id)
+        SecureStore.setTokenExpected(false, forServerId: id)
         servers.removeAll { $0.id == id }
         SecureStore.remove(key: "server.\(id).token", force: true)
         SecureStore.remove(key: "server.\(id).customHeaders", force: true)
