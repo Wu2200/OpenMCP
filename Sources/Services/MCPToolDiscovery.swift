@@ -12,6 +12,7 @@ struct PreparedMCPTool {
 
 enum MCPToolDiscovery {
     static let functionName = "openmcp_discover_mcp_tools"
+    static let callToolName = "openmcp_call_mcp_tool"
     static let resourceReadName = "openmcp_read_mcp_resource"
     static let downloadFetchName = "openmcp_fetch_mcp_download"
     static let maximumSearchRounds = 8
@@ -19,6 +20,29 @@ enum MCPToolDiscovery {
     static let directSchemaTokenBudget = 6_000
     static let maxNewToolsPerSearch = 8
     static let maxSelectedTools = 24
+
+    static let callToolDefinition: [String: Any] = [
+        "type": "function",
+        "function": [
+            "name": callToolName,
+            "description": "统一调用已启用 MCP 服务工具的静态入口（不会改动顶层工具列表，完整保留前缀缓存）。先通过 openmcp_discover_mcp_tools 查到工具名与参数定义后，直接调用本工具传入 name 与 arguments 即可；多个独立只读调用可同一轮并行发起。",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "name": [
+                        "type": "string",
+                        "description": "openmcp_discover_mcp_tools 返回或工具目录中列出的精确工具名称。"
+                    ],
+                    "arguments": [
+                        "type": "object",
+                        "description": "可选：传给目标 MCP 工具的参数对象，需符合工具的参数定义；无参数时可省略或传 {}。",
+                        "additionalProperties": true
+                    ]
+                ],
+                "required": ["name"]
+            ]
+        ]
+    ]
 
     static let resourceReadDefinition: [String: Any] = [
         "type": "function",
@@ -67,6 +91,29 @@ enum MCPToolDiscovery {
             ]
         ]
     ]
+
+    static func isProxyCall(name: String) -> Bool {
+        name == callToolName
+    }
+
+    static func parseProxyCallArguments(_ argumentsJSON: String) -> (toolName: String, argumentsJSON: String) {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", "{}")
+        }
+        let toolName = ((obj["name"] as? String) ?? (obj["tool_name"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let argsDict = obj["arguments"] as? [String: Any],
+           let encoded = try? JSONSerialization.data(withJSONObject: argsDict, options: [.sortedKeys]),
+           let json = String(data: encoded, encoding: .utf8) {
+            return (toolName, json)
+        }
+        if let argsStr = obj["arguments"] as? String {
+            let trimmed = argsStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (toolName, trimmed.isEmpty ? "{}" : trimmed)
+        }
+        return (toolName, "{}")
+    }
 
     static func isResourceReadCall(name: String) -> Bool {
         name == resourceReadName
@@ -163,12 +210,12 @@ enum MCPToolDiscovery {
 
         return """
         [已启用 MCP 服务与工具目录]
-        以下列出当前已连接的 MCP 服务及所有可用工具名（包含读取、查询、创建、修改、删除等操作），完整参数定义按需通过 \(functionName) 加载：
+        以下列出当前已连接的 MCP 服务及所有可用工具名（包含读取、查询、创建、修改、删除等操作），采用静态代理调用以保护前缀缓存：
         \(lines.joined(separator: "\n"))
         工具使用准则：
-        1. 仅在需要访问或操作外部系统/实时数据时，调用 \(functionName) 传入英文关键词或目录中的工具名来加载完整参数；
-        2. 普通知识问答或闲聊不要调用 \(functionName)，直接回答；若需要创建、读取或修改本地文件，请直接使用已内置挂载的 workspace_* 工具；
-        3. 若目录中包含写入、修改或删除类工具，即表示你具备对应操作能力，请先搜索加载该工具再执行，切勿在未检索工具前回复“没有权限”。
+        1. 需要访问或操作外部系统/实时数据时，先调用 \(functionName) 传入简短英文关键词或工具名查看完整参数定义，然后通过 \(callToolName)(name=..., arguments={...}) 直接调用；
+        2. 普通知识问答或闲聊不要调用 \(functionName)，直接回答；本地文件请直接使用 workspace_* 工具；
+        3. 若目录中包含写入、修改或删除类工具，即表示你具备对应操作能力，请先检索参数定义再调用，切勿在未检索工具前回复“没有权限”。
         """
     }
 
@@ -230,6 +277,55 @@ enum MCPToolDiscovery {
         }
 
         return (selected, newlyLoaded)
+    }
+
+    static func schemaResult(
+        query: String,
+        newlyLoaded: [PreparedMCPTool],
+        selectedTools: [[String: Any]],
+        allTools: [PreparedMCPTool]
+    ) -> String {
+        if newlyLoaded.isEmpty {
+            let loadedNames = selectedTools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+            if loadedNames.isEmpty {
+                return "没有找到与「\(query)」匹配的已启用 MCP 工具。请参考系统提示词中的工具目录，使用更具体的英文工具名、服务名或动作词重新搜索；不要猜测或调用未提供的工具。"
+            }
+            return "未发现新的匹配工具。此前已检索过的工具可直接通过 \(callToolName) 调用：\(loadedNames.joined(separator: ", "))。如需其他工具，请参考系统提示词中的工具目录换用更具体的英文关键词再次搜索。"
+        }
+
+        var blocks: [String] = []
+        for tool in newlyLoaded {
+            let fn = (tool.definition["function"] as? [String: Any]) ?? [:]
+            let desc = (fn["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let params = fn["parameters"] ?? ["type": "object", "properties": [String: Any]()]
+            let schemaJSON: String
+            if JSONSerialization.isValidJSONObject(params),
+               let data = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys]),
+               let text = String(data: data, encoding: .utf8) {
+                schemaJSON = text
+            } else {
+                schemaJSON = "{}"
+            }
+            blocks.append("""
+            ### \(tool.name)（服务：\(tool.serverName)）
+            说明：\(desc.isEmpty ? "无" : desc)
+            参数 Schema：\(schemaJSON)
+            """)
+        }
+
+        let loadedSet = Set(selectedTools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
+        let matchedServerIds = Set(newlyLoaded.map(\.serverId))
+        let siblingNames = allTools
+            .filter { matchedServerIds.contains($0.serverId) && !loadedSet.contains($0.name) }
+            .prefix(12)
+            .map(\.name)
+
+        var message = "已找到 \(newlyLoaded.count) 个匹配工具。请直接使用 `\(callToolName)(name=\"工具名\", arguments={...})` 调用（无需等待下一轮工具列表刷新）：\n\n"
+            + blocks.joined(separator: "\n\n")
+        if !siblingNames.isEmpty {
+            message += "\n\n同服务其他未检索工具示例：\(siblingNames.joined(separator: ", "))。"
+        }
+        return message
     }
 
     static func result(
