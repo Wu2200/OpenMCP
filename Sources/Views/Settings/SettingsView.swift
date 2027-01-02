@@ -18,6 +18,12 @@ struct SettingsView: View {
     @State private var isWebSearchSectionExpanded: Bool = false
     @State private var showingLogViewerSheet: Bool = false
     @State private var showingPromptPresetsSheet: Bool = false
+    @State private var promptDraft: String = ""
+    @State private var selectedPresetId: String? = nil
+    @State private var pendingSwitchPreset: SystemPromptPreset? = nil
+    @State private var showingSavePresetAsAlert: Bool = false
+    @State private var newPresetNameFromEditor: String = ""
+    @State private var promptSaveNotice: String? = nil
     @State private var showingBackupExportOptions: Bool = false
     @State private var showingBackupImporter: Bool = false
     @State private var backupShareFile: ShareableExportFile? = nil
@@ -223,13 +229,6 @@ struct SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
                     .padding(.bottom, 36)
-                    .background(
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                dismissKeyboard()
-                            }
-                    )
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -309,6 +308,114 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var activePromptPreset: SystemPromptPreset? {
+        if let id = selectedPresetId ?? storage.settings.selectedPromptPresetId,
+           let matched = storage.settings.promptPresets.first(where: { $0.id == id }) {
+            return matched
+        }
+        return storage.settings.promptPresets.first(where: { $0.prompt == storage.settings.systemPrompt })
+    }
+
+    private var hasUnsavedPromptDraft: Bool {
+        if let preset = activePromptPreset {
+            return promptDraft != preset.prompt
+        }
+        return promptDraft != storage.settings.systemPrompt
+    }
+
+    private func syncPromptDraftFromStorage() {
+        let resolvedId: String?
+        if let id = storage.settings.selectedPromptPresetId,
+           storage.settings.promptPresets.contains(where: { $0.id == id }) {
+            resolvedId = id
+        } else {
+            resolvedId = storage.settings.promptPresets.first(where: { $0.prompt == storage.settings.systemPrompt })?.id
+        }
+        selectedPresetId = resolvedId
+        promptDraft = storage.settings.systemPrompt
+    }
+
+    private func showPromptSavedNotice(_ message: String) {
+        promptSaveNotice = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if promptSaveNotice == message {
+                promptSaveNotice = nil
+            }
+        }
+    }
+
+    private func applyPromptPreset(_ preset: SystemPromptPreset) {
+        selectedPresetId = preset.id
+        promptDraft = preset.prompt
+        storage.settings.selectedPromptPresetId = preset.id
+        storage.settings.systemPrompt = preset.prompt
+        promptSaveNotice = nil
+        dismissKeyboard()
+    }
+
+    private func handleTapPresetPill(_ preset: SystemPromptPreset) {
+        if activePromptPreset?.id == preset.id {
+            if !hasUnsavedPromptDraft {
+                dismissKeyboard()
+                return
+            }
+            // 再点当前预设时仅提示确认，不直接静默覆盖修改
+            dismissKeyboard()
+            pendingSwitchPreset = preset
+            return
+        }
+        if hasUnsavedPromptDraft {
+            dismissKeyboard()
+            pendingSwitchPreset = preset
+        } else {
+            applyPromptPreset(preset)
+        }
+    }
+
+    private func savePromptDraft() {
+        if let preset = activePromptPreset,
+           let idx = storage.settings.promptPresets.firstIndex(where: { $0.id == preset.id }) {
+            storage.settings.promptPresets[idx].prompt = promptDraft
+            storage.settings.selectedPromptPresetId = preset.id
+            storage.settings.systemPrompt = promptDraft
+            selectedPresetId = preset.id
+            dismissKeyboard()
+            showPromptSavedNotice("已保存到「\(preset.name)」并应用")
+        } else {
+            storage.settings.selectedPromptPresetId = nil
+            storage.settings.systemPrompt = promptDraft
+            selectedPresetId = nil
+            dismissKeyboard()
+            showPromptSavedNotice("已保存为全局系统提示词")
+        }
+    }
+
+    private func revertPromptDraft() {
+        if let preset = activePromptPreset {
+            promptDraft = preset.prompt
+        } else {
+            promptDraft = storage.settings.systemPrompt
+        }
+        promptSaveNotice = nil
+        dismissKeyboard()
+    }
+
+    private func savePromptDraftAsNewPreset() {
+        let name = newPresetNameFromEditor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            newPresetNameFromEditor = ""
+            return
+        }
+        let created = SystemPromptPreset(name: name, prompt: promptDraft)
+        storage.settings.promptPresets.append(created)
+        storage.settings.selectedPromptPresetId = created.id
+        storage.settings.systemPrompt = created.prompt
+        selectedPresetId = created.id
+        newPresetNameFromEditor = ""
+        dismissKeyboard()
+        showPromptSavedNotice("已新建预设「\(created.name)」并设为全局")
     }
 
     private func dismissKeyboard() {
@@ -1353,7 +1460,7 @@ struct SettingsView: View {
             }
             .tint(theme.accent)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("系统提示词")
                         .font(.system(size: 13, weight: .medium))
@@ -1369,8 +1476,8 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if !storage.settings.systemPrompt.isEmpty && focusedField == .systemPrompt {
-                        Button(action: { storage.settings.systemPrompt = "" }) {
+                    if !promptDraft.isEmpty && focusedField == .systemPrompt {
+                        Button(action: { promptDraft = "" }) {
                             Text("清空")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(theme.mutedText)
@@ -1380,46 +1487,209 @@ struct SettingsView: View {
                 }
 
                 if !storage.settings.promptPresets.isEmpty {
+                    let currentPresetId = activePromptPreset?.id
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             ForEach(storage.settings.promptPresets) { preset in
-                                let isActive = storage.settings.systemPrompt == preset.prompt
+                                let isActive = (currentPresetId == preset.id)
                                 Button {
-                                    dismissKeyboard()
-                                    storage.settings.systemPrompt = preset.prompt
+                                    handleTapPresetPill(preset)
                                 } label: {
-                                    Text(preset.name)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(isActive ? .white : theme.accent)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(isActive ? theme.accent : theme.accent.opacity(0.12))
-                                        .clipShape(Capsule())
+                                    HStack(spacing: 4) {
+                                        Text(preset.name)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                        if isActive && hasUnsavedPromptDraft {
+                                            Circle()
+                                                .fill(Color.white.opacity(0.95))
+                                                .frame(width: 5, height: 5)
+                                        }
+                                    }
+                                    .foregroundColor(isActive ? .white : theme.accent)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7)
+                                    .background(isActive ? theme.accent : theme.accent.opacity(0.12))
+                                    .clipShape(Capsule())
+                                    .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.bottom, 2)
                 }
 
-                TextField("输入全局系统提示词...", text: $storage.settings.systemPrompt, axis: .vertical)
-                    .lineLimit(3...10)
-                    .focused($focusedField, equals: .systemPrompt)
-                    .font(.system(size: 14))
-                    .foregroundColor(theme.primaryText)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .background(theme.elevatedBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(focusedField == .systemPrompt ? theme.accent : theme.border.opacity(0.6), lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .onTapGesture {
-                        focusedField = .systemPrompt
+                ZStack(alignment: .topLeading) {
+                    if promptDraft.isEmpty {
+                        Text("输入全局系统提示词...")
+                            .font(.system(size: 13.5))
+                            .foregroundColor(theme.mutedText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 14)
+                            .allowsHitTesting(false)
                     }
+                    TextEditor(text: $promptDraft)
+                        .focused($focusedField, equals: .systemPrompt)
+                        .font(.system(size: 13.5))
+                        .foregroundColor(theme.primaryText)
+                        .scrollContentBackground(.hidden)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 120, maxHeight: 240)
+                }
+                .background(theme.elevatedBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(
+                            (focusedField == .systemPrompt || hasUnsavedPromptDraft) ? theme.accent : theme.border.opacity(0.6),
+                            lineWidth: hasUnsavedPromptDraft ? 1.4 : 1
+                        )
+                )
+
+                if hasUnsavedPromptDraft {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(
+                            activePromptPreset.map { "「\($0.name)」有未保存修改" }
+                                ?? "系统提示词有未保存修改"
+                        )
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.accent)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                savePromptDraft()
+                            } label: {
+                                Text(
+                                    activePromptPreset.map { "保存到「\($0.name)」" }
+                                        ?? "保存为全局"
+                                )
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(theme.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                newPresetNameFromEditor = ""
+                                showingSavePresetAsAlert = true
+                            } label: {
+                                Text("另存为预设")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(theme.accent.opacity(0.12))
+                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Spacer()
+
+                            Button {
+                                revertPromptDraft()
+                            } label: {
+                                Text("还原")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(theme.secondaryText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else if let notice = promptSaveNotice {
+                    Text(notice)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.accent)
+                }
+            }
+            .onAppear {
+                syncPromptDraftFromStorage()
+            }
+            .onChange(of: storage.settings.systemPrompt) { newValue in
+                if showingPromptPresetsSheet || !hasUnsavedPromptDraft {
+                    selectedPresetId = storage.settings.selectedPromptPresetId
+                        ?? storage.settings.promptPresets.first(where: { $0.prompt == newValue })?.id
+                    promptDraft = newValue
+                } else if let extId = storage.settings.selectedPromptPresetId, extId != selectedPresetId {
+                    selectedPresetId = extId
+                    promptDraft = newValue
+                }
+            }
+            .onChange(of: storage.settings.selectedPromptPresetId) { newId in
+                if newId != selectedPresetId {
+                    selectedPresetId = newId
+                    if showingPromptPresetsSheet || !hasUnsavedPromptDraft {
+                        promptDraft = storage.settings.systemPrompt
+                    }
+                }
+            }
+            .onChange(of: storage.settings.promptPresets) { presets in
+                if let id = selectedPresetId, !presets.contains(where: { $0.id == id }) {
+                    selectedPresetId = presets.first(where: { $0.prompt == storage.settings.systemPrompt })?.id
+                }
+                if showingPromptPresetsSheet {
+                    promptDraft = storage.settings.systemPrompt
+                } else if !hasUnsavedPromptDraft, promptDraft != storage.settings.systemPrompt {
+                    promptDraft = storage.settings.systemPrompt
+                }
+            }
+            .confirmationDialog(
+                "当前有未保存的提示词修改",
+                isPresented: Binding(
+                    get: { pendingSwitchPreset != nil },
+                    set: { if !$0 { pendingSwitchPreset = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = pendingSwitchPreset {
+                    let isSamePreset = (activePromptPreset?.id == target.id)
+                    if let current = activePromptPreset,
+                       let idx = storage.settings.promptPresets.firstIndex(where: { $0.id == current.id }) {
+                        Button(isSamePreset ? "保存至「\(current.name)」" : "保存至「\(current.name)」并切换") {
+                            storage.settings.promptPresets[idx].prompt = promptDraft
+                            pendingSwitchPreset = nil
+                            if isSamePreset {
+                                storage.settings.selectedPromptPresetId = current.id
+                                storage.settings.systemPrompt = promptDraft
+                                selectedPresetId = current.id
+                                showPromptSavedNotice("已保存到「\(current.name)」并应用")
+                            } else {
+                                applyPromptPreset(target)
+                            }
+                        }
+                    }
+                    Button(isSamePreset ? "还原为已保存内容" : "放弃修改并切换", role: .destructive) {
+                        pendingSwitchPreset = nil
+                        applyPromptPreset(target)
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    pendingSwitchPreset = nil
+                }
+            } message: {
+                if let target = pendingSwitchPreset {
+                    if activePromptPreset?.id == target.id {
+                        Text("「\(target.name)」有未保存修改，请选择保存或还原。")
+                    } else {
+                        Text("切换到「\(target.name)」前，是否先保存当前编辑内容？")
+                    }
+                }
+            }
+            .alert("另存为新预设", isPresented: $showingSavePresetAsAlert) {
+                TextField("输入预设名称", text: $newPresetNameFromEditor)
+                Button("保存") {
+                    savePromptDraftAsNewPreset()
+                }
+                Button("取消", role: .cancel) {
+                    newPresetNameFromEditor = ""
+                }
+            } message: {
+                Text("将当前编辑的系统提示词保存为新预设并设为全局。")
             }
         }
         .padding(16)
@@ -1925,6 +2195,9 @@ private struct SystemPromptPresetManagerSheet: View {
         }
         storage.settings.promptPresets[idx].name = trimmedEditingName
         storage.settings.promptPresets[idx].prompt = trimmedEditingPrompt
+        if storage.settings.selectedPromptPresetId == presetId {
+            storage.settings.systemPrompt = trimmedEditingPrompt
+        }
         cancelEditing()
     }
 
@@ -2049,6 +2322,7 @@ private struct SystemPromptPresetManagerSheet: View {
                                             .foregroundColor(theme.primaryText)
                                         Spacer()
                                         Button("设为全局") {
+                                            storage.settings.selectedPromptPresetId = preset.id
                                             storage.settings.systemPrompt = preset.prompt
                                         }
                                         .font(.system(size: 11.5, weight: .semibold))
@@ -2069,6 +2343,9 @@ private struct SystemPromptPresetManagerSheet: View {
                                             Button(role: .destructive) {
                                                 if editingPresetId == preset.id {
                                                     cancelEditing()
+                                                }
+                                                if storage.settings.selectedPromptPresetId == preset.id {
+                                                    storage.settings.selectedPromptPresetId = nil
                                                 }
                                                 storage.settings.promptPresets.removeAll { $0.id == preset.id }
                                             } label: {
