@@ -240,8 +240,11 @@ class AgentCoordinator: ObservableObject {
     @Published var compactionProgressText: String? = nil
     @Published var compactionError: String? = nil
     @Published var lastCompactionNotice: String? = nil
+    @Published var pendingUserPrompt: PendingUserPrompt? = nil
 
     let streamingState = StreamingTurnState()
+
+    private var pendingUserPromptContinuation: CheckedContinuation<(value: String, cancelled: Bool), Never>? = nil
 
     private var generationTask: Task<Void, Never>? = nil
     private var compactionTask: Task<Void, Never>? = nil
@@ -264,12 +267,47 @@ class AgentCoordinator: ObservableObject {
         activeCoordinators[conversationId] ?? AgentCoordinator()
     }
 
+    func resolvePendingUserPrompt(value: String) {
+        let cont = pendingUserPromptContinuation
+        pendingUserPromptContinuation = nil
+        pendingUserPrompt = nil
+        cont?.resume(returning: (value, false))
+    }
+
+    func cancelPendingUserPrompt() {
+        let cont = pendingUserPromptContinuation
+        pendingUserPromptContinuation = nil
+        pendingUserPrompt = nil
+        cont?.resume(returning: ("", true))
+    }
+
+    private func requestUserPrompt(_ prompt: PendingUserPrompt) async -> (value: String, cancelled: Bool) {
+        cancelPendingUserPrompt()
+        return await withCheckedContinuation { continuation in
+            pendingUserPromptContinuation = continuation
+            pendingUserPrompt = prompt
+            statusText = prompt.isSecret ? "等待安全输入" : "等待你的选择"
+        }
+    }
+
     nonisolated private static func readableToolName(_ rawName: String) -> String {
         if MCPToolDiscovery.isResourceReadCall(name: rawName) {
             return "读取 MCP 资源"
         }
         if MCPToolDiscovery.isDownloadFetchCall(name: rawName) {
             return "拉取 MCP 下载内容"
+        }
+        if MCPToolDiscovery.isProxyCall(name: rawName) {
+            return "调用 MCP 工具"
+        }
+        if RuntimeInspectionTools.isInspectionTool(rawName) {
+            return RuntimeInspectionTools.readableName(rawName)
+        }
+        if SubtaskDelegationTools.isDelegateTool(rawName) {
+            return SubtaskDelegationTools.readableName(rawName)
+        }
+        if UserPromptTools.isAskUserTool(rawName) {
+            return UserPromptTools.readableName(rawName)
         }
         if LocalWorkspaceTools.isWorkspaceTool(rawName) {
             return LocalWorkspaceTools.readableName(rawName)
@@ -877,6 +915,7 @@ class AgentCoordinator: ObservableObject {
         let convId = activeConversationId
         let currentTurnId = activeTurnId
         let currentTurnPrompt = activeTurnPrompt
+        cancelPendingUserPrompt()
         let turnStart = activeTurnStartDate
         let activeMsgId = streamingState.activeMessageId
         let partial = streamingState.snapshotPartial()
@@ -1157,10 +1196,8 @@ class AgentCoordinator: ObservableObject {
             LocalWorkspaceManager.staticSystemNotice,
             TaskPlanTools.systemNotice
         )
-        var selectedMCPTools: [[String: Any]] = useDiscovery ? [] : availableMCPTools.map(\.definition)
-        var exposedToolNames = Set(selectedMCPTools.compactMap {
-            ($0["function"] as? [String: Any])?["name"] as? String
-        })
+        let selectedMCPTools: [[String: Any]] = useDiscovery ? [] : availableMCPTools.map(\.definition)
+        var discoveredMCPTools: [[String: Any]] = []
         var discoveryAttempts = 0
         if effectiveSettings.autoCompactionEnabled,
            Self.canCompactConversation(conversation.messages, checkpoint: conversation.compactionCheckpoint) {
@@ -1396,20 +1433,15 @@ class AgentCoordinator: ObservableObject {
                             let selection = MCPToolDiscovery.selectTools(
                                 query: query,
                                 allTools: availableMCPTools,
-                                existingTools: selectedMCPTools
+                                existingTools: discoveredMCPTools
                             )
-                            selectedMCPTools = selection.selected
-                            for tool in selectedMCPTools {
-                                if let name = (tool["function"] as? [String: Any])?["name"] as? String {
-                                    exposedToolNames.insert(name)
-                                }
-                            }
+                            discoveredMCPTools = selection.selected
                             requestResultsByCallId[discoveryCall.id] = ChatMessage(
                                 role: .tool,
-                                content: MCPToolDiscovery.result(
+                                content: MCPToolDiscovery.schemaResult(
                                     query: query,
                                     newlyLoaded: selection.newlyLoaded,
-                                    selectedTools: selectedMCPTools,
+                                    selectedTools: discoveredMCPTools,
                                     allTools: availableMCPTools
                                 ),
                                 toolCallId: discoveryCall.id
@@ -1474,6 +1506,27 @@ class AgentCoordinator: ObservableObject {
                             let serverName: String
                             let displayToolName: String
                             let isRemoteMCP: Bool
+                            let persistedOutputOverride: String?
+
+                            init(
+                                output: String,
+                                images: [MCPExtractedImage],
+                                error: String?,
+                                duration: TimeInterval,
+                                serverName: String,
+                                displayToolName: String,
+                                isRemoteMCP: Bool,
+                                persistedOutputOverride: String? = nil
+                            ) {
+                                self.output = output
+                                self.images = images
+                                self.error = error
+                                self.duration = duration
+                                self.serverName = serverName
+                                self.displayToolName = displayToolName
+                                self.isRemoteMCP = isRemoteMCP
+                                self.persistedOutputOverride = persistedOutputOverride
+                            }
                         }
 
                         var outcomes: [Int: ToolOutcome] = [:]
@@ -1482,21 +1535,16 @@ class AgentCoordinator: ObservableObject {
 
                         for i in executingCalls.indices {
                             let call = executingCalls[i]
-                            if TaskPlanTools.isTaskPlanTool(call.name) || LocalWorkspaceTools.isWorkspaceTool(call.name) {
+                            if TaskPlanTools.isTaskPlanTool(call.name)
+                                || LocalWorkspaceTools.isWorkspaceTool(call.name)
+                                || UserPromptTools.isAskUserTool(call.name) {
                                 localIndices.append(i)
-                            } else if MCPToolDiscovery.isResourceReadCall(name: call.name) || MCPToolDiscovery.isDownloadFetchCall(name: call.name) {
-                                remoteIndices.append(i)
-                            } else if toolServerMap[call.name] != nil {
-                                if !Set(selectedMCPTools.compactMap {
-                                    ($0["function"] as? [String: Any])?["name"] as? String
-                                }).contains(call.name),
-                                   let preparedTool = availableMCPTools.first(where: { $0.name == call.name }) {
-                                    exposedToolNames.insert(preparedTool.name)
-                                    selectedMCPTools.append(preparedTool.definition)
-                                    if selectedMCPTools.count > MCPToolDiscovery.maxSelectedTools {
-                                        selectedMCPTools = Array(selectedMCPTools.suffix(MCPToolDiscovery.maxSelectedTools))
-                                    }
-                                }
+                            } else if MCPToolDiscovery.isResourceReadCall(name: call.name)
+                                        || MCPToolDiscovery.isDownloadFetchCall(name: call.name)
+                                        || MCPToolDiscovery.isProxyCall(name: call.name)
+                                        || RuntimeInspectionTools.isInspectionTool(call.name)
+                                        || SubtaskDelegationTools.isDelegateTool(call.name)
+                                        || toolServerMap[call.name] != nil {
                                 remoteIndices.append(i)
                             } else {
                                 let errMsg = "未找到工具"
@@ -1527,6 +1575,58 @@ class AgentCoordinator: ObservableObject {
                             let call = executingCalls[i]
                             statusText = "调用工具: \(Self.readableToolName(call.name))"
                             let callStart = CFAbsoluteTimeGetCurrent()
+                            if UserPromptTools.isAskUserTool(call.name) {
+                                guard let prompt = UserPromptTools.parsePrompt(from: call.arguments) else {
+                                    outcomes[i] = ToolOutcome(
+                                        output: "Error: 缺少必填参数 question。",
+                                        images: [],
+                                        error: "缺少参数 question",
+                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                        serverName: "用户交互",
+                                        displayToolName: UserPromptTools.readableName(call.name),
+                                        isRemoteMCP: false
+                                    )
+                                    continue
+                                }
+                                let reply = await requestUserPrompt(prompt)
+                                if isCancelledByUser || Task.isCancelled {
+                                    return
+                                }
+                                if reply.cancelled {
+                                    outcomes[i] = ToolOutcome(
+                                        output: "用户已取消本次输入/选择。请根据情况改为文字询问或使用合理默认方案继续。",
+                                        images: [],
+                                        error: "用户已取消",
+                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                        serverName: "用户交互",
+                                        displayToolName: UserPromptTools.readableName(call.name),
+                                        isRemoteMCP: false
+                                    )
+                                } else if prompt.isSecret {
+                                    let masked = "[用户已输入敏感凭证（长度 \(reply.value.count)），聊天记录已脱敏隐藏]"
+                                    outcomes[i] = ToolOutcome(
+                                        output: reply.value,
+                                        images: [],
+                                        error: nil,
+                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                        serverName: "用户交互",
+                                        displayToolName: UserPromptTools.readableName(call.name),
+                                        isRemoteMCP: false,
+                                        persistedOutputOverride: masked
+                                    )
+                                } else {
+                                    outcomes[i] = ToolOutcome(
+                                        output: "用户答复：\(reply.value)",
+                                        images: [],
+                                        error: nil,
+                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                        serverName: "用户交互",
+                                        displayToolName: UserPromptTools.readableName(call.name),
+                                        isRemoteMCP: false
+                                    )
+                                }
+                                continue
+                            }
                             if TaskPlanTools.isTaskPlanTool(call.name) {
                                 let execResult = TaskPlanTools.execute(argumentsJSON: call.arguments)
                                 outcomes[i] = ToolOutcome(
@@ -1571,6 +1671,56 @@ class AgentCoordinator: ObservableObject {
                                     nextOffset += 1
                                     let call = snapshotCalls[idx]
                                     let args = call.arguments
+                                    if RuntimeInspectionTools.isInspectionTool(call.name) {
+                                        let toolName = call.name
+                                        group.addTask {
+                                            let callStart = CFAbsoluteTimeGetCurrent()
+                                            let res = await RuntimeInspectionTools.execute(
+                                                name: toolName,
+                                                argumentsJSON: args,
+                                                conversationId: targetConversationId
+                                            )
+                                            return (
+                                                idx,
+                                                ToolOutcome(
+                                                    output: res.output,
+                                                    images: [],
+                                                    error: res.error,
+                                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                    serverName: "本地运行时",
+                                                    displayToolName: RuntimeInspectionTools.readableName(toolName),
+                                                    isRemoteMCP: false
+                                                )
+                                            )
+                                        }
+                                        return
+                                    }
+
+                                    if SubtaskDelegationTools.isDelegateTool(call.name) {
+                                        let subSettings = effectiveSettings
+                                        group.addTask {
+                                            let callStart = CFAbsoluteTimeGetCurrent()
+                                            let res = await SubtaskDelegationTools.execute(
+                                                argumentsJSON: args,
+                                                settings: subSettings,
+                                                conversationId: targetConversationId
+                                            )
+                                            return (
+                                                idx,
+                                                ToolOutcome(
+                                                    output: res.output,
+                                                    images: [],
+                                                    error: res.error,
+                                                    duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                    serverName: "并行子任务",
+                                                    displayToolName: SubtaskDelegationTools.readableName(call.name),
+                                                    isRemoteMCP: false
+                                                )
+                                            )
+                                        }
+                                        return
+                                    }
+
                                     if MCPToolDiscovery.isDownloadFetchCall(name: call.name) {
                                         group.addTask {
                                             let callStart = CFAbsoluteTimeGetCurrent()
@@ -1786,9 +1936,53 @@ class AgentCoordinator: ObservableObject {
                                         return
                                     }
 
-                                    guard let mapping = toolServerMap[call.name] else { return }
+                                    let resolvedTarget: (mapping: (server: MCPServer, originalToolName: String), rawArgs: String)? = {
+                                        if MCPToolDiscovery.isProxyCall(name: call.name) {
+                                            let parsed = MCPToolDiscovery.parseProxyCallArguments(args)
+                                            if let exact = toolServerMap[parsed.toolName] {
+                                                return (exact, parsed.argumentsJSON)
+                                            }
+                                            let matches = toolServerMap.values.filter {
+                                                $0.originalToolName == parsed.toolName
+                                            }
+                                            if matches.count == 1, let only = matches.first {
+                                                return (only, parsed.argumentsJSON)
+                                            }
+                                            return nil
+                                        }
+                                        if let exact = toolServerMap[call.name] {
+                                            return (exact, args)
+                                        }
+                                        return nil
+                                    }()
+                                    guard let target = resolvedTarget else {
+                                        if MCPToolDiscovery.isProxyCall(name: call.name) {
+                                            let parsed = MCPToolDiscovery.parseProxyCallArguments(args)
+                                            group.addTask {
+                                                let callStart = CFAbsoluteTimeGetCurrent()
+                                                let msg = parsed.toolName.isEmpty
+                                                    ? "缺少必填参数 name。"
+                                                    : "未找到已启用的 MCP 工具「\(parsed.toolName)」，请先通过 \(MCPToolDiscovery.functionName) 检索精确工具名。"
+                                                return (
+                                                    idx,
+                                                    ToolOutcome(
+                                                        output: "Error: \(msg)",
+                                                        images: [],
+                                                        error: msg,
+                                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                                        serverName: "MCP 代理",
+                                                        displayToolName: parsed.toolName.isEmpty ? "MCP 工具" : parsed.toolName,
+                                                        isRemoteMCP: false
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        return
+                                    }
+                                    let mapping = target.mapping
                                     let server = mapping.server
                                     let rawToolName = mapping.originalToolName
+                                    let forwardedArgs = target.rawArgs
                                     let totalRemote = remoteIndices.count
                                     group.addTask {
                                         let callStart = CFAbsoluteTimeGetCurrent()
@@ -1796,7 +1990,7 @@ class AgentCoordinator: ObservableObject {
                                             let detailed = try await MCPService.shared.callToolDetailed(
                                                 server: server,
                                                 rawName: rawToolName,
-                                                argumentsJSON: args,
+                                                argumentsJSON: forwardedArgs,
                                                 onProgress: { [weak self] label in
                                                     guard totalRemote == 1 else { return }
                                                     Task { @MainActor [weak self] in
@@ -1921,7 +2115,9 @@ class AgentCoordinator: ObservableObject {
                                 }
                             }
 
-                            executingCalls[i].result = outcome.output
+                            let persistedText = outcome.persistedOutputOverride ?? outcome.output
+                            let persistedModelContent = outcome.persistedOutputOverride ?? modelToolOutput
+                            executingCalls[i].result = persistedText
                             executingCalls[i].resultImages = savedToolImages.isEmpty ? nil : savedToolImages
                             executingCalls[i].error = outcome.error
                             executingCalls[i].durationSeconds = outcome.duration
@@ -1939,21 +2135,30 @@ class AgentCoordinator: ObservableObject {
                                 elapsed: callElapsed,
                                 isSuccess: outcome.error == nil,
                                 summary: outcome.error == nil
-                                    ? "服务: \(outcome.serverName) · 耗时: \(callElapsed) · 返回: \(outcome.output.count) 字\(savedToolImages.isEmpty ? "" : " · 图片: \(savedToolImages.count) 张")"
+                                    ? "服务: \(outcome.serverName) · 耗时: \(callElapsed) · 返回: \(persistedText.count) 字\(savedToolImages.isEmpty ? "" : " · 图片: \(savedToolImages.count) 张")"
                                     : "服务: \(outcome.serverName) · 失败: \(outcome.error ?? "")",
                                 arguments: call.arguments,
-                                outputPreview: String(outcome.output.prefix(600))
+                                outputPreview: String(persistedText.prefix(600))
                             )
 
                             let toolMsg = ChatMessage(
                                 role: .tool,
-                                content: modelToolOutput,
+                                content: persistedModelContent,
                                 attachments: savedToolImages.isEmpty ? nil : savedToolImages,
                                 toolCallId: call.id
                             )
                             currentRunGeneratedMessageIds.insert(toolMsg.id)
                             conversation.messages.append(toolMsg)
-                            requestResultsByCallId[call.id] = toolMsg
+                            if outcome.persistedOutputOverride != nil {
+                                requestResultsByCallId[call.id] = ChatMessage(
+                                    role: .tool,
+                                    content: modelToolOutput,
+                                    attachments: savedToolImages.isEmpty ? nil : savedToolImages,
+                                    toolCallId: call.id
+                                )
+                            } else {
+                                requestResultsByCallId[call.id] = toolMsg
+                            }
                             DataStorage.shared.updateConversation(conversation, persistImmediately: false)
                         }
 
