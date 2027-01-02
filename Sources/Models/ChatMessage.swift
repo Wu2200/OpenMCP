@@ -154,7 +154,7 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable {
     }
 
     static func workspaceReferencePrompt(path: String, summary: String) -> String {
-        "[本地工作区文件: \(path) | \(summary)]\n提示：若近期消息尚未包含该文件最新内容，对于 ≤ 150 KB 的文件请直接调用 \(LocalWorkspaceTools.readFileName)(path=\"\(path)\") 一次完整读取；仅当文件大于 150 KB 时再考虑先用 \(LocalWorkspaceTools.searchFilesName) 定位后分段读取。修改时优先调用 \(LocalWorkspaceTools.editFileName)（支持 edits 批量修改），完成后仅在回复中简述改动摘要，不要重复贴出完整文件。"
+        "[本地工作区文件: \(path) | \(summary)]\n提示：若近期消息尚未包含该文件最新内容，请根据文件大小与任务需要自行决定调用 \(LocalWorkspaceTools.readFileName)(path=\"\(path)\") 整读或先用 \(LocalWorkspaceTools.searchFilesName) 定位后分段读取。修改时优先调用 \(LocalWorkspaceTools.editFileName)（支持 edits 批量修改），完成后仅在回复中简述改动摘要，不要重复贴出完整文件。"
     }
 
     static func shouldPackageAsLongText(_ text: String) -> Bool {
