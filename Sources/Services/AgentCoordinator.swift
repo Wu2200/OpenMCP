@@ -244,7 +244,8 @@ class AgentCoordinator: ObservableObject {
 
     let streamingState = StreamingTurnState()
 
-    private var pendingUserPromptContinuation: CheckedContinuation<(value: String, cancelled: Bool), Never>? = nil
+    private var pendingUserPromptContinuation: CheckedContinuation<(value: String, cancelled: Bool, timedOut: Bool), Never>? = nil
+    private var pendingUserPromptTimeoutTask: Task<Void, Never>? = nil
 
     private var generationTask: Task<Void, Never>? = nil
     private var compactionTask: Task<Void, Never>? = nil
@@ -268,25 +269,53 @@ class AgentCoordinator: ObservableObject {
     }
 
     func resolvePendingUserPrompt(value: String) {
+        pendingUserPromptTimeoutTask?.cancel()
+        pendingUserPromptTimeoutTask = nil
         let cont = pendingUserPromptContinuation
         pendingUserPromptContinuation = nil
         pendingUserPrompt = nil
-        cont?.resume(returning: (value, false))
+        cont?.resume(returning: (value, false, false))
     }
 
     func cancelPendingUserPrompt() {
+        pendingUserPromptTimeoutTask?.cancel()
+        pendingUserPromptTimeoutTask = nil
         let cont = pendingUserPromptContinuation
         pendingUserPromptContinuation = nil
         pendingUserPrompt = nil
-        cont?.resume(returning: ("", true))
+        cont?.resume(returning: ("", true, false))
     }
 
-    private func requestUserPrompt(_ prompt: PendingUserPrompt) async -> (value: String, cancelled: Bool) {
+    private func timeoutPendingUserPrompt() {
+        pendingUserPromptTimeoutTask = nil
+        guard let cont = pendingUserPromptContinuation else { return }
+        pendingUserPromptContinuation = nil
+        pendingUserPrompt = nil
+        cont.resume(returning: ("", false, true))
+    }
+
+    private func requestUserPrompt(_ prompt: PendingUserPrompt) async -> (value: String, cancelled: Bool, timedOut: Bool) {
         cancelPendingUserPrompt()
+        let timeoutSec = UserPromptTools.defaultTimeoutSeconds
+        let promptWithDeadline = PendingUserPrompt(
+            id: prompt.id,
+            question: prompt.question,
+            options: prompt.options,
+            isSecret: prompt.isSecret,
+            allowCustomInput: prompt.allowCustomInput,
+            placeholder: prompt.placeholder,
+            deadline: Date().addingTimeInterval(timeoutSec)
+        )
         return await withCheckedContinuation { continuation in
             pendingUserPromptContinuation = continuation
-            pendingUserPrompt = prompt
+            pendingUserPrompt = promptWithDeadline
             statusText = prompt.isSecret ? "等待安全输入" : "等待你的选择"
+            let timeoutNs = UInt64(timeoutSec * 1_000_000_000)
+            pendingUserPromptTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return }
+                self?.timeoutPendingUserPrompt()
+            }
         }
     }
 
@@ -1592,7 +1621,20 @@ class AgentCoordinator: ObservableObject {
                                 if isCancelledByUser || Task.isCancelled {
                                     return
                                 }
-                                if reply.cancelled {
+                                if reply.timedOut {
+                                    let timeoutMessage = prompt.isSecret
+                                        ? "用户 15 秒内未输入敏感凭证（已超时）。请勿伪造密钥，直接跳过需要该凭证的步骤，或改用其他方案并向用户说明。"
+                                        : "用户 15 秒内未回复（已自动超时）。请直接选择你认为最合理、最稳妥的策略自行推进并完成任务，在最终回复中简要说明你的选择即可。"
+                                    outcomes[i] = ToolOutcome(
+                                        output: timeoutMessage,
+                                        images: [],
+                                        error: nil,
+                                        duration: CFAbsoluteTimeGetCurrent() - callStart,
+                                        serverName: "用户交互",
+                                        displayToolName: UserPromptTools.readableName(call.name),
+                                        isRemoteMCP: false
+                                    )
+                                } else if reply.cancelled {
                                     outcomes[i] = ToolOutcome(
                                         output: "用户已取消本次输入/选择。请根据情况改为文字询问或使用合理默认方案继续。",
                                         images: [],
