@@ -40,7 +40,7 @@ enum RuntimeInspectionTools {
             "type": "function",
             "function": [
                 "name": webInspectName,
-                "description": "使用 iOS 内置 WKWebView 渲染本地工作区 HTML/SVG 页面或指定 http(s) 网页，自动捕获 console 日志、JS 运行时报错、页面标题与渲染后的可读正文（支持 SPA 动态页面），用于自检页面或读取动态网页。",
+                "description": "使用 iOS 内置纯内存 WKWebView（不留磁盘缓存/Cookie）渲染本地工作区 HTML/SVG 页面或指定 http(s) 网页，自动捕获 console 日志、JS 报错、页面标题与渲染正文；支持 include_html/selector 查看真实 DOM 结构、eval_js 在页面上下文执行 JS（测选择器、点弹窗、滚动加载），以及 mobile/desktop Safari UA 切换。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -59,6 +59,22 @@ enum RuntimeInspectionTools {
                         "include_links": [
                             "type": "boolean",
                             "description": "可选：是否附加提取页面前 25 个链接（默认 false）。"
+                        ],
+                        "include_html": [
+                            "type": "boolean",
+                            "description": "可选：是否返回精简后的页面 HTML 结构（自动剥离 script/style/noscript 并折叠 svg 内部，截取前 12000 字；默认 false）。"
+                        ],
+                        "selector": [
+                            "type": "string",
+                            "description": "可选：CSS 选择器，返回匹配元素数量及前 10 个元素的 outerHTML（适合精准审查列表容器、分页按钮等真实 DOM）。"
+                        ],
+                        "eval_js": [
+                            "type": "string",
+                            "description": "可选：在页面加载完成后于真实 DOM 上下文中执行的一段 JS（可用于测试选择器、点击确认弹窗、滚动触发懒加载并返回结果；执行后会自动等待 250ms 再抓取快照）。"
+                        ],
+                        "user_agent": [
+                            "type": "string",
+                            "description": "可选：\"mobile\"（默认，iPhone Safari UA 与 390x844 视口）或 \"desktop\"（macOS Safari UA 与 1280x800 视口）。"
                         ]
                     ]
                 ]
@@ -125,20 +141,31 @@ enum RuntimeInspectionTools {
             let rawWait = intValue(args["wait_ms"]) ?? 300
             let waitMs = max(0, min(3_000, rawWait))
             let includeLinks = (args["include_links"] as? Bool) ?? false
+            let includeHTML = (args["include_html"] as? Bool) ?? false
+            let selector = (args["selector"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let evalJS = (args["eval_js"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawUA = (args["user_agent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "mobile"
+            let useDesktopUA = (rawUA == "desktop")
+            let options = WebInspectOptions(
+                waitMs: waitMs,
+                includeLinks: includeLinks,
+                includeHTML: includeHTML,
+                selector: (selector?.isEmpty == false) ? selector : nil,
+                evalJS: (evalJS?.isEmpty == false) ? evalJS : nil,
+                useDesktopUA: useDesktopUA
+            )
 
             if !workspacePath.isEmpty {
                 return await RuntimeInspectionService.shared.inspectWorkspacePage(
                     relativePath: workspacePath,
                     conversationId: conversationId,
-                    waitMs: waitMs,
-                    includeLinks: includeLinks
+                    options: options
                 )
             }
             if !rawURL.isEmpty {
                 return await RuntimeInspectionService.shared.inspectRemoteURL(
                     rawURL: rawURL,
-                    waitMs: waitMs,
-                    includeLinks: includeLinks
+                    options: options
                 )
             }
             let msg = "请至少提供 workspace_path 或 url 参数。"
@@ -166,11 +193,20 @@ enum RuntimeInspectionTools {
     }
 }
 
+struct WebInspectOptions {
+    let waitMs: Int
+    let includeLinks: Bool
+    let includeHTML: Bool
+    let selector: String?
+    let evalJS: String?
+    let useDesktopUA: Bool
+}
+
 final class RuntimeInspectionService {
     static let shared = RuntimeInspectionService()
 
     private let maxLogEntries = 80
-    private let maxOutputChars = 16_000
+    private let maxOutputChars = 28_000
     private let jsQueue = DispatchQueue(label: "com.wu.openmcp.jsc-sandbox", qos: .userInitiated)
 
     private init() {}
@@ -330,8 +366,7 @@ final class RuntimeInspectionService {
     func inspectWorkspacePage(
         relativePath: String,
         conversationId: String?,
-        waitMs: Int,
-        includeLinks: Bool
+        options: WebInspectOptions
     ) async -> (output: String, error: String?) {
         guard let normalized = try? LocalWorkspaceManager.shared.normalizeRelativePath(relativePath),
               let fileURL = LocalWorkspaceManager.shared.urlForFile(relativePath: normalized, conversationId: conversationId) else {
@@ -347,15 +382,13 @@ final class RuntimeInspectionService {
            !Self.referencesRelativeLocalAsset(in: html) {
             return await inspector.inspect(
                 source: .htmlString(html: html, baseURL: URL(string: "https://openmcp.local/"), label: normalized),
-                waitMs: waitMs,
-                includeLinks: includeLinks,
+                options: options,
                 maxOutputChars: maxOutputChars
             )
         }
         return await inspector.inspect(
             source: .file(fileURL: fileURL, readAccessURL: readAccessRoot, label: normalized),
-            waitMs: waitMs,
-            includeLinks: includeLinks,
+            options: options,
             maxOutputChars: maxOutputChars
         )
     }
@@ -368,8 +401,7 @@ final class RuntimeInspectionService {
     @MainActor
     func inspectRemoteURL(
         rawURL: String,
-        waitMs: Int,
-        includeLinks: Bool
+        options: WebInspectOptions
     ) async -> (output: String, error: String?) {
         guard let url = URL(string: rawURL),
               let scheme = url.scheme?.lowercased(),
@@ -380,8 +412,7 @@ final class RuntimeInspectionService {
         let inspector = HeadlessWebInspector()
         return await inspector.inspect(
             source: .remote(url: url),
-            waitMs: waitMs,
-            includeLinks: includeLinks,
+            options: options,
             maxOutputChars: maxOutputChars
         )
     }
@@ -395,26 +426,28 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         case remote(url: URL)
     }
 
+    private static let mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<(output: String, error: String?), Never>?
     private var consoleLogs: [String] = []
     private var pageErrors: [String] = []
     private var didFinishResuming = false
-    private var waitMs = 300
-    private var includeLinks = false
-    private var maxOutputChars = 16_000
+    private var options = WebInspectOptions(waitMs: 300, includeLinks: false, includeHTML: false, selector: nil, evalJS: nil, useDesktopUA: false)
+    private var evalResultText: String? = nil
+    private var maxOutputChars = 28_000
     private var sourceLabel = ""
     private var timeoutTask: Task<Void, Never>?
 
     func inspect(
         source: Source,
-        waitMs: Int,
-        includeLinks: Bool,
+        options: WebInspectOptions,
         maxOutputChars: Int
     ) async -> (output: String, error: String?) {
-        self.waitMs = waitMs
-        self.includeLinks = includeLinks
+        self.options = options
         self.maxOutputChars = maxOutputChars
+        self.evalResultText = nil
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -463,7 +496,12 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         contentController.addUserScript(hookScript)
         config.userContentController = contentController
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: config)
+        let selectedUA = options.useDesktopUA ? Self.desktopUserAgent : Self.mobileUserAgent
+        let viewport = options.useDesktopUA
+            ? CGRect(x: 0, y: 0, width: 1280, height: 800)
+            : CGRect(x: 0, y: 0, width: 390, height: 844)
+        let wv = WKWebView(frame: viewport, configuration: config)
+        wv.customUserAgent = selectedUA
         wv.navigationDelegate = self
         self.webView = wv
 
@@ -471,9 +509,9 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
             self.continuation = continuation
 
             self.timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self = self, !self.didFinishResuming else { return }
-                self.finish(output: "Error: 页面加载超时（12 秒）：\(self.sourceLabel)", error: "页面加载超时")
+                self.finish(output: "Error: 页面加载超时（15 秒）：\(self.sourceLabel)", error: "页面加载超时")
             }
 
             switch source {
@@ -485,8 +523,8 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 wv.loadHTMLString(html, baseURL: baseURL)
             case .remote(let url):
                 self.sourceLabel = url.absoluteString
-                var req = URLRequest(url: url, timeoutInterval: 10)
-                req.setValue("OpenMCP-iOS/1.0", forHTTPHeaderField: "User-Agent")
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue(selectedUA, forHTTPHeaderField: "User-Agent")
                 wv.load(req)
             }
         }
@@ -514,12 +552,59 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !didFinishResuming else { return }
-        let delayNs = UInt64(waitMs) * 1_000_000
+        let delayNs = UInt64(options.waitMs) * 1_000_000
         Task { @MainActor [weak self] in
             if delayNs > 0 {
                 try? await Task.sleep(nanoseconds: delayNs)
             }
-            self?.extractSnapshot()
+            guard let self = self, !self.didFinishResuming else { return }
+            if let evalCode = self.options.evalJS {
+                self.runEvalJSThenSnapshot(evalCode)
+            } else {
+                self.extractSnapshot()
+            }
+        }
+    }
+
+    private func runEvalJSThenSnapshot(_ code: String) {
+        guard let wv = webView, !didFinishResuming else { return }
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: [code]),
+              let jsonArrayString = String(data: jsonData, encoding: .utf8) else {
+            evalResultText = "ERROR: 无法编码 eval_js 代码"
+            extractSnapshot()
+            return
+        }
+        let wrapped = """
+        (function() {
+            try {
+                var __src = \(jsonArrayString)[0];
+                var __res = eval(__src);
+                if (__res === undefined) return 'undefined';
+                if (__res === null) return 'null';
+                if (typeof __res === 'object') {
+                    try { return JSON.stringify(__res, null, 2).slice(0, 6000); } catch (e) { return String(__res).slice(0, 6000); }
+                }
+                return String(__res).slice(0, 6000);
+            } catch (e) {
+                return 'ERROR: ' + (e && e.name ? e.name + ': ' + (e.message || '') : String(e));
+            }
+        })();
+        """
+        wv.evaluateJavaScript(wrapped) { [weak self] value, error in
+            guard let self = self, !self.didFinishResuming else { return }
+            if let error = error {
+                self.evalResultText = "ERROR: \(error.localizedDescription)"
+            } else if let str = value as? String {
+                self.evalResultText = str
+            } else if let value = value {
+                self.evalResultText = String(describing: value)
+            } else {
+                self.evalResultText = "undefined"
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                self?.extractSnapshot()
+            }
         }
     }
 
@@ -531,9 +616,19 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         finish(output: "Error: 无法访问页面（\(sourceLabel)）：\(error.localizedDescription)", error: error.localizedDescription)
     }
 
+    private static func jsonStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let arr = String(data: data, encoding: .utf8) else {
+            return "null"
+        }
+        return "\(arr)[0]"
+    }
+
     private func extractSnapshot() {
         guard let wv = webView, !didFinishResuming else { return }
-        let wantLinks = includeLinks ? "true" : "false"
+        let wantLinks = options.includeLinks ? "true" : "false"
+        let wantHTML = options.includeHTML ? "true" : "false"
+        let selectorExpr = options.selector.map { Self.jsonStringLiteral($0) } ?? "null"
         let js = """
         (function() {
             var title = document.title || '';
@@ -548,7 +643,50 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                     links.push((label ? label + ': ' : '') + nodes[i].href);
                 }
             }
-            return JSON.stringify({ title: title, url: url, text: text.slice(0, 12000), textLength: text.length, links: links });
+            var htmlOut = '';
+            var htmlTotal = 0;
+            if (\(wantHTML)) {
+                var root = (document.body || document.documentElement).cloneNode(true);
+                root.querySelectorAll('script,style,noscript').forEach(function(n) { n.remove(); });
+                root.querySelectorAll('svg').forEach(function(n) { n.innerHTML = ''; });
+                var rawHTML = (root.outerHTML || '').replace(/\\n{3,}/g, '\\n\\n').trim();
+                htmlTotal = rawHTML.length;
+                htmlOut = rawHTML.slice(0, 12000);
+            }
+            var sel = \(selectorExpr);
+            var selCount = -1;
+            var selItems = [];
+            var selError = '';
+            if (sel) {
+                try {
+                    var matched = document.querySelectorAll(sel);
+                    selCount = matched.length;
+                    var budget = 10000;
+                    for (var j = 0; j < Math.min(matched.length, 10); j++) {
+                        var el = matched[j].cloneNode(true);
+                        el.querySelectorAll('script,style,noscript').forEach(function(n) { n.remove(); });
+                        el.querySelectorAll('svg').forEach(function(n) { n.innerHTML = ''; });
+                        var snippet = (el.outerHTML || '').slice(0, 2500);
+                        if (budget - snippet.length < 0 && selItems.length > 0) break;
+                        selItems.push('[' + (j + 1) + '] ' + snippet);
+                        budget -= snippet.length;
+                    }
+                } catch (e) {
+                    selError = String(e);
+                }
+            }
+            return JSON.stringify({
+                title: title,
+                url: url,
+                text: text.slice(0, \(options.includeHTML || options.selector != nil ? 4000 : 12000)),
+                textLength: text.length,
+                links: links,
+                html: htmlOut,
+                htmlLength: htmlTotal,
+                selectorCount: selCount,
+                selectorItems: selItems,
+                selectorError: selError
+            });
         })();
         """
         wv.evaluateJavaScript(js) { [weak self] value, error in
@@ -557,7 +695,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 self.finish(output: "Error: 读取页面快照失败：\(error.localizedDescription)", error: error.localizedDescription)
                 return
             }
-            var parts: [String] = ["页面渲染检查完成（来源：\(self.sourceLabel)）"]
+            var parts: [String] = ["页面渲染检查完成（来源：\(self.sourceLabel) · UA: \(self.options.useDesktopUA ? "desktop" : "mobile")）"]
             if let jsonString = value as? String,
                let data = jsonString.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -566,8 +704,16 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 let text = (obj["text"] as? String) ?? ""
                 let textLen = (obj["textLength"] as? Int) ?? text.count
                 let links = (obj["links"] as? [String]) ?? []
+                let html = (obj["html"] as? String) ?? ""
+                let htmlLen = (obj["htmlLength"] as? Int) ?? html.count
+                let selCount = (obj["selectorCount"] as? Int) ?? -1
+                let selItems = (obj["selectorItems"] as? [String]) ?? []
+                let selError = (obj["selectorError"] as? String) ?? ""
 
                 parts.append("标题：\(title.isEmpty ? "（无标题）" : title)\n地址：\(finalURL)")
+                if let evalOut = self.evalResultText {
+                    parts.append("eval_js 执行结果：\n\(evalOut)")
+                }
                 if !self.pageErrors.isEmpty {
                     parts.append("JS 运行时/控制台错误（\(self.pageErrors.count) 条）：\n" + self.pageErrors.joined(separator: "\n"))
                 } else {
@@ -575,6 +721,20 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 }
                 if !self.consoleLogs.isEmpty {
                     parts.append("Console 日志（\(self.consoleLogs.count) 条）：\n" + self.consoleLogs.joined(separator: "\n"))
+                }
+                if let sel = self.options.selector {
+                    if !selError.isEmpty {
+                        parts.append("CSS 选择器 `\(sel)` 查询出错：\(selError)")
+                    } else if selCount == 0 {
+                        parts.append("CSS 选择器 `\(sel)`：匹配 0 个元素")
+                    } else {
+                        let more = selCount > selItems.count ? "（仅展示前 \(selItems.count) 个）" : ""
+                        parts.append("CSS 选择器 `\(sel)` 匹配 \(selCount) 个元素\(more)：\n" + selItems.joined(separator: "\n"))
+                    }
+                }
+                if !html.isEmpty {
+                    let truncatedHint = htmlLen > html.count ? "\n…（精简 HTML 共 \(htmlLen) 字，已截取前 \(html.count) 字）" : ""
+                    parts.append("精简 HTML：\n\(html)\(truncatedHint)")
                 }
                 if !text.isEmpty {
                     let truncatedHint = textLen > text.count ? "\n…（正文共 \(textLen) 字，已截取前 \(text.count) 字）" : ""
