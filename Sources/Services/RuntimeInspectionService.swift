@@ -53,7 +53,7 @@ enum RuntimeInspectionTools {
             "type": "function",
             "function": [
                 "name": webInspectName,
-                "description": "使用 iOS 内置纯内存 WKWebView（不留磁盘缓存/Cookie）渲染本地工作区 HTML/SVG 页面或指定 http(s) 网页，自动捕获 console 日志、JS 报错、页面标题与渲染正文；支持 include_html（超长自动头尾保留防漏底部）/selector 查看真实 DOM 结构、支持 await Promise 的异步 eval_js（单次返回上限 20000 字），以及可选截图回传和 mobile/desktop Safari UA 切换。",
+                "description": "使用 iOS 内置纯内存 WKWebView（不留磁盘缓存/Cookie）渲染本地工作区 HTML/SVG 页面或指定 http(s) 网页，自动捕获 console 日志、JS 报错、页面标题与渲染正文；支持 include_html（上限 64 KB）/selector 查看真实 DOM 结构、支持 await Promise 的异步 eval_js（上限 64 KB），以及可选截图回传和 mobile/desktop Safari UA 切换。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -75,7 +75,7 @@ enum RuntimeInspectionTools {
                         ],
                         "include_html": [
                             "type": "boolean",
-                            "description": "可选：是否返回精简后的页面 HTML 结构（自动剥离 script/style/noscript 并折叠 svg 内部；超过 12000 字时保留头部 6000 字 + 尾部 6000 字，避免漏掉底部分页栏；默认 false）。"
+                            "description": "可选：是否返回精简后的页面 HTML 结构（自动剥离 script/style/noscript 并折叠 svg 内部，单次上限 64 KB / 65536 字；默认 false）。"
                         ],
                         "selector": [
                             "type": "string",
@@ -83,7 +83,7 @@ enum RuntimeInspectionTools {
                         ],
                         "eval_js": [
                             "type": "string",
-                            "description": "可选：在页面加载完成后于真实 DOM 上下文中执行的 JS（支持表达式、多语句与 await Promise，返回值上限 20000 字；可用于测选择器、点击弹窗后等待异步加载并返回最新结果；执行后自动等待 250ms 再抓取快照）。"
+                            "description": "可选：在页面加载完成后于真实 DOM 上下文中执行的 JS（支持表达式、多语句与 await Promise，返回值上限 64 KB / 65536 字；可用于测选择器、点击弹窗后等待异步加载并返回最新结果；执行后自动等待 250ms 再抓取快照）。"
                         ],
                         "include_screenshot": [
                             "type": "boolean",
@@ -227,7 +227,7 @@ final class RuntimeInspectionService {
     static let shared = RuntimeInspectionService()
 
     private let maxLogEntries = 80
-    private let maxOutputChars = 36_000
+    private let maxOutputChars = 80_000
     private let jsQueue = DispatchQueue(label: "com.wu.openmcp.jsc-sandbox", qos: .userInitiated)
 
     private init() {}
@@ -465,7 +465,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
         useDesktopUA: false
     )
     private var evalResultText: String? = nil
-    private var maxOutputChars = 36_000
+    private var maxOutputChars = 80_000
     private var sourceLabel = ""
     private var timeoutTask: Task<Void, Never>?
 
@@ -614,9 +614,9 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
             if (__res === undefined) return 'undefined';
             if (__res === null) return 'null';
             if (typeof __res === 'object') {
-                try { return JSON.stringify(__res, null, 2).slice(0, 20000); } catch (e) { return String(__res).slice(0, 20000); }
+                try { return JSON.stringify(__res, null, 2).slice(0, 65536); } catch (e) { return String(__res).slice(0, 65536); }
             }
-            return String(__res).slice(0, 20000);
+            return String(__res).slice(0, 65536);
         } catch (e) {
             return 'ERROR: ' + (e && e.name ? e.name + ': ' + (e.message || '') : String(e));
         }
@@ -677,19 +677,13 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
             }
             var htmlOut = '';
             var htmlTotal = 0;
-            var htmlTruncatedHeadTail = false;
             if (\(wantHTML)) {
                 var root = (document.body || document.documentElement).cloneNode(true);
                 root.querySelectorAll('script,style,noscript').forEach(function(n) { n.remove(); });
                 root.querySelectorAll('svg').forEach(function(n) { n.innerHTML = ''; });
                 var rawHTML = (root.outerHTML || '').replace(/\\n{3,}/g, '\\n\\n').trim();
                 htmlTotal = rawHTML.length;
-                if (rawHTML.length > 12000) {
-                    htmlTruncatedHeadTail = true;
-                    htmlOut = rawHTML.slice(0, 6000) + '\\n\\n...（中间省略 ' + (rawHTML.length - 12000) + ' 字，底部结构已保留）...\\n\\n' + rawHTML.slice(-6000);
-                } else {
-                    htmlOut = rawHTML;
-                }
+                htmlOut = rawHTML.slice(0, 65536);
             }
             var sel = \(selectorExpr);
             var selCount = -1;
@@ -721,7 +715,6 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 links: links,
                 html: htmlOut,
                 htmlLength: htmlTotal,
-                htmlHeadTail: htmlTruncatedHeadTail,
                 selectorCount: selCount,
                 selectorItems: selItems,
                 selectorError: selError
@@ -745,7 +738,6 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                 let links = (obj["links"] as? [String]) ?? []
                 let html = (obj["html"] as? String) ?? ""
                 let htmlLen = (obj["htmlLength"] as? Int) ?? html.count
-                let htmlHeadTail = (obj["htmlHeadTail"] as? Bool) ?? false
                 let selCount = (obj["selectorCount"] as? Int) ?? -1
                 let selItems = (obj["selectorItems"] as? [String]) ?? []
                 let selError = (obj["selectorError"] as? String) ?? ""
@@ -773,7 +765,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                     }
                 }
                 if !html.isEmpty {
-                    let truncatedHint = htmlHeadTail ? "\n…（精简 HTML 共 \(htmlLen) 字，已保留头部 6000 字 + 尾部 6000 字）" : ""
+                    let truncatedHint = htmlLen > html.count ? "\n…（精简 HTML 共 \(htmlLen) 字，已截取前 \(html.count) 字；如需底部或特定节点请用 selector 或 eval_js 查询）" : ""
                     parts.append("精简 HTML：\n\(html)\(truncatedHint)")
                 }
                 if !text.isEmpty {
