@@ -2138,7 +2138,7 @@ class AgentCoordinator: ObservableObject {
                                     ? "服务: \(outcome.serverName) · 耗时: \(callElapsed) · 返回: \(persistedText.count) 字\(savedToolImages.isEmpty ? "" : " · 图片: \(savedToolImages.count) 张")"
                                     : "服务: \(outcome.serverName) · 失败: \(outcome.error ?? "")",
                                 arguments: call.arguments,
-                                outputPreview: String(persistedText.prefix(600))
+                                outputPreview: String(persistedText.prefix(1_800))
                             )
 
                             let toolMsg = ChatMessage(
