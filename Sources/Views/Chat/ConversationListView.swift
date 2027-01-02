@@ -405,29 +405,25 @@ struct ConversationListView: View {
 
 private struct ConversationCardButtonStyle: ButtonStyle {
     let accentColor: Color
-    let isFlashActive: Bool
+    let isSelectedFlash: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        let active = configuration.isPressed || isFlashActive
+        let isPressed = configuration.isPressed
+        let highlighted = isPressed || isSelectedFlash
         configuration.label
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(accentColor.opacity(active ? 0.13 : 0))
+                    .fill(accentColor.opacity(highlighted ? 0.11 : 0))
                     .allowsHitTesting(false)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(active ? accentColor.opacity(0.55) : Color.clear, lineWidth: 1.3)
+                    .stroke(highlighted ? accentColor.opacity(0.35) : Color.clear, lineWidth: 1.1)
                     .allowsHitTesting(false)
             )
-            .scaleEffect(active ? 0.968 : 1.0)
-            .opacity(active ? 0.92 : 1.0)
-            .animation(
-                active
-                    ? .easeOut(duration: 0.07)
-                    : .spring(response: 0.22, dampingFraction: 0.78),
-                value: active
-            )
+            .scaleEffect(isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: highlighted)
+            .animation(.easeOut(duration: 0.1), value: isPressed)
     }
 }
 
@@ -443,8 +439,7 @@ private struct ConversationRowCardView: View, Equatable {
     let onClear: () -> Void
     let onDelete: () -> Void
 
-    @State private var isTapFlashing = false
-    @State private var isOpening = false
+    @State private var isSelectedFlash = false
 
     static func == (lhs: ConversationRowCardView, rhs: ConversationRowCardView) -> Bool {
         lhs.conv.id == rhs.conv.id &&
@@ -609,7 +604,7 @@ private struct ConversationRowCardView: View, Equatable {
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent, isFlashActive: isTapFlashing))
+            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent, isSelectedFlash: isSelectedFlash))
 
             Menu {
                 Button(action: onTogglePin) {
@@ -643,26 +638,19 @@ private struct ConversationRowCardView: View, Equatable {
             .padding(.top, 14)
             .padding(.trailing, 14)
         }
-        .onDisappear {
-            isTapFlashing = false
-            isOpening = false
+        .onAppear {
+            if isSelectedFlash {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    isSelectedFlash = false
+                }
+            }
         }
     }
 
     private func handleCardTap() {
-        guard !isOpening else { return }
-        isOpening = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeOut(duration: 0.07)) {
-            isTapFlashing = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) {
-            onOpen()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            isTapFlashing = false
-            isOpening = false
-        }
+        isSelectedFlash = true
+        onOpen()
     }
 }
 
