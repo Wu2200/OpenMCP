@@ -657,6 +657,18 @@ struct ToolCallSummaryGroupView: View, Equatable {
         if LocalWorkspaceTools.isWorkspaceTool(rawName) {
             return LocalWorkspaceTools.readableName(rawName)
         }
+        if RuntimeInspectionTools.isInspectionTool(rawName) {
+            return RuntimeInspectionTools.readableName(rawName)
+        }
+        if SubtaskDelegationTools.isDelegateTool(rawName) {
+            return SubtaskDelegationTools.readableName(rawName)
+        }
+        if UserPromptTools.isAskUserTool(rawName) {
+            return UserPromptTools.readableName(rawName)
+        }
+        if MCPToolDiscovery.isProxyCall(name: rawName) {
+            return "调用 MCP 工具"
+        }
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
         if parts.count == 2 {
             let prefix = parts[0]
