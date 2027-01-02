@@ -339,13 +339,30 @@ final class RuntimeInspectionService {
             return ("Error: \(msg)", msg)
         }
         let readAccessRoot = LocalWorkspaceManager.rootURL(for: conversationId)
+        let ext = fileURL.pathExtension.lowercased()
         let inspector = HeadlessWebInspector()
+        // 对于不依赖同目录相对资源的单文件 HTML，使用虚拟 https 同源加载，避免 WKWebView file:// 将运行时报错遮蔽为 "Script error."
+        if (ext == "html" || ext == "htm"),
+           let html = LocalWorkspaceManager.shared.readRawText(relativePath: normalized, conversationId: conversationId),
+           !Self.referencesRelativeLocalAsset(in: html) {
+            return await inspector.inspect(
+                source: .htmlString(html: html, baseURL: URL(string: "https://openmcp.local/"), label: normalized),
+                waitMs: waitMs,
+                includeLinks: includeLinks,
+                maxOutputChars: maxOutputChars
+            )
+        }
         return await inspector.inspect(
             source: .file(fileURL: fileURL, readAccessURL: readAccessRoot, label: normalized),
             waitMs: waitMs,
             includeLinks: includeLinks,
             maxOutputChars: maxOutputChars
         )
+    }
+
+    private static func referencesRelativeLocalAsset(in html: String) -> Bool {
+        let pattern = #"(?:src|href)\s*=\s*["'](?!https?:|//|data:|blob:|mailto:|tel:|#|javascript:)[^"']+["']"#
+        return html.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     @MainActor
@@ -374,6 +391,7 @@ final class RuntimeInspectionService {
 private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     enum Source {
         case file(fileURL: URL, readAccessURL: URL, label: String)
+        case htmlString(html: String, baseURL: URL?, label: String)
         case remote(url: URL)
     }
 
@@ -426,11 +444,15 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
                     };
                 });
                 window.addEventListener('error', function(e) {
-                    send('pageerror', [(e.message || 'Script error') + (e.lineno ? ' (L' + e.lineno + ')' : '')]);
+                    var errObj = e.error;
+                    var msg = (errObj && (errObj.name ? errObj.name + ': ' + (errObj.message || '') : errObj.message)) || e.message || 'Script error';
+                    var loc = e.lineno ? ' (L' + e.lineno + (e.colno ? ':' + e.colno : '') + ')' : '';
+                    send('pageerror', [msg + loc]);
                 });
                 window.addEventListener('unhandledrejection', function(e) {
-                    var reason = e.reason ? (e.reason.message || String(e.reason)) : 'Unhandled promise rejection';
-                    send('pageerror', [reason]);
+                    var reason = e.reason;
+                    var msg = reason ? (reason.name ? reason.name + ': ' + (reason.message || '') : (reason.message || String(reason))) : 'Unhandled promise rejection';
+                    send('pageerror', [msg]);
                 });
             })();
             """,
@@ -457,6 +479,9 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
             case .file(let fileURL, let readAccessURL, let label):
                 self.sourceLabel = label
                 wv.loadFileURL(fileURL, allowingReadAccessTo: readAccessURL)
+            case .htmlString(let html, let baseURL, let label):
+                self.sourceLabel = label
+                wv.loadHTMLString(html, baseURL: baseURL)
             case .remote(let url):
                 self.sourceLabel = url.absoluteString
                 var req = URLRequest(url: url, timeoutInterval: 10)
