@@ -624,6 +624,7 @@ class DataStorage: ObservableObject {
         Task { @MainActor in
             ContextTokenStore.shared.remove(id)
             LocalWorkspaceManager.shared.deleteWorkspace(for: id)
+            RuntimeInspectionService.shared.clearSession(for: id)
         }
         if conversations.isEmpty {
             conversations.append(
