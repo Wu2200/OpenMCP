@@ -172,7 +172,7 @@ struct AssistantProcessFoldView: View, Equatable {
 
     private var headlineText: String {
         if anyExecuting, let latest = latestCall {
-            let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
+            let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name, argumentsJSON: latest.arguments)
             return "正在调用 \(cleanName)"
         }
         if isStreamingReasoning {
@@ -186,7 +186,7 @@ struct AssistantProcessFoldView: View, Equatable {
             return "回复中"
         }
         if let latest = latestCall {
-            let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name)
+            let cleanName = ToolCallSummaryGroupView.cleanToolDisplayName(latest.name, argumentsJSON: latest.arguments)
             if shouldShowHeaderError {
                 return nonPlanToolCalls.count == 1 ? "调用异常 · \(cleanName)" : "工具调用异常 · \(nonPlanToolCalls.count) 次"
             }
@@ -501,7 +501,7 @@ struct AssistantProcessFoldView: View, Equatable {
                                     .frame(width: 14, alignment: .center)
 
                                 ShimmeringStatusText(
-                                    text: ToolCallSummaryGroupView.cleanToolDisplayName(call.name),
+                                    text: ToolCallSummaryGroupView.cleanToolDisplayName(call.name, argumentsJSON: call.arguments),
                                     font: .system(size: 12, weight: .medium, design: .monospaced),
                                     baseColor: call.isExecuting ? theme.primaryText : theme.secondaryText,
                                     highlightColor: theme.accent,
@@ -650,7 +650,7 @@ struct ToolCallSummaryGroupView: View, Equatable {
         lhs.expandedCallIndices == rhs.expandedCallIndices
     }
 
-    static func cleanToolDisplayName(_ rawName: String) -> String {
+    static func cleanToolDisplayName(_ rawName: String, argumentsJSON: String? = nil) -> String {
         if TaskPlanTools.isTaskPlanTool(rawName) {
             return TaskPlanTools.readableName(rawName)
         }
@@ -667,6 +667,12 @@ struct ToolCallSummaryGroupView: View, Equatable {
             return UserPromptTools.readableName(rawName)
         }
         if MCPToolDiscovery.isProxyCall(name: rawName) {
+            if let args = argumentsJSON, !args.isEmpty {
+                let targetName = MCPToolDiscovery.parseProxyCallArguments(args).toolName
+                if !targetName.isEmpty {
+                    return cleanToolDisplayName(targetName)
+                }
+            }
             return "调用 MCP 工具"
         }
         let parts = rawName.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
@@ -821,7 +827,7 @@ struct ToolCallCardView: View {
                     }
 
                     ShimmeringStatusText(
-                        text: ToolCallSummaryGroupView.cleanToolDisplayName(toolCall.name),
+                        text: ToolCallSummaryGroupView.cleanToolDisplayName(toolCall.name, argumentsJSON: toolCall.arguments),
                         font: .system(size: 12, weight: .medium, design: .monospaced),
                         baseColor: theme.primaryText,
                         highlightColor: theme.accent,
