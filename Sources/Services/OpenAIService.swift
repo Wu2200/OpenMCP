@@ -1522,15 +1522,19 @@ class OpenAIService {
         if includeTaskPlanTool {
             tools.append(TaskPlanTools.definition)
         }
+        tools.append(contentsOf: RuntimeInspectionTools.allDefinitions)
+        tools.append(SubtaskDelegationTools.definition)
+        tools.append(UserPromptTools.definition)
         if includeMCPResourceTool {
             tools.append(MCPToolDiscovery.resourceReadDefinition)
         }
         if includeMCPDownloadTool {
             tools.append(MCPToolDiscovery.downloadFetchDefinition)
         }
-        // 将 discovery 工具固定在动态 selectedMCPTools 之前，避免每次加载新 MCP 工具时破坏前面内置工具区的 Prefix Cache
+        // 将 discovery 与静态代理调用工具固定在动态 selectedMCPTools 之前，避免破坏前面内置工具区的 Prefix Cache
         if includeDiscoveryTool {
             tools.append(MCPToolDiscovery.definition)
+            tools.append(MCPToolDiscovery.callToolDefinition)
         }
         tools.append(contentsOf: selectedMCPTools)
         return tools.isEmpty ? nil : tools
