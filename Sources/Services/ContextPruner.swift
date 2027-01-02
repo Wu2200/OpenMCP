@@ -404,7 +404,9 @@ enum ContextPruner {
             LocalWorkspaceTools.editFileName,
             LocalWorkspaceTools.deleteFileName,
             MCPToolDiscovery.functionName,
-            MCPToolDiscovery.resourceReadName
+            MCPToolDiscovery.resourceReadName,
+            SubtaskDelegationTools.delegateName,
+            UserPromptTools.askUserName
         ]
 
         struct RemoteResourceRef {
