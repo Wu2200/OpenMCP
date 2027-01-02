@@ -10,6 +10,8 @@ struct AddMCPServerView: View {
     @State private var name: String = ""
     @State private var url: String = ""
     @State private var token: String = ""
+    @State private var initialToken: String = ""
+    @State private var didLoadInitialServer: Bool = false
     @State private var customHeaders: [MCPHeaderItem] = []
     @State private var showToken: Bool = false
     @State private var isTesting: Bool = false
@@ -371,10 +373,13 @@ struct AddMCPServerView: View {
                 }
             }
             .onAppear {
+                guard !didLoadInitialServer else { return }
+                didLoadInitialServer = true
                 if let s = server {
                     name = s.name
                     url = s.url
                     token = s.token
+                    initialToken = s.token.trimmingCharacters(in: .whitespacesAndNewlines)
                     customHeaders = s.customHeaders
                     fetchedTools = s.tools
                     fetchedResources = s.resources
@@ -552,7 +557,8 @@ struct AddMCPServerView: View {
             s.lastChecked = Date()
             s.statusMessage = "连接正常"
         }
-        storage.addOrUpdateServer(s)
+        let allowClearingToken = (server != nil && !initialToken.isEmpty && cleanToken.isEmpty)
+        storage.addOrUpdateServer(s, persistImmediately: true, allowClearingToken: allowClearingToken)
         dismiss()
     }
 }
