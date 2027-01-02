@@ -1684,7 +1684,7 @@ class AgentCoordinator: ObservableObject {
                                                 idx,
                                                 ToolOutcome(
                                                     output: res.output,
-                                                    images: [],
+                                                    images: res.images,
                                                     error: res.error,
                                                     duration: CFAbsoluteTimeGetCurrent() - callStart,
                                                     serverName: "本地运行时",
