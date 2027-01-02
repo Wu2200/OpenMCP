@@ -810,7 +810,8 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var outputLines: [String] = []
         var totalChars = 0
-        let maxChars = 250_000
+        // 安全兜底上限（约 35 万字符，含行号前缀）：允许 250–300 KB 代码文件在 AI 选择整读时一次返回，同时防止数 MB 日志打爆上下文与内存
+        let maxChars = 350_000
         var actualEnd = reqStart - 1
 
         for lineNo in reqStart...reqEnd {
@@ -825,7 +826,7 @@ final class LocalWorkspaceManager: ObservableObject {
 
         var header = "文件: \(normalized) (第 \(reqStart)-\(actualEnd) 行 / 共 \(total) 行)"
         if actualEnd < total {
-            header += " — 后续还有 \(total - actualEnd) 行，可继续传入 start_line=\(actualEnd + 1) 读取剩余内容。"
+            header += " — 单次返回已达安全上限，后续还有 \(total - actualEnd) 行，可继续传入 start_line=\(actualEnd + 1) 读取剩余内容（或改用 \(LocalWorkspaceTools.searchFilesName) 精准定位）。"
         }
         return header + "\n" + outputLines.joined(separator: "\n")
     }
@@ -1204,16 +1205,13 @@ final class LocalWorkspaceManager: ObservableObject {
         return baseMessage + "\n变更预览：\n" + diffBlocks.joined(separator: "\n")
     }
 
-    /// 本地文件建议直接完整读取的体积阈值（150 KB）；超过此阈值才建议先搜索再分段读取。
-    nonisolated static let fullReadByteThreshold = 150 * 1024
-
     /// 纯静态工作区系统说明：放在 system 提示词中，绝不随文件编辑/增删变化，确保整段对话的 Prefix/Prompt Cache 100% 稳定命中。
     nonisolated static let staticSystemNotice: String = """
     [当前运行环境与本对话独立工作区]
     你运行在 iOS 客户端 OpenMCP 中，没有桌面终端或 Shell 执行权限，无法直接访问设备系统路径或自动执行脚本；应用为当前对话独立分配了持久化本地文件工作区（默认与其他对话隔离，仅包含本对话文件及用户手动引入的文件；用户也可在系统「文件」App 中查看），并已直接为你挂载内置文件工具（workspace_list_files / workspace_read_file / workspace_search_files / workspace_write_file / workspace_edit_file / workspace_delete_file）。
     自主文件协作规范：
     1. 当你需要为用户编写脚本、配置文件、HTML/SVG、多行代码或可复用文档时，请直接调用 workspace_write_file 自主创建并保存到当前对话工作区（不必等待用户手动点击保存或手动复制），在回复中告知保存路径与简要说明即可，不要重复贴出整份完整代码；
-    2. 工作区文件全文不会默认塞入系统提示词（以保护服务端 Prefix Cache 并节省上下文）：需要查看或修改已有文件时，若近期消息尚未包含最新内容，对于 ≤ 150 KB 的文件请直接调用 workspace_read_file（不传 start_line / end_line）一次完整读取，不要先搜索再多次零碎分段读取；仅当文件大于 150 KB 时才考虑先用 workspace_search_files 定位关键行号再用 workspace_read_file 分段读取；若同时需要多个文件，请在同一轮并行调用；若近期消息已有最新内容且未被后续修改，切勿重复读取；
+    2. 工作区文件全文不会默认塞入系统提示词（以保护服务端 Prefix Cache 并节省上下文）：需要查看或修改已有文件时，请根据文件大小（见目录索引）、上下文余量与任务目标自行决定整文件读取（workspace_read_file 不传 start_line / end_line）还是先用 workspace_search_files 定位后再分段读取；需要多个文件时请在同一轮并行调用；若近期消息已有最新内容且未被后续修改，切勿重复读取；
     3. 修改已有文件优先调用 workspace_edit_file 原地局部替换；同一文件需修改多处位置时，务必优先在单次 workspace_edit_file 调用中通过 edits 数组批量提交全部改动，不要拆成多次零碎调用；
     4. 禁止自动执行脚本；整文件覆写（overwrite=true）或删除（confirm=true）属于破坏性操作，仅在用户明确要求时执行，避免默认静默覆盖或删除。
     """
@@ -1229,20 +1227,11 @@ final class LocalWorkspaceManager: ObservableObject {
         // 按相对路径稳定排序，避免文件修改时间戳变化导致整个列表顺序抖动
         let sorted = entries.sorted { $0.relativePath < $1.relativePath }
         let listed = sorted.prefix(40).map { entry -> String in
-            let tag: String
-            if entry.relativePath.hasPrefix("tool_outputs/") {
-                tag = entry.fileSize > fullReadByteThreshold
-                    ? " [工具溢出结果，超过 150 KB，建议先搜索/分段读取]"
-                    : " [工具溢出结果]"
-            } else if entry.fileSize > fullReadByteThreshold {
-                tag = " [超过 150 KB，建议先搜索/分段读取]"
-            } else {
-                tag = ""
-            }
+            let tag = entry.relativePath.hasPrefix("tool_outputs/") ? " [工具溢出结果]" : ""
             return "- \(entry.relativePath) (\(entry.lineCount) 行, \(formatByteSize(entry.fileSize)))\(tag)"
         }
         let extra = sorted.count > 40 ? "\n- ... 另有 \(sorted.count - 40) 个文件可通过 workspace_list_files 查看" : ""
-        return "[当前对话本地工作区文件目录（共 \(sorted.count) 个；≤ 150 KB 可直接 workspace_read_file 完整读取，> 150 KB 建议先 workspace_search_files 定位再分段读取）]\n"
+        return "[当前对话本地工作区文件目录（共 \(sorted.count) 个，可按需用 workspace_read_file 读取或 workspace_search_files 搜索）]\n"
             + listed.joined(separator: "\n")
             + extra
     }
@@ -1360,7 +1349,7 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": readFileName,
-                "description": "读取本地工作区中的指定文本或脚本文件内容。≤ 150 KB 的文件请直接完整读取（不传 start_line/end_line），避免拆成多次零碎调用；仅当文件大于 150 KB 时才考虑先用 workspace_search_files 定位行号再按 start_line/end_line 分段读取。",
+                "description": "读取本地工作区中的指定文本或脚本文件内容。不传 start_line/end_line 则读取全文（单次返回上限约 35 万字符）；传入则按行范围局部读取。请根据文件大小与任务目标自行决定整读或分段读取，勿对已在上下文中且未修改的内容重复读取。",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -1385,7 +1374,7 @@ enum LocalWorkspaceTools {
             "type": "function",
             "function": [
                 "name": searchFilesName,
-                "description": "在本地工作区文件或指定文件中搜索关键词并返回所在行号及前后上下文片段（适用于跨文件检索，或文件大于 150 KB 时的行号定位）。",
+                "description": "在本地工作区文件或指定文件中搜索关键词并返回所在行号及前后上下文片段（适合跨文件检索或在大文件中精准定位）。",
                 "parameters": [
                     "type": "object",
                     "properties": [
