@@ -378,7 +378,7 @@ private final class HeadlessWebInspector: NSObject, WKNavigationDelegate, WKScri
     }
 
     private var webView: WKWebView?
-    private var continuation: CheckedContinuation<(String, String?), Never>?
+    private var continuation: CheckedContinuation<(output: String, error: String?), Never>?
     private var consoleLogs: [String] = []
     private var pageErrors: [String] = []
     private var didFinishResuming = false
