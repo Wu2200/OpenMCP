@@ -392,7 +392,6 @@ struct ConversationListView: View {
         if isSearchFocused {
             isSearchFocused = false
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         guard navigationPath.last != convId else { return }
         navigationPath.append(convId)
     }
@@ -406,26 +405,27 @@ struct ConversationListView: View {
 
 private struct ConversationCardButtonStyle: ButtonStyle {
     let accentColor: Color
+    let isFlashActive: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        let active = configuration.isPressed
+        let active = configuration.isPressed || isFlashActive
         configuration.label
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(accentColor.opacity(active ? 0.08 : 0))
+                    .fill(accentColor.opacity(active ? 0.13 : 0))
                     .allowsHitTesting(false)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(active ? accentColor.opacity(0.45) : Color.clear, lineWidth: 1.2)
+                    .stroke(active ? accentColor.opacity(0.55) : Color.clear, lineWidth: 1.3)
                     .allowsHitTesting(false)
             )
-            .scaleEffect(active ? 0.978 : 1.0)
+            .scaleEffect(active ? 0.968 : 1.0)
             .opacity(active ? 0.92 : 1.0)
             .animation(
                 active
-                    ? .easeOut(duration: 0.08)
-                    : .spring(response: 0.24, dampingFraction: 0.78),
+                    ? .easeOut(duration: 0.07)
+                    : .spring(response: 0.22, dampingFraction: 0.78),
                 value: active
             )
     }
@@ -442,6 +442,9 @@ private struct ConversationRowCardView: View, Equatable {
     let onRename: () -> Void
     let onClear: () -> Void
     let onDelete: () -> Void
+
+    @State private var isTapFlashing = false
+    @State private var isOpening = false
 
     static func == (lhs: ConversationRowCardView, rhs: ConversationRowCardView) -> Bool {
         lhs.conv.id == rhs.conv.id &&
@@ -494,7 +497,7 @@ private struct ConversationRowCardView: View, Equatable {
         let info = rowSummary
 
         ZStack(alignment: .topTrailing) {
-            Button(action: onOpen) {
+            Button(action: handleCardTap) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 10) {
                         ZStack {
@@ -606,7 +609,7 @@ private struct ConversationRowCardView: View, Equatable {
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent))
+            .buttonStyle(ConversationCardButtonStyle(accentColor: theme.accent, isFlashActive: isTapFlashing))
 
             Menu {
                 Button(action: onTogglePin) {
@@ -639,6 +642,26 @@ private struct ConversationRowCardView: View, Equatable {
             }
             .padding(.top, 14)
             .padding(.trailing, 14)
+        }
+        .onDisappear {
+            isTapFlashing = false
+            isOpening = false
+        }
+    }
+
+    private func handleCardTap() {
+        guard !isOpening else { return }
+        isOpening = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeOut(duration: 0.07)) {
+            isTapFlashing = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) {
+            onOpen()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            isTapFlashing = false
+            isOpening = false
         }
     }
 }
